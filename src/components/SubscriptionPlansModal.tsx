@@ -7,6 +7,8 @@ import {
   type SubscriptionInfo,
 } from '../lib/api';
 import { PLAN_DEFINITIONS, type PlanCode } from '../lib/quotaRules';
+import { useLocale } from '../lib/LocaleContext';
+import { LocaleCurrencyBar } from './LocaleCurrencyBar';
 
 interface SubscriptionPlansModalProps {
   open: boolean;
@@ -29,6 +31,7 @@ export function SubscriptionPlansModal({
   onUpgraded,
   onRequestsChanged,
 }: SubscriptionPlansModalProps) {
+  const { t, currency, countryCode, formatPrice } = useLocale();
   const [loadingPlan, setLoadingPlan] = useState<PlanCode | null>(null);
   const [requestTarget, setRequestTarget] = useState<'PRO' | 'BUSINESS' | null>(null);
   const [userNote, setUserNote] = useState('');
@@ -123,19 +126,26 @@ export function SubscriptionPlansModal({
     >
       <div className="w-full max-w-4xl bg-white border border-slate-200 rounded-xl p-6 sm:p-8 my-auto">
         <div className="flex items-start justify-between gap-4">
-          <div>
-            <h2 id="plans-modal-title" className="font-display text-xl sm:text-2xl font-bold text-slate-900">
-              Plans &amp; Admin-Approved Free Access
-            </h2>
-            <p className="mt-1 text-sm text-slate-600">
-              Free tier activates immediately. Pro and Business tiers are provisioned at $0 once approved by your workspace administrator.
-            </p>
+          <div className="space-y-3">
+            <div>
+              <h2 id="plans-modal-title" className="font-display text-xl sm:text-2xl font-bold text-slate-900">
+                {t('plans_title')}
+              </h2>
+              <p className="mt-1 text-sm text-slate-600">
+                {t('plans_subtitle', {
+                  currency,
+                  country: countryCode,
+                  zeroPrice: formatPrice(0),
+                })}
+              </p>
+            </div>
+            <LocaleCurrencyBar variant="compact" />
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close subscription plans"
-            className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer"
+            className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer shrink-0"
           >
             <X className="h-5 w-5" aria-hidden="true" />
           </button>
@@ -159,10 +169,10 @@ export function SubscriptionPlansModal({
               <Clock className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
               <div className="text-xs text-amber-900">
                 <div className="font-semibold">
-                  Pending Administrator Approval for {pendingRequest.requested_plan}
+                  {t('pending_plan_notice', { plan: pendingRequest.requested_plan })}
                 </div>
                 <div className="mt-0.5 text-amber-800">
-                  Note: &ldquo;{pendingRequest.user_note}&rdquo;
+                  &ldquo;{pendingRequest.user_note}&rdquo;
                 </div>
               </div>
             </div>
@@ -172,7 +182,7 @@ export function SubscriptionPlansModal({
               onClick={() => handleCancelRequest(pendingRequest.id)}
               className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-60 whitespace-nowrap cursor-pointer self-start sm:self-auto"
             >
-              {cancellingId === pendingRequest.id ? 'Cancelling...' : 'Cancel Request'}
+              {cancellingId === pendingRequest.id ? '...' : t('plans_cancel_request')}
             </button>
           </div>
         )}
@@ -206,7 +216,7 @@ export function SubscriptionPlansModal({
             </div>
             <div>
               <label htmlFor="plan-request-note" className="block text-xs font-medium text-slate-700">
-                Describe your WhatsApp automation use case for the administrator
+                Tell your workspace admin how you plan to use RelayWA
               </label>
               <input
                 id="plan-request-note"
@@ -214,24 +224,24 @@ export function SubscriptionPlansModal({
                 autoFocus
                 value={userNote}
                 onChange={(e) => setUserNote(e.target.value)}
-                placeholder="e.g. Customer support bot with AI FAQ fallback and 2 WhatsApp numbers"
+                placeholder="e.g. Answering customer order questions across WhatsApp and Instagram"
                 className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none"
               />
             </div>
-            <div className="flex items-center justify-end gap-2">
+                <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setRequestTarget(null)}
                 className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
-                Cancel
+                {t('channels_cancel')}
               </button>
               <button
                 type="submit"
                 disabled={submittingRequest}
                 className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 cursor-pointer"
               >
-                {submittingRequest ? 'Submitting...' : 'Submit Free Access Request'}
+                {submittingRequest ? '...' : t('plans_submit_request')}
               </button>
             </div>
           </form>
@@ -258,29 +268,31 @@ export function SubscriptionPlansModal({
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="font-display text-lg font-bold text-slate-900">{plan.name}</h3>
                     {isRecommended && (
-                      <span className="text-xs font-semibold text-emerald-700">Most Popular</span>
+                      <span className="text-xs font-semibold text-emerald-700">{t('plans_most_popular')}</span>
                     )}
                   </div>
                   <p className="mt-1 text-xs text-slate-600">{plan.audience}</p>
 
-                  <div className="mt-4 flex items-baseline gap-1.5">
+                  <div className="mt-4 flex flex-wrap items-baseline gap-1.5">
                     <span className="font-mono text-3xl font-bold text-slate-900 tabular-nums">
-                      $0
+                      {formatPrice(0)}
                     </span>
                     <span className="text-xs text-slate-500">
-                      {code === 'FREE' ? '/ Instant' : '/ Admin Approved'}
+                      {code === 'FREE'
+                        ? t('plans_instant')
+                        : t('plans_admin_approved', { price: formatPrice(plan.price_monthly) })}
                     </span>
                   </div>
 
                   <div className="mt-4 pt-4 border-t border-slate-200 space-y-2 text-xs text-slate-700">
                     <div className="flex items-center justify-between">
-                      <span className="text-slate-500">WhatsApp Devices</span>
+                      <span className="text-slate-500">{t('plans_devices_label')}</span>
                       <span className="font-mono font-semibold text-slate-900 tabular-nums">
                         {plan.max_devices}
                       </span>
                     </div>
                     <div className="flex items-center justify-between">
-                      <span className="text-slate-500">Monthly Replies</span>
+                      <span className="text-slate-500">{t('plans_replies_label')}</span>
                       <span className="font-mono font-semibold text-slate-900 tabular-nums">
                         {plan.monthly_message_limit.toLocaleString()}
                       </span>
@@ -310,12 +322,12 @@ export function SubscriptionPlansModal({
                       }`}
                     >
                       {loadingPlan === 'FREE'
-                        ? 'Switching...'
+                        ? '...'
                         : isCurrent
-                          ? 'Current Plan'
+                          ? t('plans_current_plan')
                           : blockedDowngrade
-                            ? `Requires <= ${plan.max_devices} device`
-                            : 'Switch to Free'}
+                            ? `<= ${plan.max_devices}`
+                            : t('plans_switch_free')}
                     </button>
                   ) : (
                     <button
@@ -337,12 +349,12 @@ export function SubscriptionPlansModal({
                       }`}
                     >
                       {isCurrent
-                        ? 'Current Plan'
+                        ? t('plans_current_plan')
                         : isPendingForThisPlan
-                          ? 'Pending Review'
+                          ? t('plans_pending_review')
                           : pendingRequest
-                            ? 'Request Already Pending'
-                            : `Request ${plan.name} Access`}
+                            ? t('plans_already_pending')
+                            : t('plans_request_access', { plan: plan.name })}
                     </button>
                   )}
                 </div>

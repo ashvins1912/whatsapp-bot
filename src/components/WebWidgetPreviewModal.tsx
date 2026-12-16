@@ -2,12 +2,20 @@ import { useState, type FormEvent } from 'react';
 import { Check, Code2, Copy, MessageSquare, Send, X } from 'lucide-react';
 import { ApiError, api, type WhatsAppDevice } from '../lib/api';
 import { buildWebWidgetEmbedSnippet } from '../lib/channelMeta';
+import {
+  BUSINESS_MODE_META,
+  getFriendlyEmotionLabel,
+  type InteractiveReplyOption,
+} from '../lib/affectiveEngine';
 
 interface ChatBubble {
   id: string;
   sender: 'user' | 'bot';
   text: string;
   routeUsed?: string;
+  affectLabel?: string;
+  paymentQrUrl?: string | null;
+  interactiveOptions?: InteractiveReplyOption[];
 }
 
 interface WebWidgetPreviewModalProps {
@@ -23,6 +31,11 @@ export function WebWidgetPreviewModal({ device, onClose, onRefresh }: WebWidgetP
       id: 'greeting-init',
       sender: 'bot',
       text: device.channel_summary.widget_greeting || 'Hi! How can we help you today?',
+      interactiveOptions: [
+        { id: 'starter-hinglish', label: 'Hinglish Price', payload: 'bhaiya kimat kya hai?' },
+        { id: 'starter-urgent', label: 'Urgent Order', payload: 'mera order late hai!!' },
+        { id: 'starter-es', label: 'Español', payload: 'precio por favor' },
+      ],
     },
   ]);
   const [draft, setDraft] = useState('');
@@ -39,9 +52,8 @@ export function WebWidgetPreviewModal({ device, onClose, onRefresh }: WebWidgetP
     window.setTimeout(() => setCopiedSnippet(false), 2000);
   }
 
-  async function handleSend(e: FormEvent) {
-    e.preventDefault();
-    const text = draft.trim();
+  async function sendMessage(rawText: string) {
+    const text = rawText.trim();
     if (!text || sending) return;
 
     setDraft('');
@@ -61,6 +73,10 @@ export function WebWidgetPreviewModal({ device, onClose, onRefresh }: WebWidgetP
         message_text: text,
       });
 
+      const affectLabel = res.affective_analysis
+        ? `${res.affective_analysis.detectedLanguageLabel} · ${getFriendlyEmotionLabel(res.affective_analysis.emotion)}`
+        : undefined;
+
       setMessages((prev) => [
         ...prev,
         {
@@ -68,6 +84,9 @@ export function WebWidgetPreviewModal({ device, onClose, onRefresh }: WebWidgetP
           sender: 'bot',
           text: res.reply_text || 'Message received.',
           routeUsed: res.route_used,
+          affectLabel,
+          paymentQrUrl: res.payment_qr_url || null,
+          interactiveOptions: res.interactive_options,
         },
       ]);
       await onRefresh();
@@ -83,6 +102,11 @@ export function WebWidgetPreviewModal({ device, onClose, onRefresh }: WebWidgetP
     }
   }
 
+  function handleSend(e: FormEvent) {
+    e.preventDefault();
+    void sendMessage(draft);
+  }
+
   return (
     <div
       role="dialog"
@@ -96,9 +120,14 @@ export function WebWidgetPreviewModal({ device, onClose, onRefresh }: WebWidgetP
             <MessageSquare className="h-5 w-5 text-emerald-600" aria-hidden="true" />
             <div>
               <h3 id="web-widget-modal-title" className="font-display text-lg font-bold text-slate-900">
-                Web Chat Widget UI &amp; Embed Code
+                Website Chat Preview &amp; Add-to-Site Code
               </h3>
-              <p className="text-xs text-slate-500 font-mono">{device.gowa_device_id}</p>
+              <p className="text-xs text-slate-500">
+                {BUSINESS_MODE_META[device.channel_summary.business_mode || 'support']?.label} ·{' '}
+                {device.channel_summary.response_language === 'auto'
+                  ? 'Automatic Language'
+                  : device.channel_summary.response_language}
+              </p>
             </div>
           </div>
           <button
@@ -117,7 +146,7 @@ export function WebWidgetPreviewModal({ device, onClose, onRefresh }: WebWidgetP
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
                 <Code2 className="h-4 w-4 text-slate-600" aria-hidden="true" />
-                <span>Website Embed Script</span>
+                <span>Paste Before &lt;/body&gt; on Your Website</span>
               </div>
               <button
                 type="button"
@@ -129,16 +158,18 @@ export function WebWidgetPreviewModal({ device, onClose, onRefresh }: WebWidgetP
                 ) : (
                   <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                 )}
-                <span>{copiedSnippet ? 'Copied Script' : 'Copy Embed Tag'}</span>
+                <span>{copiedSnippet ? 'Copied Code' : 'Copy Website Code'}</span>
               </button>
             </div>
             <pre className="rounded-lg bg-slate-900 text-slate-100 p-3 font-mono text-xs overflow-x-auto">
               {embedSnippet}
             </pre>
             <p className="text-xs text-slate-500">
-              Allowed origins:{' '}
+              Approved websites:{' '}
               <span className="font-mono text-slate-700">
-                {device.channel_summary.allowed_origins || '*'}
+                {device.channel_summary.allowed_origins === '*' || !device.channel_summary.allowed_origins
+                  ? 'Any website (*)'
+                  : device.channel_summary.allowed_origins}
               </span>
             </p>
           </div>
@@ -160,26 +191,62 @@ export function WebWidgetPreviewModal({ device, onClose, onRefresh }: WebWidgetP
               </span>
             </div>
 
-            <div className="h-64 overflow-y-auto bg-slate-50 p-4 space-y-3">
+            <div className="h-72 overflow-y-auto bg-slate-50 p-4 space-y-3">
               {messages.map((msg) => (
                 <div
                   key={msg.id}
-                  className={`flex ${msg.sender === 'user' ? 'justify-end' : 'justify-start'}`}
+                  className={`flex flex-col ${msg.sender === 'user' ? 'items-end' : 'items-start'}`}
                 >
                   <div
-                    className={`max-w-[82%] rounded-xl px-3.5 py-2.5 text-sm leading-relaxed ${
+                    className={`max-w-[84%] rounded-xl px-3.5 py-2.5 text-sm leading-relaxed ${
                       msg.sender === 'user'
                         ? 'bg-emerald-600 text-white'
                         : 'bg-white border border-slate-200 text-slate-800'
                     }`}
                   >
                     <p className="whitespace-pre-wrap">{msg.text}</p>
-                    {msg.routeUsed && (
-                      <span className="mt-1 block font-mono text-[10px] text-slate-400">
-                        route: {msg.routeUsed}
+                    {msg.paymentQrUrl && (
+                      <img
+                        src={msg.paymentQrUrl}
+                        alt="Payment QR Code"
+                        className="mt-2 h-32 w-32 rounded-lg border border-slate-200 bg-white object-contain"
+                      />
+                    )}
+                    {(msg.routeUsed || msg.affectLabel) && (
+                      <span className="mt-1 block text-[11px] text-slate-400">
+                        {[
+                          msg.routeUsed === 'keyword'
+                            ? 'Matched Rule'
+                            : msg.routeUsed === 'ai_agent'
+                              ? 'Smart AI'
+                              : msg.routeUsed === 'welcome'
+                                ? 'Welcome Greeting'
+                                : null,
+                          msg.affectLabel,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
                       </span>
                     )}
                   </div>
+
+                  {msg.sender === 'bot' &&
+                    msg.interactiveOptions &&
+                    msg.interactiveOptions.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-1.5 max-w-[88%]">
+                        {msg.interactiveOptions.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={sending}
+                            onClick={() => void sendMessage(opt.payload)}
+                            className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50 cursor-pointer"
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                 </div>
               ))}
             </div>
@@ -193,7 +260,7 @@ export function WebWidgetPreviewModal({ device, onClose, onRefresh }: WebWidgetP
                 type="text"
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
-                placeholder="Type a customer message (e.g. pricing)..."
+                placeholder="Type English, Hindi, Hinglish, or click a quick button..."
                 className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
               />
               <button
@@ -202,7 +269,7 @@ export function WebWidgetPreviewModal({ device, onClose, onRefresh }: WebWidgetP
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
               >
                 <Send className="h-4 w-4" aria-hidden="true" />
-                <span>{sending ? 'Sending...' : 'Send'}</span>
+                <span>{sending ? '...' : 'Send'}</span>
               </button>
             </form>
           </div>

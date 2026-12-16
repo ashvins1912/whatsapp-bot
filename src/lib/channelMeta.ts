@@ -1,4 +1,10 @@
 import type { ChannelType } from './quotaRules';
+import {
+  isValidBotResponseLanguage,
+  isValidBusinessMode,
+  type BotResponseLanguage,
+  type BusinessMode,
+} from './affectiveEngine';
 
 export interface ChannelMetaInfo {
   type: ChannelType;
@@ -10,27 +16,27 @@ export interface ChannelMetaInfo {
 export const CHANNEL_META: Record<ChannelType, ChannelMetaInfo> = {
   WHATSAPP_GOWA: {
     type: 'WHATSAPP_GOWA',
-    label: 'WhatsApp (GOWA)',
+    label: 'WhatsApp Business & Personal',
     shortLabel: 'WhatsApp',
-    description: 'Multi-device QR pairing via go-whatsapp-web-multidevice.',
+    description: 'Scan a quick QR code with your phone to start replying.',
   },
   TELEGRAM: {
     type: 'TELEGRAM',
     label: 'Telegram Bot',
     shortLabel: 'Telegram',
-    description: 'Connect any @BotFather token with webhook secret verification.',
+    description: 'Connect your Telegram account using your bot token.',
   },
   INSTAGRAM: {
     type: 'INSTAGRAM',
-    label: 'Instagram DM',
+    label: 'Instagram Messages',
     shortLabel: 'Instagram',
-    description: 'Connect Meta Instagram Messaging API with HMAC signature verification.',
+    description: 'Reply to Instagram Direct Messages automatically.',
   },
   WEB_WIDGET: {
     type: 'WEB_WIDGET',
-    label: 'Web Chat Widget',
-    shortLabel: 'Web UI',
-    description: 'Embeddable live website chat bubble powered by your quota & AI rules.',
+    label: 'Website Chat Box',
+    shortLabel: 'Web Chat',
+    description: 'Add a friendly live chat bubble right on your website.',
   },
 };
 
@@ -44,6 +50,9 @@ export interface ChannelCredentialsConfig {
   allowed_origins?: string;
   widget_title?: string;
   widget_greeting?: string;
+  business_mode?: BusinessMode;
+  response_language?: BotResponseLanguage;
+  interactive_buttons?: boolean;
 }
 
 export interface RedactedChannelSummary {
@@ -56,6 +65,9 @@ export interface RedactedChannelSummary {
   allowed_origins: string;
   widget_title: string;
   widget_greeting: string;
+  business_mode: BusinessMode;
+  response_language: BotResponseLanguage;
+  interactive_buttons: boolean;
 }
 
 export function redactChannelConfig(cfg: ChannelCredentialsConfig): RedactedChannelSummary {
@@ -69,6 +81,9 @@ export function redactChannelConfig(cfg: ChannelCredentialsConfig): RedactedChan
     allowed_origins: cfg.allowed_origins || '*',
     widget_title: cfg.widget_title || 'Support Chat',
     widget_greeting: cfg.widget_greeting || 'Hi! How can we help you today?',
+    business_mode: isValidBusinessMode(cfg.business_mode) ? cfg.business_mode : 'support',
+    response_language: isValidBotResponseLanguage(cfg.response_language) ? cfg.response_language : 'auto',
+    interactive_buttons: cfg.interactive_buttons !== false,
   };
 }
 

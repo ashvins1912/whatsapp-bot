@@ -1,3 +1,5 @@
+import { matchKeywordIntelligent } from './intelligentMatcher';
+
 export type PlanCode = 'FREE' | 'PRO' | 'BUSINESS';
 export type SubscriptionStatus = 'ACTIVE' | 'EXPIRED' | 'PAST_DUE';
 export type DeviceConnectionStatus = 'DISCONNECTED' | 'QR_READY' | 'CONNECTED';
@@ -41,7 +43,7 @@ export const PLAN_DEFINITIONS: Record<PlanCode, PlanDefinition> = {
   FREE: {
     plan_code: 'FREE',
     name: 'Free',
-    audience: 'For personal testing & starter bots',
+    audience: 'For getting started with automated replies',
     price_monthly: 0,
     max_devices: 1,
     monthly_message_limit: 100,
@@ -50,16 +52,16 @@ export const PLAN_DEFINITIONS: Record<PlanCode, PlanDefinition> = {
     webhook_forwarding: false,
     priority_rate_limit: false,
     features: [
-      '1 Connected WhatsApp Device',
-      '100 Outbound Bot Replies / mo',
-      'Keyword Auto-Replies',
-      'Live QR Pairing & Message Logs',
+      '1 Connected Messaging Channel',
+      '100 Auto-Replies / month',
+      'Smart Keyword & Multilingual Replies',
+      'Quick QR Connect & Message History',
     ],
   },
   PRO: {
     plan_code: 'PRO',
     name: 'Pro',
-    audience: 'For growing teams & AI support',
+    audience: 'For growing businesses & smart AI support',
     price_monthly: 29,
     max_devices: 2,
     monthly_message_limit: 2500,
@@ -68,16 +70,16 @@ export const PLAN_DEFINITIONS: Record<PlanCode, PlanDefinition> = {
     webhook_forwarding: false,
     priority_rate_limit: false,
     features: [
-      '2 Connected WhatsApp Devices',
-      '2,500 Outbound Bot Replies / mo',
-      'Keyword Auto-Replies + AI Agent',
-      'Custom Welcome Message',
+      '2 Connected Messaging Channels',
+      '2,500 Auto-Replies / month',
+      'Smart Keyword + AI Assistant Replies',
+      'Custom Welcome Greeting',
     ],
   },
   BUSINESS: {
     plan_code: 'BUSINESS',
     name: 'Business',
-    audience: 'For multi-brand agencies & scale',
+    audience: 'For multi-channel teams & high volume',
     price_monthly: 99,
     max_devices: 5,
     monthly_message_limit: 15000,
@@ -86,10 +88,10 @@ export const PLAN_DEFINITIONS: Record<PlanCode, PlanDefinition> = {
     webhook_forwarding: true,
     priority_rate_limit: true,
     features: [
-      '5 Connected WhatsApp Devices',
-      '15,000 Outbound Bot Replies / mo',
-      'AI Agent + Custom Welcome',
-      'Webhook Forwarding & Priority Rate Limit',
+      '5 Connected Messaging Channels',
+      '15,000 Auto-Replies / month',
+      'AI Assistant + Custom Welcome',
+      'External App Sync & Priority Speed',
     ],
   },
 };
@@ -142,13 +144,13 @@ export function validateDeviceConfigForPlan(
   if (!plan.ai_enabled && payload.system_prompt && payload.system_prompt.trim().length > 0) {
     return {
       valid: false,
-      reason: 'AI system prompts require a Pro or Business subscription.',
+      reason: 'Custom AI assistant instructions require a Pro or Business plan.',
     };
   }
   if (!plan.custom_welcome && payload.welcome_message && payload.welcome_message.trim().length > 0) {
     return {
       valid: false,
-      reason: 'Custom welcome messages require a Pro or Business subscription.',
+      reason: 'Custom welcome greetings require a Pro or Business plan.',
     };
   }
   return { valid: true };
@@ -158,20 +160,10 @@ export function matchKeywordRule(
   incomingText: string,
   rules: KeywordRule[]
 ): KeywordRule | null {
-  const normalized = incomingText.trim().toLowerCase();
-  if (!normalized || !Array.isArray(rules)) return null;
-
-  for (const rule of rules) {
-    const trigger = (rule.trigger || '').trim().toLowerCase();
-    if (!trigger) continue;
-    if (rule.matchType === 'exact') {
-      if (normalized === trigger) return rule;
-    } else {
-      if (normalized.includes(trigger)) return rule;
-    }
-  }
-  return null;
+  return matchKeywordIntelligent(incomingText, rules).rule;
 }
+
+export { matchKeywordIntelligent };
 
 export function isValidPlanCode(value: unknown): value is PlanCode {
   return value === 'FREE' || value === 'PRO' || value === 'BUSINESS';

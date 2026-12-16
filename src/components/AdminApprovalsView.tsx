@@ -6,12 +6,14 @@ import {
   type AdminTenantItem,
   type PlanRequestItem,
 } from '../lib/api';
+import { useLocale } from '../lib/LocaleContext';
 
 interface AdminApprovalsViewProps {
   onApprovalChanged: () => Promise<void>;
 }
 
 export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProps) {
+  const { t } = useLocale();
   const [requests, setRequests] = useState<PlanRequestItem[]>([]);
   const [tenants, setTenants] = useState<AdminTenantItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -86,10 +88,10 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
             <ShieldCheck className="h-5 w-5 text-emerald-600" aria-hidden="true" />
             <div>
               <h2 className="font-display text-lg font-semibold text-slate-900">
-                Free Access Approval Queue
+                {t('admin_queue_title')}
               </h2>
               <p className="text-xs text-slate-600">
-                Grant Pro (2,500 replies/mo) or Business (15,000 replies/mo) access without billing checkout.
+                {t('admin_queue_subtitle')}
               </p>
             </div>
           </div>
@@ -140,11 +142,11 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
                     <span>Current plan: {req.current_plan || 'FREE'}</span>
                     <span aria-hidden="true">·</span>
                     <span>
-                      Usage: {(req.messages_used_this_cycle ?? 0).toLocaleString()} /{' '}
+                      Monthly replies: {(req.messages_used_this_cycle ?? 0).toLocaleString()} /{' '}
                       {(req.monthly_message_limit ?? 100).toLocaleString()}
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span>Devices: {req.device_count ?? 0}</span>
+                    <span>Channels: {req.device_count ?? 0}</span>
                   </div>
                 </div>
 
@@ -167,7 +169,7 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
                       className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap cursor-pointer"
                     >
                       <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Approve Free Access</span>
+                      <span>{t('admin_approve_btn')}</span>
                     </button>
                     <button
                       type="button"
@@ -176,7 +178,7 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
                       className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:opacity-60 whitespace-nowrap cursor-pointer"
                     >
                       <X className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Decline</span>
+                      <span>{t('admin_decline_btn')}</span>
                     </button>
                   </div>
                 </div>
@@ -198,7 +200,7 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
               <thead className="bg-slate-50 font-medium text-slate-500">
                 <tr>
-                  <th scope="col" className="py-2.5 pl-6 pr-3">Tenant</th>
+                  <th scope="col" className="py-2.5 pl-6 pr-3">Account</th>
                   <th scope="col" className="py-2.5 px-3">Requested Plan</th>
                   <th scope="col" className="py-2.5 px-3">Decision</th>
                   <th scope="col" className="py-2.5 px-3">Admin Note</th>
@@ -247,7 +249,7 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
         <div className="px-6 py-4 border-b border-slate-200 flex items-center gap-2">
           <Users className="h-4 w-4 text-slate-600" aria-hidden="true" />
           <h3 className="font-display text-base font-semibold text-slate-900">
-            Workspace Tenants ({tenants.length})
+            {t('admin_tenants_title')} ({tenants.length})
           </h3>
         </div>
         <div className="overflow-x-auto">
@@ -258,8 +260,8 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
                 <th scope="col" className="py-2.5 px-3">Email</th>
                 <th scope="col" className="py-2.5 px-3">Role</th>
                 <th scope="col" className="py-2.5 px-3">Plan</th>
-                <th scope="col" className="py-2.5 px-3">Monthly Quota</th>
-                <th scope="col" className="py-2.5 pl-3 pr-6 text-right">Devices</th>
+                <th scope="col" className="py-2.5 px-3">Monthly Allowance</th>
+                <th scope="col" className="py-2.5 pl-3 pr-6 text-right">Channels</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 bg-white">

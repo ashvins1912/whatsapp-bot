@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { CheckCircle2, Download, Search, ShieldAlert, XCircle } from 'lucide-react';
 import type { MessageLogEntry } from '../lib/api';
 import { buildLogsCsv } from '../lib/botTemplates';
+import { useLocale } from '../lib/LocaleContext';
 
 interface MessageLogsTableProps {
   logs: MessageLogEntry[];
@@ -9,6 +10,7 @@ interface MessageLogsTableProps {
 }
 
 export function MessageLogsTable({ logs, loading }: MessageLogsTableProps) {
+  const { t, language } = useLocale();
   const [filter, setFilter] = useState<'ALL' | 'SENT' | 'BLOCKED_QUOTA_EXCEEDED'>('ALL');
   const [query, setQuery] = useState('');
 
@@ -25,15 +27,17 @@ export function MessageLogsTable({ logs, loading }: MessageLogsTableProps) {
     });
   }, [logs, filter, query]);
 
+  const dateLocale = language === 'hi-Latn' ? 'en-IN' : language;
+
   return (
-    <section aria-label="Outbound message activity logs" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+    <section aria-label={t('logs_title')} className="bg-white border border-slate-200 rounded-xl overflow-hidden">
       <div className="px-6 py-5 border-b border-slate-200 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
         <div>
           <h2 className="font-display text-lg font-semibold text-slate-900">
-            Quota &amp; Reply Audit Log
+            {t('logs_title')}
           </h2>
           <p className="mt-0.5 text-sm text-slate-600">
-            Real-time authorization records logged by n8n before dispatching via GOWA.
+            {t('logs_subtitle')}
           </p>
         </div>
 
@@ -41,9 +45,9 @@ export function MessageLogsTable({ logs, loading }: MessageLogsTableProps) {
           <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
             {(
               [
-                { key: 'ALL', label: 'All' },
-                { key: 'SENT', label: 'Sent' },
-                { key: 'BLOCKED_QUOTA_EXCEEDED', label: 'Blocked' },
+                { key: 'ALL', label: t('logs_all') },
+                { key: 'SENT', label: t('logs_sent') },
+                { key: 'BLOCKED_QUOTA_EXCEEDED', label: t('logs_blocked') },
               ] as const
             ).map((tab) => (
               <button
@@ -65,10 +69,10 @@ export function MessageLogsTable({ logs, loading }: MessageLogsTableProps) {
             <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
             <input
               type="search"
-              aria-label="Filter message logs"
+              aria-label={t('logs_search_placeholder')}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search phone or device..."
+              placeholder={t('logs_search_placeholder')}
               className="pl-9 pr-3 py-1.5 text-sm rounded-lg border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none w-52"
             />
           </div>
@@ -89,7 +93,7 @@ export function MessageLogsTable({ logs, loading }: MessageLogsTableProps) {
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Export CSV</span>
+            <span>{t('logs_export_csv')}</span>
           </button>
         </div>
       </div>
@@ -102,20 +106,18 @@ export function MessageLogsTable({ logs, loading }: MessageLogsTableProps) {
         </div>
       ) : filteredLogs.length === 0 ? (
         <div className="px-6 py-12 text-center text-sm text-slate-500">
-          {logs.length === 0
-            ? 'No webhook replies logged yet. Run a test webhook in the n8n Automation tab to inspect real-time quota logs.'
-            : 'No log entries match your current filter.'}
+          {logs.length === 0 ? t('logs_empty') : t('logs_empty_filtered')}
         </div>
       ) : (
         <div className="overflow-x-auto">
           <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
             <thead className="bg-slate-50 text-xs font-medium text-slate-500">
               <tr>
-                <th scope="col" className="py-3 pl-6 pr-3">Device</th>
-                <th scope="col" className="py-3 px-3">Recipient</th>
-                <th scope="col" className="py-3 px-3">Message Preview</th>
-                <th scope="col" className="py-3 px-3">Status</th>
-                <th scope="col" className="py-3 pl-3 pr-6 text-right">Timestamp</th>
+                <th scope="col" className="py-3 pl-6 pr-3">{t('logs_col_device')}</th>
+                <th scope="col" className="py-3 px-3">{t('logs_col_recipient')}</th>
+                <th scope="col" className="py-3 px-3">{t('logs_col_preview')}</th>
+                <th scope="col" className="py-3 px-3">{t('logs_col_status')}</th>
+                <th scope="col" className="py-3 pl-3 pr-6 text-right">{t('logs_col_time')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 bg-white">
@@ -152,12 +154,12 @@ export function MessageLogsTable({ logs, loading }: MessageLogsTableProps) {
                           <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
                         )}
                         <span>
-                          {isSent ? 'Sent' : isBlocked ? 'Blocked (Quota)' : 'Failed'}
+                          {isSent ? t('logs_sent') : isBlocked ? t('logs_blocked') : 'Failed'}
                         </span>
                       </span>
                     </td>
                     <td className="py-2.5 pl-3 pr-6 text-right font-mono text-xs text-slate-500 tabular-nums whitespace-nowrap">
-                      {new Date(log.created_at).toLocaleString('en-US', {
+                      {new Date(log.created_at).toLocaleString(dateLocale, {
                         month: 'short',
                         day: 'numeric',
                         hour: '2-digit',

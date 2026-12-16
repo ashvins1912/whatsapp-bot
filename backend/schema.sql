@@ -8,6 +8,7 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 CREATE TABLE IF NOT EXISTS users (
   id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   email                 VARCHAR(255) NOT NULL UNIQUE,
+  supabase_uid          TEXT UNIQUE,
   password_hash         TEXT NOT NULL,
   name                  VARCHAR(120) NOT NULL,
   role                  VARCHAR(16) NOT NULL DEFAULT 'USER'
@@ -18,6 +19,7 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_email ON users (email);
+CREATE INDEX IF NOT EXISTS idx_users_supabase_uid ON users (supabase_uid);
 
 -- 2. Subscriptions (Tiered Limits & Atomic Quota Counters)
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -134,3 +136,50 @@ CREATE TABLE IF NOT EXISTS webhook_idempotency (
   response_json   JSONB NOT NULL,
   created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- 9. Merchant Customer Payment Modes Profile (Encrypted Configuration)
+CREATE TABLE IF NOT EXISTS payment_profiles (
+  user_id    UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  config_enc TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 10. Automated Ecommerce Order Follow-Up Rules
+CREATE TABLE IF NOT EXISTS followup_rules (
+  id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id               UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  trigger_type          VARCHAR(40) NOT NULL,
+  enabled               BOOLEAN NOT NULL DEFAULT FALSE,
+  device_id             UUID REFERENCES whatsapp_devices(id) ON DELETE SET NULL,
+  delay_hours           INTEGER NOT NULL DEFAULT 0,
+  message_template      TEXT NOT NULL DEFAULT '',
+  include_payment_modes BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, trigger_type)
+);
+
+-- 11. Customer Order Follow-Up & Payment Requests Queue
+CREATE TABLE IF NOT EXISTS customer_followups (
+  id                     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id                UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  device_id              UUID NOT NULL REFERENCES whatsapp_devices(id) ON DELETE CASCADE,
+  trigger_type           VARCHAR(40) NOT NULL,
+  customer_name          VARCHAR(120) NOT NULL DEFAULT '',
+  customer_contact       VARCHAR(80) NOT NULL,
+  order_id               VARCHAR(64) NOT NULL DEFAULT '',
+  product_name           VARCHAR(160) NOT NULL DEFAULT '',
+  amount_display         VARCHAR(48) NOT NULL DEFAULT '',
+  status                 VARCHAR(24) NOT NULL DEFAULT 'SCHEDULED',
+  custom_payment_note    TEXT NOT NULL DEFAULT '',
+  custom_qr_data_url     TEXT NOT NULL DEFAULT '',
+  custom_payment_link    TEXT NOT NULL DEFAULT '',
+  selected_payment_modes JSONB NOT NULL DEFAULT '[]'::jsonb,
+  customer_feedback      TEXT NOT NULL DEFAULT '',
+  last_message_sent      TEXT NOT NULL DEFAULT '',
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  sent_at                TIMESTAMPTZ,
+  completed_at           TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_customer_followups_user_created
+  ON customer_followups (user_id, created_at DESC);

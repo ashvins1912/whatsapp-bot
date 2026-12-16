@@ -35,6 +35,25 @@ export interface ExtractedTelegramUpdate {
 export function extractTelegramUpdate(payload: unknown): ExtractedTelegramUpdate | null {
   if (!payload || typeof payload !== 'object') return null;
   const p = payload as Record<string, unknown>;
+
+  const callbackQuery = p.callback_query as Record<string, unknown> | undefined;
+  if (callbackQuery && typeof callbackQuery === 'object') {
+    const dataText = typeof callbackQuery.data === 'string' ? callbackQuery.data.trim() : '';
+    const msg = callbackQuery.message as Record<string, unknown> | undefined;
+    const chat = msg?.chat as Record<string, unknown> | undefined;
+    const from = callbackQuery.from as Record<string, unknown> | undefined;
+    const chatId = chat?.id !== undefined ? String(chat.id) : '';
+    if (dataText && chatId) {
+      const username = typeof from?.username === 'string' ? `@${from.username}` : '';
+      return {
+        updateId: p.update_id !== undefined ? String(p.update_id) : crypto.randomUUID(),
+        chatId,
+        senderLabel: username || `tg:${chatId}`,
+        text: dataText.slice(0, 1000),
+      };
+    }
+  }
+
   const msg = (p.message || p.edited_message) as Record<string, unknown> | undefined;
   if (!msg || typeof msg !== 'object') return null;
 

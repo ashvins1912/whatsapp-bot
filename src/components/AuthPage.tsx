@@ -1,32 +1,51 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { ArrowRight, Check, Lock, MessageSquare, ShieldCheck } from 'lucide-react';
 import { ApiError, api, type SubscriptionInfo, type UserProfile } from '../lib/api';
+import { getSupabaseClient } from '../lib/supabase';
 import { validatePasswordStrength } from '../lib/securityRules';
+import { useLocale } from '../lib/LocaleContext';
+import { LocaleCurrencyBar } from './LocaleCurrencyBar';
 
 interface AuthPageProps {
   onSuccess: (user: UserProfile, subscription: SubscriptionInfo) => void;
 }
 
 export function AuthPage({ onSuccess }: AuthPageProps) {
+  const { t } = useLocale();
   const [mode, setMode] = useState<'login' | 'register' | 'claim-admin'>('login');
   const [adminConfigured, setAdminConfigured] = useState(true);
+  const [supabaseConfig, setSupabaseConfig] = useState<{
+    enabled: boolean;
+    url: string;
+    anonKey: string;
+  }>({ enabled: false, url: '', anonKey: '' });
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [passcode, setPasscode] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const strength = validatePasswordStrength(password);
 
   useEffect(() => {
     let active = true;
-    api
-      .getAdminStatus()
-      .then((res) => {
-        if (active) setAdminConfigured(res.admin_configured);
-      })
-      .catch(() => {});
+    Promise.allSettled([api.getAdminStatus(), api.getAuthProviders()]).then(
+      ([adminRes, providerRes]) => {
+        if (!active) return;
+        if (adminRes.status === 'fulfilled') {
+          setAdminConfigured(adminRes.value.admin_configured);
+        }
+        if (providerRes.status === 'fulfilled' && providerRes.value.supabase_enabled) {
+          setSupabaseConfig({
+            enabled: true,
+            url: providerRes.value.supabase_url,
+            anonKey: providerRes.value.supabase_anon_key,
+          });
+        }
+      }
+    );
     return () => {
       active = false;
     };
@@ -35,6 +54,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
   function switchMode(next: 'login' | 'register' | 'claim-admin') {
     setMode(next);
     setError(null);
+    setNotice(null);
   }
 
   function fillDemoCredentials() {
@@ -42,11 +62,46 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
     setEmail('demo@relaywa.app');
     setPassword('RelayDemo#2026!');
     setError(null);
+    setNotice(null);
+  }
+
+  async function handleForgotPassword() {
+    setError(null);
+    setNotice(null);
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setError('Enter your email address above first to receive a password reset link.');
+      return;
+    }
+    const sb = getSupabaseClient({
+      url: supabaseConfig.url,
+      anonKey: supabaseConfig.anonKey,
+    });
+    if (!sb) {
+      setError('Password reset service is temporarily unavailable.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const { error: resetError } = await sb.auth.resetPasswordForEmail(trimmedEmail, {
+        redirectTo: window.location.origin,
+      });
+      if (resetError) {
+        setError(resetError.message);
+        return;
+      }
+      setNotice(`Password reset instructions have been sent to ${trimmedEmail}.`);
+    } catch {
+      setError('Unable to send password reset email. Please try again.');
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
+    setNotice(null);
 
     const trimmedEmail = email.trim();
     if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
@@ -70,17 +125,77 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
 
     setSubmitting(true);
     try {
+      if (mode === 'claim-admin') {
+        const result = await api.claimAdmin({
+          name: name.trim(),
+          email: trimmedEmail,
+          password,
+          passcode: passcode.trim() || undefined,
+        });
+        onSuccess(result.user, result.subscription);
+        return;
+      }
+
+      if (supabaseConfig.enabled) {
+        const sb = getSupabaseClient({
+          url: supabaseConfig.url,
+          anonKey: supabaseConfig.anonKey,
+        });
+        if (!sb) {
+          setError('Supabase client could not be initialized.');
+          return;
+        }
+
+        if (mode === 'register') {
+          const { data, error: signUpError } = await sb.auth.signUp({
+            email: trimmedEmail,
+            password,
+            options: {
+              data: { full_name: name.trim() },
+              emailRedirectTo: window.location.origin,
+            },
+          });
+          if (signUpError) {
+            setError(signUpError.message);
+            return;
+          }
+          if (data.session?.access_token) {
+            const result = await api.supabaseSyncSession(
+              data.session.access_token,
+              name.trim()
+            );
+            onSuccess(result.user, result.subscription);
+            return;
+          }
+          setNotice(
+            `Confirmation email sent to ${trimmedEmail}. Please verify your inbox, then sign in.`
+          );
+          setMode('login');
+          setPassword('');
+          return;
+        }
+
+        const { data, error: signInError } = await sb.auth.signInWithPassword({
+          email: trimmedEmail,
+          password,
+        });
+        if (signInError) {
+          setError(signInError.message);
+          return;
+        }
+        if (!data.session?.access_token) {
+          setError('Please confirm your email address in Supabase before signing in.');
+          return;
+        }
+        const result = await api.supabaseSyncSession(data.session.access_token);
+        onSuccess(result.user, result.subscription);
+        return;
+      }
+
       const result =
-        mode === 'claim-admin'
-          ? await api.claimAdmin({
-              name: name.trim(),
-              email: trimmedEmail,
-              password,
-              passcode: passcode.trim() || undefined,
-            })
-          : mode === 'register'
-            ? await api.register({ name: name.trim(), email: trimmedEmail, password })
-            : await api.login({ email: trimmedEmail, password });
+        mode === 'register'
+          ? await api.register({ name: name.trim(), email: trimmedEmail, password })
+          : await api.login({ email: trimmedEmail, password });
       onSuccess(result.user, result.subscription);
     } catch (err) {
       if (err instanceof ApiError) {
@@ -94,25 +209,28 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col justify-center py-12 px-4 sm:px-6 lg:px-8">
+    <div className="min-h-screen bg-slate-50 flex flex-col justify-center py-8 sm:py-12 px-4 sm:px-6 lg:px-8">
+      <div className="mx-auto w-full max-w-5xl mb-6 flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200">
+        <div className="flex items-center gap-2.5">
+          <div className="h-9 w-9 rounded-lg bg-emerald-600 text-white flex items-center justify-center">
+            <MessageSquare className="h-5 w-5" aria-hidden="true" />
+          </div>
+          <span className="font-display text-xl font-bold tracking-tight text-slate-900">
+            {t('brand_name')}
+          </span>
+        </div>
+        <LocaleCurrencyBar variant="auth" />
+      </div>
+
       <div className="mx-auto w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
         {/* Left narrative column */}
-        <div className="lg:col-span-6 flex flex-col justify-between py-4 pr-0 lg:pr-6">
+        <div className="lg:col-span-6 flex flex-col justify-between py-2 lg:pe-6">
           <div>
-            <div className="flex items-center gap-2.5">
-              <div className="h-9 w-9 rounded-lg bg-emerald-600 text-white flex items-center justify-center">
-                <MessageSquare className="h-5 w-5" aria-hidden="true" />
-              </div>
-              <span className="font-display text-xl font-bold tracking-tight text-slate-900">
-                RelayWA
-              </span>
-            </div>
-
-            <h1 className="mt-8 font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 leading-tight [text-wrap:balance]">
-              Multi-tenant WhatsApp automation with strict quota control
+            <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 leading-tight [text-wrap:balance]">
+              {t('auth_hero_title')}
             </h1>
             <p className="mt-4 text-base text-slate-600 leading-relaxed max-w-lg">
-              Connect WhatsApp numbers via live QR pairing, configure keyword and AI Agent workflows in n8n, and enforce monthly outbound limits atomically per tenant.
+              {t('auth_hero_desc')}
             </p>
 
             <dl className="mt-8 space-y-4 border-t border-slate-200 pt-6">
@@ -120,10 +238,10 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                 <Check className="h-5 w-5 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
                   <dt className="text-sm font-semibold text-slate-900">
-                    Isolated GOWA Multi-Device Sessions
+                    {t('auth_feat_1_title')}
                   </dt>
                   <dd className="text-sm text-slate-600">
-                    Every tenant pairs their own WhatsApp device inside the portal while Basic Auth stays on the backend.
+                    {t('auth_feat_1_desc')}
                   </dd>
                 </div>
               </div>
@@ -131,10 +249,10 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                 <ShieldCheck className="h-5 w-5 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
                   <dt className="text-sm font-semibold text-slate-900">
-                    AES-256-GCM &amp; Revocable Session Security
+                    {t('auth_feat_2_title')}
                   </dt>
                   <dd className="text-sm text-slate-600">
-                    Scrypt password hashing, 15-minute revocable tokens with refresh rotation, and encrypted tenant prompts at rest.
+                    {t('auth_feat_2_desc')}
                   </dd>
                 </div>
               </div>
@@ -142,22 +260,18 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                 <Lock className="h-5 w-5 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
                   <dt className="text-sm font-semibold text-slate-900">
-                    TLS Database &amp; Brute-Force Protection
+                    {t('auth_feat_3_title')}
                   </dt>
                   <dd className="text-sm text-slate-600">
-                    TLS-enforced PostgreSQL connections, parameterized queries, and automatic account lockout after 5 failed attempts.
+                    {t('auth_feat_3_desc')}
                   </dd>
                 </div>
               </div>
             </dl>
           </div>
 
-          <div className="mt-8 pt-6 border-t border-slate-200 text-xs text-slate-500 flex flex-wrap items-center gap-2">
-            <span>Free tier: 100 replies/mo</span>
-            <span aria-hidden="true">·</span>
-            <span>Pro: 2,500 replies (Admin-approved free)</span>
-            <span aria-hidden="true">·</span>
-            <span>Business: 15,000 replies (Admin-approved free)</span>
+          <div className="mt-8 pt-6 border-t border-slate-200 text-xs text-slate-500">
+            {t('auth_tiers_line')}
           </div>
         </div>
 
@@ -180,7 +294,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Sign In
+                {t('auth_tab_signin')}
               </button>
               <button
                 type="button"
@@ -193,26 +307,40 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Create Account
+                {t('auth_tab_signup')}
               </button>
             </div>
 
             <div className="mt-6">
-              <h2 className="font-display text-xl font-semibold text-slate-900">
-                {mode === 'login'
-                  ? 'Sign in to your workspace'
-                  : mode === 'claim-admin'
-                    ? 'Claim initial administrator access'
-                    : 'Start with a free WhatsApp bot'}
-              </h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display text-xl font-semibold text-slate-900">
+                  {mode === 'login'
+                    ? t('auth_title_login')
+                    : mode === 'claim-admin'
+                      ? t('auth_title_admin')
+                      : t('auth_title_register')}
+                </h2>
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700 shrink-0">
+                  Secure Sign-In
+                </span>
+              </div>
               <p className="mt-1 text-sm text-slate-600">
                 {mode === 'login'
-                  ? 'Manage connected WhatsApp numbers, bot rules, and monthly usage.'
+                  ? t('auth_sub_login')
                   : mode === 'claim-admin'
-                    ? 'One-time setup to appoint the workspace administrator who approves Pro and Business tier requests.'
-                    : 'New accounts automatically receive the Free tier (1 device, 100 replies/month).'}
+                    ? t('auth_sub_admin')
+                    : t('auth_sub_register')}
               </p>
             </div>
+
+            {notice && (
+              <div
+                role="status"
+                className="mt-5 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900"
+              >
+                {notice}
+              </div>
+            )}
 
             {error && (
               <div
@@ -227,7 +355,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
               {(mode === 'register' || mode === 'claim-admin') && (
                 <div>
                   <label htmlFor="auth-name" className="block text-sm font-medium text-slate-700">
-                    Full Name
+                    {t('auth_name_label')}
                   </label>
                   <input
                     id="auth-name"
@@ -244,7 +372,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
 
               <div>
                 <label htmlFor="auth-email" className="block text-sm font-medium text-slate-700">
-                  Email Address
+                  {t('auth_email_label')}
                 </label>
                 <input
                   id="auth-email"
@@ -259,9 +387,21 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
               </div>
 
               <div>
-                <label htmlFor="auth-password" className="block text-sm font-medium text-slate-700">
-                  Password
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="auth-password" className="block text-sm font-medium text-slate-700">
+                    {t('auth_password_label')}
+                  </label>
+                  {mode === 'login' && supabaseConfig.enabled && (
+                    <button
+                      type="button"
+                      onClick={handleForgotPassword}
+                      disabled={submitting}
+                      className="text-xs font-medium text-emerald-700 hover:text-emerald-800 underline underline-offset-2 cursor-pointer"
+                    >
+                      {t('auth_forgot_password')}
+                    </button>
+                  )}
+                </div>
                 <input
                   id="auth-password"
                   name="password"
@@ -269,7 +409,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                   autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={mode !== 'login' ? '10+ chars, upper, lower, number, symbol' : 'Enter your password'}
+                  placeholder={mode !== 'login' ? '10+ chars, upper, lower, number, symbol' : '••••••••'}
                   className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                 />
 
@@ -301,14 +441,14 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
               {mode === 'claim-admin' && (
                 <div>
                   <label htmlFor="auth-passcode" className="block text-sm font-medium text-slate-700">
-                    Bootstrap Passcode (optional)
+                    {t('auth_passcode_label')}
                   </label>
                   <input
                     id="auth-passcode"
                     type="password"
                     value={passcode}
                     onChange={(e) => setPasscode(e.target.value)}
-                    placeholder="Only required if ADMIN_BOOTSTRAP_PASSCODE is set"
+                    placeholder="Optional admin setup code"
                     className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                   />
                 </div>
@@ -322,15 +462,15 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                 <span>
                   {submitting
                     ? mode === 'login'
-                      ? 'Signing in...'
+                      ? t('auth_submitting_login')
                       : mode === 'claim-admin'
-                        ? 'Provisioning admin...'
-                        : 'Creating workspace...'
+                        ? t('auth_submitting_admin')
+                        : t('auth_submitting_register')
                     : mode === 'login'
-                      ? 'Sign In'
+                      ? t('auth_submit_login')
                       : mode === 'claim-admin'
-                        ? 'Create Administrator Account'
-                        : 'Create Free Account'}
+                        ? t('auth_submit_admin')
+                        : t('auth_submit_register')}
                 </span>
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -339,7 +479,9 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
             {mode === 'login' && (
               <div className="mt-5 pt-5 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
                 <span className="text-xs text-slate-500">
-                  Want to inspect a pre-populated workspace?
+                  {supabaseConfig.enabled
+                    ? t('auth_supabase_footer')
+                    : t('auth_demo_prompt')}
                 </span>
                 <div className="flex items-center gap-4">
                   {!adminConfigured && (
@@ -348,16 +490,18 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                       onClick={() => switchMode('claim-admin')}
                       className="text-xs font-semibold text-slate-700 hover:text-slate-900 underline underline-offset-2 whitespace-nowrap cursor-pointer"
                     >
-                      First-Time Admin Setup
+                      {t('auth_claim_admin_btn')}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={fillDemoCredentials}
-                    className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    Fill Demo Account
-                  </button>
+                  {!supabaseConfig.enabled && (
+                    <button
+                      type="button"
+                      onClick={fillDemoCredentials}
+                      className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {t('auth_fill_demo')}
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -369,7 +513,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                   onClick={() => switchMode('login')}
                   className="text-xs font-medium text-slate-600 hover:text-slate-900 underline underline-offset-2 cursor-pointer"
                 >
-                  Back to Sign In
+                  {t('auth_back_signin')}
                 </button>
               </div>
             )}

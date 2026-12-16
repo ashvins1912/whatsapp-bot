@@ -1,6 +1,13 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Check, Copy, Download, Play, Terminal } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, Copy, Download, Play, ShieldCheck, Terminal } from 'lucide-react';
 import { ApiError, api, type WebhookTestResult, type WhatsAppDevice } from '../lib/api';
+import { CHANNEL_META } from '../lib/channelMeta';
+import {
+  getFriendlyEmotionLabel,
+  getFriendlyMatcherLabel,
+  getFriendlyStrategyLabel,
+} from '../lib/affectiveEngine';
+import { useLocale } from '../lib/LocaleContext';
 
 interface AutomationGuideViewProps {
   devices: WhatsAppDevice[];
@@ -8,15 +15,17 @@ interface AutomationGuideViewProps {
 }
 
 export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationGuideViewProps) {
+  const { t } = useLocale();
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(
     () => devices.find((d) => d.bot_active)?.id || devices[0]?.id || ''
   );
   const [senderPhone, setSenderPhone] = useState('+14155550133');
-  const [messageText, setMessageText] = useState('Can you send me pricing?');
+  const [messageText, setMessageText] = useState('bhaiya kimat kya hai?');
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<WebhookTestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [showDeveloperTools, setShowDeveloperTools] = useState(false);
   const [workflowJson, setWorkflowJson] = useState<string>('');
   const [copied, setCopied] = useState(false);
   const [copiedCurl, setCopiedCurl] = useState(false);
@@ -28,6 +37,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
   }, [devices, selectedDeviceId]);
 
   useEffect(() => {
+    if (!showDeveloperTools || workflowJson) return;
     let active = true;
     fetch('/api/n8n/workflow', { credentials: 'include' })
       .then((res) => (res.ok ? res.text() : ''))
@@ -38,12 +48,12 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
     return () => {
       active = false;
     };
-  }, []);
+  }, [showDeveloperTools, workflowJson]);
 
   async function handleTestWebhook(e: FormEvent) {
     e.preventDefault();
     if (!selectedDeviceId) {
-      setError('Connect at least one WhatsApp device first.');
+      setError('Add and turn on at least one messaging channel first.');
       return;
     }
     setError(null);
@@ -58,9 +68,9 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
       await onRefreshDashboard();
     } catch (err) {
       if (err instanceof ApiError) {
-        setError(`${err.message} (HTTP ${err.status})`);
+        setError(err.message);
       } else {
-        setError('Failed to simulate n8n webhook.');
+        setError('Could not run the live reply test.');
       }
       await onRefreshDashboard();
     } finally {
@@ -81,14 +91,14 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'multi-tenant-gowa-n8n.json';
+    a.download = 'relaywa-automation-workflow.json';
     a.click();
     URL.revokeObjectURL(url);
   }
 
   async function handleCopyCurl() {
     const dev = devices.find((d) => d.id === selectedDeviceId);
-    const gowaId = dev?.gowa_device_id || 'your-gowa-device-id';
+    const gowaId = dev?.gowa_device_id || 'your-channel-id';
     const cmd = [
       `curl -X POST "${window.location.origin}/api/internal/n8n/authorize-and-reply" \\`,
       `  -H "Content-Type: application/json" \\`,
@@ -105,42 +115,51 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
     window.setTimeout(() => setCopiedCurl(false), 2000);
   }
 
+  const routeLabel =
+    result?.route_used === 'keyword'
+      ? `Keyword Rule${result.matched_trigger ? ` ("${result.matched_trigger}")` : ''}`
+      : result?.route_used === 'ai_agent'
+        ? 'Smart AI Assistant'
+        : result?.route_used === 'welcome'
+          ? 'Welcome Greeting'
+          : 'No Matching Rule';
+
   return (
     <div className="space-y-6">
-      {/* Live n8n Webhook Simulator */}
-      <section aria-label="n8n webhook quota simulator" className="bg-white border border-slate-200 rounded-xl p-6">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-4 border-b border-slate-200">
-          <div>
-            <h2 className="font-display text-lg font-semibold text-slate-900">
-              Live Omnichannel Quota &amp; Routing Tester
-            </h2>
-            <p className="mt-0.5 text-sm text-slate-600">
-              Trigger an inbound message event against any connected WhatsApp, Telegram, Instagram, or Web Chat channel.
-            </p>
-          </div>
-          <div className="flex items-center gap-3 shrink-0">
-            <span className="font-mono text-xs text-slate-500 hidden md:inline">
-              POST /api/internal/n8n/authorize-and-reply
-            </span>
-            <button
-              type="button"
-              onClick={handleCopyCurl}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
-            >
-              {copiedCurl ? (
-                <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-              <span>{copiedCurl ? 'Copied cURL' : 'Copy cURL'}</span>
-            </button>
-          </div>
+      {/* Live Customer Reply Tester */}
+      <section aria-label="Live customer reply tester" className="bg-white border border-slate-200 rounded-xl p-6">
+        <div className="pb-4 border-b border-slate-200">
+          <h2 className="font-display text-lg font-semibold text-slate-900">
+            {t('auto_sim_title')}
+          </h2>
+          <p className="mt-0.5 text-sm text-slate-600">
+            {t('auto_sim_subtitle')}
+          </p>
         </div>
 
-        <form onSubmit={handleTestWebhook} className="mt-5 grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
+        <div className="mt-4 flex flex-wrap gap-2">
+          {[
+            'bhaiya kimat kya hai?',
+            'mera order #ORD-1042 kaha hai bahut late ho gaya!!',
+            'upi ya qr code bhejo #ORD-1048',
+            'hi pricing aur hours batao',
+            'precio por favor',
+          ].map((presetMsg) => (
+            <button
+              key={presetMsg}
+              type="button"
+              onClick={() => setMessageText(presetMsg)}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-700 hover:border-emerald-600 hover:text-emerald-800 cursor-pointer"
+            >
+              {presetMsg}
+            </button>
+          ))}
+        </div>
+
+        <form onSubmit={handleTestWebhook} className="mt-4 grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
           <div className="md:col-span-4">
             <label htmlFor="sim-device" className="block text-xs font-medium text-slate-700">
-              Target Bot Channel
+              {t('auto_target_channel')}
             </label>
             <select
               id="sim-device"
@@ -149,11 +168,12 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
               className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
             >
               {devices.length === 0 ? (
-                <option value="">No channels available</option>
+                <option value="">No channels added yet</option>
               ) : (
                 devices.map((d) => (
                   <option key={d.id} value={d.id}>
-                    [{d.channel_type}] {d.gowa_device_id} ({d.bot_active ? 'Bot ON' : 'Bot OFF'})
+                    {CHANNEL_META[d.channel_type || 'WHATSAPP_GOWA'].shortLabel} · {d.gowa_device_id} (
+                    {d.bot_active ? t('channels_bot_on') : t('channels_bot_off')})
                   </option>
                 ))
               )}
@@ -162,7 +182,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
 
           <div className="md:col-span-3">
             <label htmlFor="sim-phone" className="block text-xs font-medium text-slate-700">
-              Sender Handle / Phone
+              {t('auto_sender')}
             </label>
             <input
               id="sim-phone"
@@ -175,14 +195,14 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
 
           <div className="md:col-span-3">
             <label htmlFor="sim-message" className="block text-xs font-medium text-slate-700">
-              Incoming Customer Message
+              {t('auto_message')}
             </label>
             <input
               id="sim-message"
               type="text"
               value={messageText}
               onChange={(e) => setMessageText(e.target.value)}
-              placeholder="e.g. pricing or shipping status?"
+              placeholder={t('config_dry_run_placeholder')}
               className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
             />
           </div>
@@ -194,7 +214,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
               className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
             >
               <Play className="h-4 w-4" aria-hidden="true" />
-              <span>{running ? 'Running...' : 'Simulate'}</span>
+              <span>{running ? '...' : t('auto_simulate_btn')}</span>
             </button>
           </div>
         </form>
@@ -206,124 +226,214 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
         )}
 
         {result && (
-          <div className="mt-5 rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-2">
-            <div className="flex flex-wrap items-center gap-3 text-xs">
-              <span className="font-semibold text-slate-900">
-                Authorization: {result.allowed ? 'Allowed' : 'Blocked'}
-              </span>
-              <span aria-hidden="true" className="text-slate-300">·</span>
-              <span className="text-slate-600">
-                Route: <strong className="font-mono text-slate-900">{result.route_used}</strong>
-              </span>
-              <span aria-hidden="true" className="text-slate-300">·</span>
-              <span className="font-mono text-slate-600 tabular-nums">
-                Remaining Quota: {result.remaining_quota.toLocaleString()}
-              </span>
+          <div className="mt-5 rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="font-semibold text-slate-900">
+                  Status: {result.allowed ? 'Ready to Reply' : 'Paused'}
+                </span>
+                <span aria-hidden="true" className="text-slate-300">·</span>
+                <span className="text-slate-600">
+                  Handled by: <strong className="text-slate-900">{routeLabel}</strong>
+                </span>
+                <span aria-hidden="true" className="text-slate-300">·</span>
+                <span className="text-slate-600 tabular-nums">
+                  Replies left: <strong className="text-slate-900">{result.remaining_quota.toLocaleString()}</strong>
+                </span>
+              </div>
+
+              {result.affective_analysis?.qualityAssurance && (
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
+                  <ShieldCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                  <span>
+                    Quality Score {result.affective_analysis.qualityAssurance.score}/100 ·{' '}
+                    {result.affective_analysis.qualityAssurance.summaryLabel}
+                  </span>
+                </span>
+              )}
             </div>
-            <p className="text-sm text-slate-800 bg-white border border-slate-200 rounded-lg p-3">
+
+            {result.affective_analysis && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs">
+                <div>
+                  <div className="text-slate-400">Customer Language</div>
+                  <div className="font-semibold text-slate-900">
+                    {result.affective_analysis.detectedLanguageLabel}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-400">Customer Mood</div>
+                  <div className="font-semibold text-slate-900">
+                    {getFriendlyEmotionLabel(result.affective_analysis.emotion)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-400">Reply Approach</div>
+                  <div className="font-semibold text-slate-900">
+                    {getFriendlyStrategyLabel(result.affective_analysis.strategy)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-400">How It Matched</div>
+                  <div className="font-semibold text-slate-900">
+                    {getFriendlyMatcherLabel(
+                      result.affective_analysis.matchAlgorithm,
+                      result.affective_analysis.matchConfidence
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {result.affective_analysis?.entities?.orderId && (
+              <div className="text-xs font-medium text-emerald-800">
+                Order detected automatically: #{result.affective_analysis.entities.orderId}
+              </div>
+            )}
+
+            <p className="text-sm text-slate-800 bg-white border border-slate-200 rounded-lg p-3.5 whitespace-pre-wrap leading-relaxed">
               {result.reply_text}
             </p>
+
+            {result.payment_qr_url && (
+              <div className="bg-white border border-slate-200 rounded-lg p-3 inline-flex items-center gap-3">
+                <img
+                  src={result.payment_qr_url}
+                  alt="Customer Payment QR Code"
+                  className="h-24 w-24 rounded-lg border border-slate-200 object-contain bg-white"
+                />
+                <div className="text-xs text-slate-600">
+                  <div className="font-semibold text-slate-900">Payment QR Code Attached</div>
+                  <div>Shared automatically with your customer reply</div>
+                </div>
+              </div>
+            )}
+
+            {result.interactive_options && result.interactive_options.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-slate-500 mr-1">Quick-reply buttons:</span>
+                {result.interactive_options.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setMessageText(opt.payload)}
+                    className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 cursor-pointer"
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </section>
 
-      {/* Omnichannel Webhook Reference */}
-      <section aria-label="Omnichannel webhook endpoints" className="bg-white border border-slate-200 rounded-xl p-6">
-        <h2 className="font-display text-lg font-semibold text-slate-900">
-          Omnichannel Integration Endpoints
-        </h2>
-        <p className="mt-0.5 text-sm text-slate-600">
-          All channels enforce your atomic monthly reply quota, keyword rules, and encrypted AI system prompt.
-        </p>
-
-        <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-            <div className="font-semibold text-slate-900">Telegram Bot API Webhook</div>
-            <div className="mt-1 font-mono text-slate-700 break-all">
-              POST /api/webhooks/telegram/:slug
-            </div>
-            <p className="mt-1.5 text-slate-600">
-              Verifies <span className="font-mono">X-Telegram-Bot-Api-Secret-Token</span> and automatically replies via Telegram <span className="font-mono">sendMessage</span>.
-            </p>
-          </div>
-
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-            <div className="font-semibold text-slate-900">Instagram DM Webhook (Meta Graph v21.0)</div>
-            <div className="mt-1 font-mono text-slate-700 break-all">
-              GET/POST /api/webhooks/instagram/:slug
-            </div>
-            <p className="mt-1.5 text-slate-600">
-              Handles Meta <span className="font-mono">hub.challenge</span> verification and validates <span className="font-mono">X-Hub-Signature-256</span> HMAC-SHA256 payloads.
-            </p>
-          </div>
-
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-            <div className="font-semibold text-slate-900">Embeddable Web Chat UI Widget</div>
-            <div className="mt-1 font-mono text-slate-700 break-all">
-              &lt;script src=&quot;/widget.js&quot; data-channel=&quot;:slug&quot;&gt;
-            </div>
-            <p className="mt-1.5 text-slate-600">
-              Enforces per-channel <span className="font-mono">allowed_origins</span> CORS allowlisting and rate-limited visitor chat sessions.
-            </p>
-          </div>
-
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-            <div className="font-semibold text-slate-900">WhatsApp GOWA + n8n Gateway</div>
-            <div className="mt-1 font-mono text-slate-700 break-all">
-              POST /api/internal/n8n/authorize-and-reply
-            </div>
-            <p className="mt-1.5 text-slate-600">
-              Protected by <span className="font-mono">x-internal-secret</span> and <span className="font-mono">x-idempotency-key</span> deduplication.
-            </p>
-          </div>
-        </div>
-      </section>
-
-      {/* Importable n8n Workflow JSON */}
-      <section aria-label="Importable n8n workflow template" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-6 py-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+      {/* Optional Developer Setup (Collapsed by Default) */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <button
+          type="button"
+          aria-expanded={showDeveloperTools}
+          onClick={() => setShowDeveloperTools((prev) => !prev)}
+          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-50 transition-colors cursor-pointer"
+        >
           <div className="flex items-center gap-2.5">
-            <Terminal className="h-5 w-5 text-slate-700" aria-hidden="true" />
+            <Terminal className="h-4 w-4 text-slate-600" aria-hidden="true" />
             <div>
-              <h2 className="font-display text-lg font-semibold text-slate-900">
-                Multi-Tenant n8n Workflow (multi-tenant-gowa-n8n.json)
-              </h2>
-              <p className="text-xs text-slate-600">
-                Import this JSON directly into n8n and set BACKEND_URL, INTERNAL_N8N_SECRET, and GOWA_BASE_URL environment variables.
-              </p>
+              <div className="text-sm font-semibold text-slate-900">{t('auto_endpoints_title')}</div>
+              <div className="text-xs text-slate-500">
+                Only needed if connecting custom apps or external automation tools yourself.
+              </div>
             </div>
           </div>
+          {showDeveloperTools ? (
+            <ChevronUp className="h-4 w-4 text-slate-500 shrink-0" aria-hidden="true" />
+          ) : (
+            <ChevronDown className="h-4 w-4 text-slate-500 shrink-0" aria-hidden="true" />
+          )}
+        </button>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleCopyWorkflow}
-              disabled={!workflowJson}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
-            >
-              {copied ? (
-                <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-              <span>{copied ? 'Copied' : 'Copy JSON'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleDownloadWorkflow}
-              disabled={!workflowJson}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap cursor-pointer"
-            >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Download JSON</span>
-            </button>
+        {showDeveloperTools && (
+          <div className="px-6 pb-6 pt-2 border-t border-slate-200 space-y-6">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-xs text-slate-600">
+                Channel connection addresses &amp; copyable request example
+              </span>
+              <button
+                type="button"
+                onClick={handleCopyCurl}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+              >
+                {copiedCurl ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{copiedCurl ? 'Copied Test Command' : 'Copy Test Command'}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+                <div className="font-semibold text-slate-900">Telegram Incoming Link</div>
+                <div className="mt-1 font-mono text-slate-700 break-all">
+                  POST /api/webhooks/telegram/:slug
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+                <div className="font-semibold text-slate-900">Instagram Incoming Link</div>
+                <div className="mt-1 font-mono text-slate-700 break-all">
+                  GET/POST /api/webhooks/instagram/:slug
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+                <div className="font-semibold text-slate-900">Website Chat Box Script</div>
+                <div className="mt-1 font-mono text-slate-700 break-all">
+                  &lt;script src=&quot;/widget.js&quot; data-channel=&quot;:slug&quot;&gt;
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+                <div className="font-semibold text-slate-900">External Reply Gateway</div>
+                <div className="mt-1 font-mono text-slate-700 break-all">
+                  POST /api/internal/n8n/authorize-and-reply
+                </div>
+              </div>
+            </div>
+
+            <div className="border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-3">
+                <div className="text-xs font-semibold text-slate-900">{t('auto_workflow_title')}</div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCopyWorkflow}
+                    disabled={!workflowJson}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+                  >
+                    {copied ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>{copied ? 'Copied' : 'Copy File'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadWorkflow}
+                    disabled={!workflowJson}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Download File</span>
+                  </button>
+                </div>
+              </div>
+              <pre className="p-4 bg-slate-900 text-slate-100 font-mono text-xs overflow-x-auto max-h-64 leading-relaxed">
+                {workflowJson || 'Loading workflow template...'}
+              </pre>
+            </div>
           </div>
-        </div>
-
-        <pre className="p-6 bg-slate-900 text-slate-100 font-mono text-xs overflow-x-auto max-h-96 leading-relaxed">
-          {workflowJson || 'Loading workflow definition...'}
-        </pre>
-      </section>
+        )}
+      </div>
     </div>
   );
 }

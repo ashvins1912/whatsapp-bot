@@ -1,8 +1,36 @@
 import { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, KeyRound, Lock, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { ApiError, api, type SecurityOverviewResponse } from '../lib/api';
+import { useLocale } from '../lib/LocaleContext';
+
+const FRIENDLY_EVENT_LABELS: Record<string, string> = {
+  LOGIN_SUCCESS: 'Signed In',
+  LOGIN_FAILED_LOCKED: 'Sign-In Temporarily Locked',
+  REGISTER_SUCCESS: 'Account Created',
+  SUPABASE_AUTH_SYNC: 'Verified Sign-In',
+  TOKEN_REUSE_DETECTED: 'Suspicious Token Blocked',
+  SESSIONS_REVOKED_OTHERS: 'Other Devices Signed Out',
+  DEVICE_CREATED: 'Channel Added',
+  DEVICE_DELETED: 'Channel Removed',
+  PLAN_UPGRADED: 'Plan Updated',
+  PLAN_REQUEST_SUBMITTED: 'Plan Upgrade Requested',
+  PLAN_REQUEST_APPROVED: 'Plan Request Approved',
+  PLAN_REQUEST_REJECTED: 'Plan Request Declined',
+  ADMIN_CLAIMED: 'Admin Setup Completed',
+};
+
+function formatFriendlyDeviceAgent(ua: string): string {
+  const lower = ua.toLowerCase();
+  if (lower.includes('iphone') || lower.includes('ipad')) return 'iPhone / iPad Browser';
+  if (lower.includes('android')) return 'Android Phone / Tablet';
+  if (lower.includes('macintosh') || lower.includes('mac os')) return 'Mac Browser';
+  if (lower.includes('windows')) return 'Windows Browser';
+  if (lower.includes('linux')) return 'Linux / Desktop Browser';
+  return 'Web Browser';
+}
 
 export function SecuritySessionsView() {
+  const { t } = useLocale();
   const [data, setData] = useState<SecurityOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [revoking, setRevoking] = useState(false);
@@ -19,7 +47,7 @@ export function SecuritySessionsView() {
       if (err instanceof ApiError) {
         setError(err.message);
       } else {
-        setError('Unable to load security overview.');
+        setError('Unable to load account protection details.');
       }
     } finally {
       setLoading(false);
@@ -38,15 +66,15 @@ export function SecuritySessionsView() {
       const res = await api.revokeOtherSessions();
       setNotice(
         res.revoked_count > 0
-          ? `Revoked ${res.revoked_count} other active session(s).`
-          : 'No other active sessions found.'
+          ? `Signed out ${res.revoked_count} other device(s).`
+          : 'No other devices are currently signed in.'
       );
       await loadOverview();
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
       } else {
-        setError('Failed to revoke other sessions.');
+        setError('Could not sign out other devices.');
       }
     } finally {
       setRevoking(false);
@@ -66,17 +94,17 @@ export function SecuritySessionsView() {
 
   return (
     <div className="space-y-6">
-      {/* Cryptographic & Connection Protections */}
-      <section aria-label="Security protections summary" className="bg-white border border-slate-200 rounded-xl p-6">
+      {/* Account & Data Protection Summary */}
+      <section aria-label="Account protection summary" className="bg-white border border-slate-200 rounded-xl p-6">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-slate-200">
           <div className="flex items-center gap-2.5">
             <ShieldCheck className="h-5 w-5 text-emerald-600" aria-hidden="true" />
             <div>
               <h2 className="font-display text-lg font-semibold text-slate-900">
-                Data, Session &amp; Database Security Controls
+                {t('sec_title')}
               </h2>
               <p className="text-sm text-slate-600">
-                Active cryptographic and transport safeguards protecting your workspace credentials and database rows.
+                {t('sec_subtitle')}
               </p>
             </div>
           </div>
@@ -93,56 +121,56 @@ export function SecuritySessionsView() {
         {posture && (
           <dl className="mt-5 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 text-sm">
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-              <dt className="text-xs font-medium text-slate-500">Password Hashing</dt>
-              <dd className="mt-1 font-mono text-xs font-semibold text-slate-900">
+              <dt className="text-xs font-medium text-slate-500">Password Safety</dt>
+              <dd className="mt-1 text-xs font-semibold text-slate-900">
                 {posture.password_kdf}
               </dd>
             </div>
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-              <dt className="text-xs font-medium text-slate-500">At-Rest Prompt Encryption</dt>
-              <dd className="mt-1 font-mono text-xs font-semibold text-slate-900">
+              <dt className="text-xs font-medium text-slate-500">Connected App Keys</dt>
+              <dd className="mt-1 text-xs font-semibold text-slate-900">
                 {posture.field_encryption}
               </dd>
             </div>
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-              <dt className="text-xs font-medium text-slate-500">Session Token Lifecycle</dt>
-              <dd className="mt-1 font-mono text-xs font-semibold text-slate-900">
+              <dt className="text-xs font-medium text-slate-500">Sign-In Protection</dt>
+              <dd className="mt-1 text-xs font-semibold text-slate-900">
                 {posture.session_model}
               </dd>
             </div>
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-              <dt className="text-xs font-medium text-slate-500">Database Connection &amp; TLS</dt>
-              <dd className="mt-1 font-mono text-xs font-semibold text-slate-900">
-                {posture.db_engine.toUpperCase()} · {posture.db_ssl_active ? 'TLS 1.2+ Verified' : 'Local Embedded WAL'}
+              <dt className="text-xs font-medium text-slate-500">Data Storage</dt>
+              <dd className="mt-1 text-xs font-semibold text-slate-900">
+                {posture.db_engine} · {posture.db_ssl_active ? 'Encrypted Connection' : 'Protected Local Vault'}
               </dd>
             </div>
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-              <dt className="text-xs font-medium text-slate-500">Brute-Force Defense</dt>
-              <dd className="mt-1 font-mono text-xs font-semibold text-slate-900">
+              <dt className="text-xs font-medium text-slate-500">Guessing Protection</dt>
+              <dd className="mt-1 text-xs font-semibold text-slate-900">
                 {posture.brute_force_lockout}
               </dd>
             </div>
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-              <dt className="text-xs font-medium text-slate-500">Transport Layer</dt>
-              <dd className="mt-1 font-mono text-xs font-semibold text-slate-900">
-                {posture.transport_tls ? 'HTTPS + HSTS + Partitioned Cookies' : 'Local HTTP Strict SameSite'}
+              <dt className="text-xs font-medium text-slate-500">Browser Connection</dt>
+              <dd className="mt-1 text-xs font-semibold text-slate-900">
+                {posture.transport_tls ? 'Private Encrypted HTTPS' : 'Protected Private Connection'}
               </dd>
             </div>
           </dl>
         )}
       </section>
 
-      {/* Active Revocable Sessions */}
-      <section aria-label="Active sessions" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      {/* Signed-In Devices */}
+      <section aria-label="Signed-in devices" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-6 py-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div className="flex items-center gap-2.5">
             <KeyRound className="h-5 w-5 text-slate-700" aria-hidden="true" />
             <div>
               <h2 className="font-display text-lg font-semibold text-slate-900">
-                Active Revocable Sessions
+                {t('sec_sessions_title')}
               </h2>
               <p className="text-xs text-slate-600">
-                Each session binds a hashed 15-minute JWT ID (jti) and rotating HttpOnly refresh token.
+                Each device uses a private sign-in key that you can disconnect here anytime.
               </p>
             </div>
           </div>
@@ -154,7 +182,7 @@ export function SecuritySessionsView() {
             className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 whitespace-nowrap cursor-pointer"
           >
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{revoking ? 'Revoking...' : 'Revoke All Other Sessions'}</span>
+            <span>{revoking ? '...' : t('sec_revoke_others')}</span>
           </button>
         </div>
 
@@ -173,11 +201,11 @@ export function SecuritySessionsView() {
           <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
             <thead className="bg-slate-50 text-xs font-medium text-slate-500">
               <tr>
-                <th scope="col" className="py-3 pl-6 pr-3">Session</th>
-                <th scope="col" className="py-3 px-3">IP Hash</th>
-                <th scope="col" className="py-3 px-3">Client Agent</th>
+                <th scope="col" className="py-3 pl-6 pr-3">Status</th>
+                <th scope="col" className="py-3 px-3">Device ID</th>
+                <th scope="col" className="py-3 px-3">Browser / App</th>
                 <th scope="col" className="py-3 px-3">Last Active</th>
-                <th scope="col" className="py-3 pl-3 pr-6 text-right">Expires</th>
+                <th scope="col" className="py-3 pl-3 pr-6 text-right">Valid Until</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 bg-white">
@@ -187,17 +215,17 @@ export function SecuritySessionsView() {
                     {sess.is_current ? (
                       <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700">
                         <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Current Session</span>
+                        <span>This Device</span>
                       </span>
                     ) : (
-                      <span className="text-xs text-slate-600">Active Session</span>
+                      <span className="text-xs text-slate-600">Signed In</span>
                     )}
                   </td>
                   <td className="py-3 px-3 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
                     {sess.ip_fingerprint}
                   </td>
                   <td className="py-3 px-3 text-xs text-slate-700 max-w-xs truncate">
-                    {sess.user_agent}
+                    {formatFriendlyDeviceAgent(sess.user_agent)}
                   </td>
                   <td className="py-3 px-3 font-mono text-xs text-slate-500 tabular-nums whitespace-nowrap">
                     {new Date(sess.last_seen_at).toLocaleString('en-US', {
@@ -221,16 +249,16 @@ export function SecuritySessionsView() {
         </div>
       </section>
 
-      {/* Security Audit Trail */}
-      <section aria-label="Security audit trail" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      {/* Recent Security Activity */}
+      <section aria-label="Recent security activity" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-6 py-5 border-b border-slate-200 flex items-center gap-2.5">
           <Lock className="h-5 w-5 text-slate-700" aria-hidden="true" />
           <div>
             <h2 className="font-display text-lg font-semibold text-slate-900">
-              Security Audit Trail
+              {t('sec_audit_title')}
             </h2>
             <p className="text-xs text-slate-600">
-              Immutable server-side record of logins, lockouts, session revocations, and plan mutations.
+              A timeline of recent sign-ins, plan changes, and connected channel updates.
             </p>
           </div>
         </div>
@@ -239,24 +267,24 @@ export function SecuritySessionsView() {
           <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
             <thead className="bg-slate-50 text-xs font-medium text-slate-500">
               <tr>
-                <th scope="col" className="py-3 pl-6 pr-3">Event</th>
-                <th scope="col" className="py-3 px-3">Detail</th>
-                <th scope="col" className="py-3 px-3">IP Hash</th>
-                <th scope="col" className="py-3 pl-3 pr-6 text-right">Timestamp</th>
+                <th scope="col" className="py-3 pl-6 pr-3">Activity</th>
+                <th scope="col" className="py-3 px-3">Details</th>
+                <th scope="col" className="py-3 px-3">Reference</th>
+                <th scope="col" className="py-3 pl-3 pr-6 text-right">Time</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 bg-white">
               {(data?.audit_logs || []).length === 0 ? (
                 <tr>
                   <td colSpan={4} className="px-6 py-8 text-center text-xs text-slate-500">
-                    Security events will appear here after authentication and workspace actions.
+                    Recent account activity will appear here as you sign in and manage channels.
                   </td>
                 </tr>
               ) : (
                 (data?.audit_logs || []).map((ev) => (
                   <tr key={ev.id} className="hover:bg-slate-50">
-                    <td className="py-2.5 pl-6 pr-3 font-mono text-xs font-semibold text-slate-900 whitespace-nowrap">
-                      {ev.event_type}
+                    <td className="py-2.5 pl-6 pr-3 text-xs font-semibold text-slate-900 whitespace-nowrap">
+                      {FRIENDLY_EVENT_LABELS[ev.event_type] || ev.event_type}
                     </td>
                     <td className="py-2.5 px-3 text-xs text-slate-600">
                       {ev.detail}

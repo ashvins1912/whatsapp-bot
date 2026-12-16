@@ -10,6 +10,23 @@ import type {
   UserRole,
 } from './quotaRules';
 import type { ChannelCredentialsConfig, RedactedChannelSummary } from './channelMeta';
+import type { AffectiveAnalysis, InteractiveReplyOption } from './affectiveEngine';
+import type { GeoCurrencyResolution, SupportedCurrencyCode } from './geoCurrency';
+import type {
+  CustomerFollowupTask,
+  CustomerPaymentProfile,
+  FollowupRuleConfig,
+  FollowupStatus,
+  FollowupTriggerType,
+  PaymentModeKey,
+} from './commerceFollowup';
+import { signOutSupabase } from './supabase';
+
+export interface AuthProvidersResponse {
+  supabase_enabled: boolean;
+  supabase_url: string;
+  supabase_anon_key: string;
+}
 
 export interface UserProfile {
   id: string;
@@ -89,6 +106,9 @@ export interface WebhookTestResult {
   route_used?: 'keyword' | 'ai_agent' | 'welcome' | 'none';
   matched_trigger?: string | null;
   reply_text?: string;
+  affective_analysis?: AffectiveAnalysis;
+  interactive_options?: InteractiveReplyOption[];
+  payment_qr_url?: string | null;
   remaining_quota: number;
   messages_used_this_cycle?: number;
   monthly_message_limit?: number;
@@ -158,9 +178,14 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
 
 // Short-lived access token kept strictly in JS memory (never localStorage/sessionStorage)
 let memoryToken: string | null = null;
+let activeCurrencyCode: SupportedCurrencyCode | null = null;
 
 export function setMemoryToken(token: string | null): void {
   memoryToken = token;
+}
+
+export function setActiveApiCurrency(currency: SupportedCurrencyCode | null): void {
+  activeCurrencyCode = currency;
 }
 
 export class ApiError extends Error {
@@ -209,6 +234,9 @@ async function request<T>(path: string, init: RequestInit = {}, allowRetry = tru
   if (memoryToken) {
     headers['Authorization'] = `Bearer ${memoryToken}`;
   }
+  if (activeCurrencyCode) {
+    headers['X-Currency'] = activeCurrencyCode;
+  }
 
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
@@ -221,6 +249,7 @@ async function request<T>(path: string, init: RequestInit = {}, allowRetry = tru
     allowRetry &&
     !path.startsWith('/api/auth/login') &&
     !path.startsWith('/api/auth/register') &&
+    !path.startsWith('/api/auth/supabase-session') &&
     !path.startsWith('/api/auth/refresh')
   ) {
     const refreshed = await tryRefreshAccessToken();
@@ -279,6 +308,7 @@ export const api = {
     try {
       await request('/api/auth/logout', { method: 'POST' }, false);
     } finally {
+      await signOutSupabase();
       setMemoryToken(null);
     }
   },
@@ -293,6 +323,27 @@ export const api = {
     if (res.authenticated && res.token) {
       setMemoryToken(res.token);
     }
+    return res;
+  },
+
+  async getAuthProviders() {
+    return request<AuthProvidersResponse>('/api/auth/providers', {}, false);
+  },
+
+  async supabaseSyncSession(access_token: string, name?: string) {
+    const res = await request<{
+      token: string;
+      user: UserProfile;
+      subscription: SubscriptionInfo;
+    }>(
+      '/api/auth/supabase-session',
+      {
+        method: 'POST',
+        body: JSON.stringify({ access_token, ...(name ? { name } : {}) }),
+      },
+      false
+    );
+    setMemoryToken(res.token);
     return res;
   },
 
@@ -455,6 +506,19 @@ export const api = {
     );
   },
 
+  async getLocaleContext(params?: { lat?: number; lon?: number; timeZone?: string }) {
+    const search = new URLSearchParams();
+    if (typeof params?.lat === 'number' && typeof params?.lon === 'number') {
+      search.set('lat', String(params.lat));
+      search.set('lon', String(params.lon));
+    }
+    if (params?.timeZone) {
+      search.set('tz', params.timeZone);
+    }
+    const qs = search.toString();
+    return request<GeoCurrencyResolution>(`/api/locale/context${qs ? `?${qs}` : ''}`, {}, false);
+  },
+
   async sendWidgetMessage(
     channelSlug: string,
     payload: { session_id: string; client_msg_id: string; message_text: string }
@@ -463,5 +527,101 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  async getPaymentProfile() {
+    return request<{ profile: CustomerPaymentProfile }>('/api/payments/profile');
+  },
+
+  async savePaymentProfile(profile: Partial<CustomerPaymentProfile>) {
+    return request<{ profile: CustomerPaymentProfile }>('/api/payments/profile', {
+      method: 'PUT',
+      body: JSON.stringify(profile),
+    });
+  },
+
+  async listFollowupRules() {
+    return request<{ rules: FollowupRuleConfig[] }>('/api/followups/rules');
+  },
+
+  async saveFollowupRule(
+    triggerType: FollowupTriggerType,
+    payload: {
+      enabled: boolean;
+      device_id: string;
+      delay_hours: number;
+      message_template: string;
+      include_payment_modes: boolean;
+    }
+  ) {
+    return request<{ rule: FollowupRuleConfig }>(
+      `/api/followups/rules/${encodeURIComponent(triggerType)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  async listFollowupTasks() {
+    return request<{ tasks: CustomerFollowupTask[] }>('/api/followups/tasks');
+  },
+
+  async createFollowupTask(payload: {
+    device_id: string;
+    trigger_type: FollowupTriggerType;
+    customer_name: string;
+    customer_contact: string;
+    order_id: string;
+    product_name: string;
+    amount_display: string;
+    custom_payment_note?: string;
+    custom_qr_data_url?: string;
+    custom_payment_link?: string;
+    selected_payment_modes?: PaymentModeKey[];
+    send_now?: boolean;
+  }) {
+    return request<{
+      task: CustomerFollowupTask;
+      rendered_message?: string;
+      dispatched?: boolean;
+      qr_included?: boolean;
+      remaining_quota?: number;
+    }>('/api/followups/tasks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async sendFollowupTask(taskId: string) {
+    return request<{
+      task: CustomerFollowupTask;
+      rendered_message: string;
+      dispatched: boolean;
+      qr_included: boolean;
+      remaining_quota: number;
+    }>(`/api/followups/tasks/${encodeURIComponent(taskId)}/send`, {
+      method: 'POST',
+    });
+  },
+
+  async updateFollowupTaskStatus(
+    taskId: string,
+    payload: { status: FollowupStatus; customer_feedback?: string }
+  ) {
+    return request<{ task: CustomerFollowupTask }>(
+      `/api/followups/tasks/${encodeURIComponent(taskId)}/status`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  async deleteFollowupTask(taskId: string) {
+    return request<{ deleted: boolean }>(
+      `/api/followups/tasks/${encodeURIComponent(taskId)}`,
+      { method: 'DELETE' }
+    );
   },
 };

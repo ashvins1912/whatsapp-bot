@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import pg from 'pg';
 import {
   PLAN_DEFINITIONS,
-  matchKeywordRule,
+  matchKeywordIntelligent,
   type ChannelType,
   type DeviceConnectionStatus,
   type KeywordRule,
@@ -17,10 +17,34 @@ import {
   type UserRole,
 } from '../src/lib/quotaRules';
 import {
+  isValidBotResponseLanguage,
+  isValidBusinessMode,
+  type BotResponseLanguage,
+  type BusinessMode,
+} from '../src/lib/affectiveEngine';
+import type { MatchAlgorithm } from '../src/lib/intelligentMatcher';
+import {
   redactChannelConfig,
   type ChannelCredentialsConfig,
   type RedactedChannelSummary,
 } from '../src/lib/channelHelpers';
+import {
+  FOLLOWUP_TRIGGER_META,
+  createDefaultFollowupRules,
+  createDefaultPaymentProfile,
+  getEnabledPaymentModes,
+  isSafeHttpUrl,
+  isValidFollowupStatus,
+  isValidFollowupTrigger,
+  isValidQrImageDataUrl,
+  sanitizePaymentProfile,
+  type CustomerFollowupTask,
+  type CustomerPaymentProfile,
+  type FollowupRuleConfig,
+  type FollowupStatus,
+  type FollowupTriggerType,
+  type PaymentModeKey,
+} from '../src/lib/commerceFollowup';
 import { shouldUseDbSsl } from '../src/lib/securityRules';
 import {
   decryptField,
@@ -141,6 +165,11 @@ export interface QuotaConsumeResult {
   system_prompt?: string;
   keyword_rules?: KeywordRule[];
   matched_rule?: KeywordRule | null;
+  matched_algorithm?: MatchAlgorithm | null;
+  matched_confidence?: number;
+  business_mode?: BusinessMode;
+  response_language?: BotResponseLanguage;
+  interactive_buttons?: boolean;
   remaining_quota?: number;
   monthly_message_limit?: number;
   messages_used_this_cycle?: number;
@@ -270,6 +299,8 @@ export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; s
     const schemaPath = path.resolve(process.cwd(), 'backend/schema.sql');
     const schemaSql = fs.readFileSync(schemaPath, 'utf8');
     await pgPool.query(schemaSql);
+    await pgPool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS supabase_uid TEXT UNIQUE;');
+    await pgPool.query('CREATE INDEX IF NOT EXISTS idx_users_supabase_uid ON users (supabase_uid);');
     await seedDemoDataPg(pgPool);
     return { engine: 'postgres', sslActive: Boolean(config.ssl) };
   }
@@ -286,6 +317,7 @@ export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; s
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       email TEXT NOT NULL UNIQUE,
+      supabase_uid TEXT,
       password_hash TEXT NOT NULL,
       name TEXT NOT NULL,
       role TEXT NOT NULL DEFAULT 'USER',
@@ -374,6 +406,47 @@ export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; s
       response_json TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS payment_profiles (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      config_enc TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS followup_rules (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      trigger_type TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      device_id TEXT DEFAULT '',
+      delay_hours INTEGER NOT NULL DEFAULT 0,
+      message_template TEXT NOT NULL DEFAULT '',
+      include_payment_modes INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      UNIQUE (user_id, trigger_type)
+    );
+
+    CREATE TABLE IF NOT EXISTS customer_followups (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      device_id TEXT NOT NULL REFERENCES whatsapp_devices(id) ON DELETE CASCADE,
+      trigger_type TEXT NOT NULL,
+      customer_name TEXT NOT NULL DEFAULT '',
+      customer_contact TEXT NOT NULL,
+      order_id TEXT NOT NULL DEFAULT '',
+      product_name TEXT NOT NULL DEFAULT '',
+      amount_display TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'SCHEDULED',
+      custom_payment_note TEXT NOT NULL DEFAULT '',
+      custom_qr_data_url TEXT NOT NULL DEFAULT '',
+      custom_payment_link TEXT NOT NULL DEFAULT '',
+      selected_payment_modes TEXT NOT NULL DEFAULT '[]',
+      customer_feedback TEXT NOT NULL DEFAULT '',
+      last_message_sent TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      sent_at TEXT,
+      completed_at TEXT
+    );
   `);
 
   // Safe migration for pre-existing local SQLite databases
@@ -388,6 +461,10 @@ export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; s
   if (!colNames.has('locked_until')) {
     sqliteDb.exec('ALTER TABLE users ADD COLUMN locked_until TEXT;');
   }
+  if (!colNames.has('supabase_uid')) {
+    sqliteDb.exec('ALTER TABLE users ADD COLUMN supabase_uid TEXT;');
+  }
+  sqliteDb.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_supabase_uid ON users (supabase_uid);');
 
   const devCols = sqliteDb.prepare('PRAGMA table_info(whatsapp_devices)').all() as Array<{ name: string }>;
   const devColNames = new Set(devCols.map((c) => c.name));
@@ -459,6 +536,40 @@ async function seedDemoDataPg(pool: pg.Pool): Promise<void> {
       [userId, deviceId, log.phone, log.dir, log.status, log.preview]
     );
   }
+
+  const demoPaymentProfile = sanitizePaymentProfile({
+    business_display_name: 'Maya Crafts Studio',
+    allow_customer_choice: true,
+    default_currency: 'USD',
+    payment_link_enabled: true,
+    payment_link_url: 'https://pay.example.com/maya-crafts',
+    payment_link_label: 'Pay Online Now',
+    upi_enabled: true,
+    upi_id: 'mayacrafts@upi',
+    upi_payee_name: 'Maya Crafts Studio',
+    cod_enabled: true,
+    cod_note: 'Cash or UPI at doorstep upon package arrival.',
+  });
+  await pool.query(
+    `INSERT INTO payment_profiles (user_id, config_enc, updated_at) VALUES ($1, $2, NOW())`,
+    [userId, encryptField(JSON.stringify(demoPaymentProfile), fieldKey)]
+  );
+
+  for (const rule of createDefaultFollowupRules(deviceId)) {
+    await pool.query(
+      `INSERT INTO followup_rules (user_id, trigger_type, enabled, device_id, delay_hours, message_template, include_payment_modes)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [userId, rule.trigger_type, rule.enabled, deviceId, rule.delay_hours, rule.message_template, rule.include_payment_modes]
+    );
+  }
+
+  await pool.query(
+    `INSERT INTO customer_followups (user_id, device_id, trigger_type, customer_name, customer_contact, order_id, product_name, amount_display, status, selected_payment_modes)
+     VALUES
+     ($1, $2, 'ORDER_DELIVERED', 'Aarav Mehta', '+14155550144', 'ORD-1042', 'Ceramic Pour-Over Set', '$48.00', 'SENT', '[]'::jsonb),
+     ($1, $2, 'PAYMENT_REQUEST', 'Elena Torres', '+14155550188', 'ORD-1048', 'Linen Gift Box', '$74.00', 'SCHEDULED', '["payment_link","upi"]'::jsonb)`,
+    [userId, deviceId]
+  );
 }
 
 async function seedDemoDataSqlite(db: DatabaseSync): Promise<void> {
@@ -552,6 +663,79 @@ async function seedDemoDataSqlite(db: DatabaseSync): Promise<void> {
       new Date(Date.now() - l.offsetMs).toISOString()
     );
   }
+
+  const demoPaymentProfile = sanitizePaymentProfile({
+    business_display_name: 'Maya Crafts Studio',
+    allow_customer_choice: true,
+    default_currency: 'USD',
+    payment_link_enabled: true,
+    payment_link_url: 'https://pay.example.com/maya-crafts',
+    payment_link_label: 'Pay Online Now',
+    upi_enabled: true,
+    upi_id: 'mayacrafts@upi',
+    upi_payee_name: 'Maya Crafts Studio',
+    cod_enabled: true,
+    cod_note: 'Cash or UPI at doorstep upon package arrival.',
+  });
+  db.prepare(
+    `INSERT OR IGNORE INTO payment_profiles (user_id, config_enc, updated_at) VALUES (?, ?, ?)`
+  ).run(userId, encryptField(JSON.stringify(demoPaymentProfile), fieldKey), now);
+
+  const insertRule = db.prepare(
+    `INSERT OR IGNORE INTO followup_rules (id, user_id, trigger_type, enabled, device_id, delay_hours, message_template, include_payment_modes, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  for (const rule of createDefaultFollowupRules(deviceId)) {
+    insertRule.run(
+      crypto.randomUUID(),
+      userId,
+      rule.trigger_type,
+      rule.enabled ? 1 : 0,
+      deviceId,
+      rule.delay_hours,
+      rule.message_template,
+      rule.include_payment_modes ? 1 : 0,
+      now
+    );
+  }
+
+  const insertFollowup = db.prepare(
+    `INSERT INTO customer_followups (
+       id, user_id, device_id, trigger_type, customer_name, customer_contact, order_id, product_name,
+       amount_display, status, custom_payment_note, custom_qr_data_url, custom_payment_link, selected_payment_modes,
+       customer_feedback, last_message_sent, created_at, sent_at, completed_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, '', '', ?, ?, NULL)`
+  );
+  insertFollowup.run(
+    crypto.randomUUID(),
+    userId,
+    deviceId,
+    'ORDER_DELIVERED',
+    'Aarav Mehta',
+    '+14155550144',
+    'ORD-1042',
+    'Ceramic Pour-Over Set',
+    '$48.00',
+    'SENT',
+    '[]',
+    now,
+    now
+  );
+  insertFollowup.run(
+    crypto.randomUUID(),
+    userId,
+    deviceId,
+    'PAYMENT_REQUEST',
+    'Elena Torres',
+    '+14155550188',
+    'ORD-1048',
+    'Linen Gift Box',
+    '$74.00',
+    'SCHEDULED',
+    '["payment_link","upi"]',
+    now,
+    null
+  );
 }
 
 export async function findUserByEmail(email: string): Promise<UserRecord | null> {
@@ -784,6 +968,180 @@ export async function createUserWithFreeSubscription(
   return {
     user: { id: userId, email, name, role, created_at: now },
     subscription: sub!,
+  };
+}
+
+export async function upsertSupabaseUser(params: {
+  supabaseUid: string;
+  email: string;
+  name: string;
+  emailVerified: boolean;
+}): Promise<{
+  user: Omit<UserRecord, 'password_hash' | 'failed_login_attempts' | 'locked_until'>;
+  subscription: SubscriptionRecord;
+  isNew: boolean;
+}> {
+  const email = params.email.trim().toLowerCase();
+  const displayName = (params.name || email.split('@')[0] || 'Workspace User').trim().slice(0, 120);
+
+  if (pgPool) {
+    const byUid = await pgPool.query(
+      'SELECT id, email, name, role, created_at FROM users WHERE supabase_uid = $1 LIMIT 1',
+      [params.supabaseUid]
+    );
+    if (byUid.rowCount && byUid.rowCount > 0) {
+      const r = byUid.rows[0];
+      const user = {
+        id: String(r.id),
+        email: String(r.email),
+        name: String(r.name),
+        role: (r.role === 'ADMIN' ? 'ADMIN' : 'USER') as UserRole,
+        created_at: new Date(String(r.created_at)).toISOString(),
+      };
+      const sub = await getSubscriptionByUserId(user.id);
+      return { user, subscription: sub!, isNew: false };
+    }
+
+    const byEmail = await pgPool.query(
+      'SELECT id, email, name, role, created_at FROM users WHERE email = $1 LIMIT 1',
+      [email]
+    );
+    if (byEmail.rowCount && byEmail.rowCount > 0) {
+      if (!params.emailVerified) {
+        throw new Error('SUPABASE_EMAIL_UNVERIFIED_CONFLICT');
+      }
+      const r = byEmail.rows[0];
+      await pgPool.query('UPDATE users SET supabase_uid = $2 WHERE id = $1', [r.id, params.supabaseUid]);
+      const user = {
+        id: String(r.id),
+        email: String(r.email),
+        name: String(r.name),
+        role: (r.role === 'ADMIN' ? 'ADMIN' : 'USER') as UserRole,
+        created_at: new Date(String(r.created_at)).toISOString(),
+      };
+      const sub = await getSubscriptionByUserId(user.id);
+      return { user, subscription: sub!, isNew: false };
+    }
+
+    const initialPlan = PLAN_DEFINITIONS.FREE;
+    const resetAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      const userRes = await client.query(
+        `INSERT INTO users (email, supabase_uid, password_hash, name, role)
+         VALUES ($1, $2, 'supabase:managed', $3, 'USER')
+         RETURNING id, email, name, role, created_at`,
+        [email, params.supabaseUid, displayName]
+      );
+      const u = userRes.rows[0];
+      const subRes = await client.query(
+        `INSERT INTO subscriptions (user_id, plan_code, status, max_devices, monthly_message_limit, messages_used_this_cycle, cycle_reset_at, ai_enabled)
+         VALUES ($1, $2, 'ACTIVE', $3, $4, 0, $5, $6)
+         RETURNING *`,
+        [
+          u.id,
+          initialPlan.plan_code,
+          initialPlan.max_devices,
+          initialPlan.monthly_message_limit,
+          resetAt,
+          initialPlan.ai_enabled,
+        ]
+      );
+      await client.query('COMMIT');
+      return {
+        user: {
+          id: String(u.id),
+          email: String(u.email),
+          name: String(u.name),
+          role: 'USER',
+          created_at: new Date(String(u.created_at)).toISOString(),
+        },
+        subscription: mapPgSubscription(subRes.rows[0]),
+        isNew: true,
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  const db = sqliteDb!;
+  const byUid = db
+    .prepare('SELECT id, email, name, role, created_at FROM users WHERE supabase_uid = ? LIMIT 1')
+    .get(params.supabaseUid) as { id: string; email: string; name: string; role: string; created_at: string } | undefined;
+
+  if (byUid) {
+    const user = {
+      id: byUid.id,
+      email: byUid.email,
+      name: byUid.name,
+      role: (byUid.role === 'ADMIN' ? 'ADMIN' : 'USER') as UserRole,
+      created_at: byUid.created_at,
+    };
+    const sub = await getSubscriptionByUserId(user.id);
+    return { user, subscription: sub!, isNew: false };
+  }
+
+  const byEmail = db
+    .prepare('SELECT id, email, name, role, created_at FROM users WHERE email = ? LIMIT 1')
+    .get(email) as { id: string; email: string; name: string; role: string; created_at: string } | undefined;
+
+  if (byEmail) {
+    if (!params.emailVerified) {
+      throw new Error('SUPABASE_EMAIL_UNVERIFIED_CONFLICT');
+    }
+    db.prepare('UPDATE users SET supabase_uid = ? WHERE id = ?').run(params.supabaseUid, byEmail.id);
+    const user = {
+      id: byEmail.id,
+      email: byEmail.email,
+      name: byEmail.name,
+      role: (byEmail.role === 'ADMIN' ? 'ADMIN' : 'USER') as UserRole,
+      created_at: byEmail.created_at,
+    };
+    const sub = await getSubscriptionByUserId(user.id);
+    return { user, subscription: sub!, isNew: false };
+  }
+
+  const initialPlan = PLAN_DEFINITIONS.FREE;
+  const now = new Date().toISOString();
+  const resetAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  const userId = crypto.randomUUID();
+  const subId = crypto.randomUUID();
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(
+      `INSERT INTO users (id, email, supabase_uid, password_hash, name, role, failed_login_attempts, locked_until, created_at)
+       VALUES (?, ?, ?, 'supabase:managed', ?, 'USER', 0, NULL, ?)`
+    ).run(userId, email, params.supabaseUid, displayName, now);
+
+    db.prepare(
+      `INSERT INTO subscriptions (id, user_id, plan_code, status, max_devices, monthly_message_limit, messages_used_this_cycle, cycle_reset_at, ai_enabled, updated_at)
+       VALUES (?, ?, ?, 'ACTIVE', ?, ?, 0, ?, ?, ?)`
+    ).run(
+      subId,
+      userId,
+      initialPlan.plan_code,
+      initialPlan.max_devices,
+      initialPlan.monthly_message_limit,
+      resetAt,
+      initialPlan.ai_enabled ? 1 : 0,
+      now
+    );
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  const sub = await getSubscriptionByUserId(userId);
+  return {
+    user: { id: userId, email, name: displayName, role: 'USER', created_at: now },
+    subscription: sub!,
+    isNew: true,
   };
 }
 
@@ -1799,6 +2157,15 @@ export async function updateDeviceConfig(
     if (typeof patch.widget_greeting === 'string') {
       merged.widget_greeting = patch.widget_greeting.trim().slice(0, 240) || 'Hi! How can we help you today?';
     }
+    if (isValidBusinessMode(patch.business_mode)) {
+      merged.business_mode = patch.business_mode;
+    }
+    if (isValidBotResponseLanguage(patch.response_language)) {
+      merged.response_language = patch.response_language;
+    }
+    if (typeof patch.interactive_buttons === 'boolean') {
+      merged.interactive_buttons = patch.interactive_buttons;
+    }
     nextEncryptedChannelCfg = encryptField(JSON.stringify(merged), fieldKey);
   }
 
@@ -1946,7 +2313,7 @@ export async function consumeMessageQuota(
 
       const lookupRes = await client.query(
         `SELECT
-           d.id AS device_id, d.user_id, d.bot_active, d.welcome_message, d.system_prompt, d.keyword_rules,
+           d.id AS device_id, d.user_id, d.bot_active, d.channel_config, d.welcome_message, d.system_prompt, d.keyword_rules,
            s.id AS subscription_id, s.plan_code, s.status AS subscription_status,
            s.monthly_message_limit, s.messages_used_this_cycle, s.cycle_reset_at, s.ai_enabled
          FROM whatsapp_devices d
@@ -1968,19 +2335,48 @@ export async function consumeMessageQuota(
       }
 
       const rules = parseRules(t.keyword_rules);
-      const matchedRule = matchKeywordRule(messagePreview, rules);
+      const intelligentMatch = matchKeywordIntelligent(messagePreview, rules);
+      const matchedRule = intelligentMatch.rule;
+      const decChannelCfg = decryptChannelConfig(t.channel_config);
+      const businessMode: BusinessMode = isValidBusinessMode(decChannelCfg.business_mode)
+        ? decChannelCfg.business_mode
+        : 'support';
+      const responseLanguage: BotResponseLanguage = isValidBotResponseLanguage(decChannelCfg.response_language)
+        ? decChannelCfg.response_language
+        : 'auto';
+      const interactiveButtons = decChannelCfg.interactive_buttons !== false;
       const decWelcome = decryptField(String(t.welcome_message || ''), fieldKey);
       const decPrompt = decryptField(String(t.system_prompt || ''), fieldKey);
       const subAiEnabled = Boolean(t.ai_enabled);
+      const isPaymentQuery =
+        intelligentMatch.inferredIntent === 'payment' || intelligentMatch.inferredIntent === 'review';
 
-      // Avoid burning Free tier quota when no keyword rule matches and AI/welcome is disabled
-      if (!matchedRule && !subAiEnabled && !decWelcome.trim()) {
+      let hasConfiguredPaymentModes = false;
+      if (isPaymentQuery) {
+        const payRow = await client.query('SELECT config_enc FROM payment_profiles WHERE user_id = $1 LIMIT 1', [
+          t.user_id,
+        ]);
+        if (payRow.rowCount && payRow.rows[0]?.config_enc) {
+          try {
+            const parsed = JSON.parse(decryptField(String(payRow.rows[0].config_enc), fieldKey));
+            hasConfiguredPaymentModes = getEnabledPaymentModes(sanitizePaymentProfile(parsed)).length > 0;
+          } catch {
+            hasConfiguredPaymentModes = false;
+          }
+        }
+      }
+
+      // Avoid burning Free tier quota when no keyword rule matches and AI/welcome/payment is disabled
+      if (!matchedRule && !subAiEnabled && !decWelcome.trim() && !(isPaymentQuery && hasConfiguredPaymentModes)) {
         await client.query('ROLLBACK');
         return {
           allowed: false,
           reason: 'NO_MATCHING_RULE',
           user_id: String(t.user_id),
           device_id: String(t.device_id),
+          business_mode: businessMode,
+          response_language: responseLanguage,
+          interactive_buttons: interactiveButtons,
           remaining_quota: Math.max(0, Number(t.monthly_message_limit) - Number(t.messages_used_this_cycle)),
         };
       }
@@ -2049,6 +2445,11 @@ export async function consumeMessageQuota(
         system_prompt: aiEnabled ? decPrompt : '',
         keyword_rules: rules,
         matched_rule: matchedRule,
+        matched_algorithm: intelligentMatch.algorithm,
+        matched_confidence: intelligentMatch.confidence,
+        business_mode: businessMode,
+        response_language: responseLanguage,
+        interactive_buttons: interactiveButtons,
         messages_used_this_cycle: Number(u.messages_used_this_cycle),
         monthly_message_limit: Number(u.monthly_message_limit),
         remaining_quota: Math.max(0, Number(u.monthly_message_limit) - Number(u.messages_used_this_cycle)),
@@ -2090,7 +2491,7 @@ export async function consumeMessageQuota(
     const t = db
       .prepare(
         `SELECT
-           d.id AS device_id, d.user_id, d.bot_active, d.welcome_message, d.system_prompt, d.keyword_rules,
+           d.id AS device_id, d.user_id, d.bot_active, d.channel_config, d.welcome_message, d.system_prompt, d.keyword_rules,
            s.id AS subscription_id, s.plan_code, s.status AS subscription_status,
            s.monthly_message_limit, s.messages_used_this_cycle, s.cycle_reset_at, s.ai_enabled
          FROM whatsapp_devices d
@@ -2116,18 +2517,47 @@ export async function consumeMessageQuota(
     }
 
     const rules = parseRules(t.keyword_rules);
-    const matchedRule = matchKeywordRule(messagePreview, rules);
+    const intelligentMatch = matchKeywordIntelligent(messagePreview, rules);
+    const matchedRule = intelligentMatch.rule;
+    const decChannelCfg = decryptChannelConfig(t.channel_config);
+    const businessMode: BusinessMode = isValidBusinessMode(decChannelCfg.business_mode)
+      ? decChannelCfg.business_mode
+      : 'support';
+    const responseLanguage: BotResponseLanguage = isValidBotResponseLanguage(decChannelCfg.response_language)
+      ? decChannelCfg.response_language
+      : 'auto';
+    const interactiveButtons = decChannelCfg.interactive_buttons !== false;
     const decWelcome = decryptField(String(t.welcome_message || ''), fieldKey);
     const decPrompt = decryptField(String(t.system_prompt || ''), fieldKey);
     const subAiEnabled = Boolean(t.ai_enabled);
+    const isPaymentQuery =
+      intelligentMatch.inferredIntent === 'payment' || intelligentMatch.inferredIntent === 'review';
 
-    if (!matchedRule && !subAiEnabled && !decWelcome.trim()) {
+    let hasConfiguredPaymentModes = false;
+    if (isPaymentQuery) {
+      const payRow = db
+        .prepare('SELECT config_enc FROM payment_profiles WHERE user_id = ? LIMIT 1')
+        .get(String(t.user_id)) as { config_enc?: string } | undefined;
+      if (payRow?.config_enc) {
+        try {
+          const parsed = JSON.parse(decryptField(String(payRow.config_enc), fieldKey));
+          hasConfiguredPaymentModes = getEnabledPaymentModes(sanitizePaymentProfile(parsed)).length > 0;
+        } catch {
+          hasConfiguredPaymentModes = false;
+        }
+      }
+    }
+
+    if (!matchedRule && !subAiEnabled && !decWelcome.trim() && !(isPaymentQuery && hasConfiguredPaymentModes)) {
       db.exec('ROLLBACK');
       return {
         allowed: false,
         reason: 'NO_MATCHING_RULE',
         user_id: String(t.user_id),
         device_id: String(t.device_id),
+        business_mode: businessMode,
+        response_language: responseLanguage,
+        interactive_buttons: interactiveButtons,
         remaining_quota: Math.max(0, Number(t.monthly_message_limit) - Number(t.messages_used_this_cycle)),
       };
     }
@@ -2207,6 +2637,11 @@ export async function consumeMessageQuota(
       system_prompt: aiEnabled ? decPrompt : '',
       keyword_rules: rules,
       matched_rule: matchedRule,
+      matched_algorithm: intelligentMatch.algorithm,
+      matched_confidence: intelligentMatch.confidence,
+      business_mode: businessMode,
+      response_language: responseLanguage,
+      interactive_buttons: interactiveButtons,
       messages_used_this_cycle: used,
       monthly_message_limit: limit,
       remaining_quota: Math.max(0, limit - used),
@@ -2226,3 +2661,586 @@ export async function consumeMessageQuota(
     throw err;
   }
 }
+
+// ============================================================================
+// Customer Payment Modes & Order Follow-Up Automation Helpers
+// ============================================================================
+
+export async function getPaymentProfile(userId: string): Promise<CustomerPaymentProfile> {
+  if (pgPool) {
+    const res = await pgPool.query(
+      'SELECT config_enc, updated_at FROM payment_profiles WHERE user_id = $1 LIMIT 1',
+      [userId]
+    );
+    if (res.rowCount === 0) return createDefaultPaymentProfile();
+    const dec = decryptField(String(res.rows[0].config_enc || ''), fieldKey);
+    try {
+      const parsed = JSON.parse(dec || '{}');
+      return {
+        ...sanitizePaymentProfile(parsed),
+        updated_at: new Date(String(res.rows[0].updated_at)).toISOString(),
+      };
+    } catch {
+      return createDefaultPaymentProfile();
+    }
+  }
+
+  const row = sqliteDb!
+    .prepare('SELECT config_enc, updated_at FROM payment_profiles WHERE user_id = ? LIMIT 1')
+    .get(userId) as { config_enc?: string; updated_at?: string } | undefined;
+  if (!row) return createDefaultPaymentProfile();
+  const dec = decryptField(String(row.config_enc || ''), fieldKey);
+  try {
+    const parsed = JSON.parse(dec || '{}');
+    return {
+      ...sanitizePaymentProfile(parsed),
+      updated_at: row.updated_at,
+    };
+  } catch {
+    return createDefaultPaymentProfile();
+  }
+}
+
+export async function upsertPaymentProfile(
+  userId: string,
+  payload: Partial<CustomerPaymentProfile>
+): Promise<CustomerPaymentProfile> {
+  const sanitized = sanitizePaymentProfile(payload);
+  const encrypted = encryptField(JSON.stringify(sanitized), fieldKey);
+  const now = new Date().toISOString();
+
+  if (pgPool) {
+    await pgPool.query(
+      `INSERT INTO payment_profiles (user_id, config_enc, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (user_id) DO UPDATE SET config_enc = EXCLUDED.config_enc, updated_at = NOW()`,
+      [userId, encrypted]
+    );
+    return { ...sanitized, updated_at: now };
+  }
+
+  sqliteDb!
+    .prepare(
+      `INSERT INTO payment_profiles (user_id, config_enc, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT (user_id) DO UPDATE SET config_enc = excluded.config_enc, updated_at = excluded.updated_at`
+    )
+    .run(userId, encrypted, now);
+
+  return { ...sanitized, updated_at: now };
+}
+
+export async function listFollowupRules(userId: string): Promise<FollowupRuleConfig[]> {
+  const defaults = createDefaultFollowupRules('');
+  if (pgPool) {
+    const res = await pgPool.query(
+      'SELECT id, trigger_type, enabled, device_id, delay_hours, message_template, include_payment_modes, updated_at FROM followup_rules WHERE user_id = $1',
+      [userId]
+    );
+    const byType = new Map<string, FollowupRuleConfig>();
+    for (const r of res.rows) {
+      if (!isValidFollowupTrigger(r.trigger_type)) continue;
+      const trig: FollowupTriggerType = r.trigger_type;
+      byType.set(trig, {
+        id: String(r.id),
+        trigger_type: trig,
+        enabled: Boolean(r.enabled),
+        device_id: r.device_id ? String(r.device_id) : '',
+        delay_hours: Number(r.delay_hours || 0),
+        message_template: decryptField(String(r.message_template || ''), fieldKey) || FOLLOWUP_TRIGGER_META[trig].defaultTemplate,
+        include_payment_modes: Boolean(r.include_payment_modes),
+        updated_at: new Date(String(r.updated_at)).toISOString(),
+      });
+    }
+    return defaults.map((def) => byType.get(def.trigger_type) || def);
+  }
+
+  const rows = sqliteDb!
+    .prepare(
+      'SELECT id, trigger_type, enabled, device_id, delay_hours, message_template, include_payment_modes, updated_at FROM followup_rules WHERE user_id = ?'
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+
+  const byType = new Map<string, FollowupRuleConfig>();
+  for (const r of rows) {
+    if (!isValidFollowupTrigger(r.trigger_type)) continue;
+    byType.set(r.trigger_type, {
+      id: String(r.id),
+      trigger_type: r.trigger_type,
+      enabled: Boolean(r.enabled),
+      device_id: r.device_id ? String(r.device_id) : '',
+      delay_hours: Number(r.delay_hours || 0),
+      message_template: decryptField(String(r.message_template || ''), fieldKey) || FOLLOWUP_TRIGGER_META[r.trigger_type].defaultTemplate,
+      include_payment_modes: Boolean(r.include_payment_modes),
+      updated_at: String(r.updated_at),
+    });
+  }
+  return defaults.map((def) => byType.get(def.trigger_type) || def);
+}
+
+export async function upsertFollowupRule(
+  userId: string,
+  triggerType: FollowupTriggerType,
+  payload: {
+    enabled: boolean;
+    device_id: string;
+    delay_hours: number;
+    message_template: string;
+    include_payment_modes: boolean;
+  }
+): Promise<FollowupRuleConfig> {
+  const cleanTemplate =
+    payload.message_template.trim().slice(0, 1000) || FOLLOWUP_TRIGGER_META[triggerType].defaultTemplate;
+  const encTemplate = encryptField(cleanTemplate, fieldKey);
+  const delayHours = Math.max(0, Math.min(2400, Math.round(Number(payload.delay_hours) || 0)));
+  const cleanDeviceId = payload.device_id.trim();
+  const now = new Date().toISOString();
+
+  if (pgPool) {
+    const res = await pgPool.query(
+      `INSERT INTO followup_rules (user_id, trigger_type, enabled, device_id, delay_hours, message_template, include_payment_modes, updated_at)
+       VALUES ($1, $2, $3, NULLIF($4, '')::uuid, $5, $6, $7, NOW())
+       ON CONFLICT (user_id, trigger_type) DO UPDATE
+       SET enabled = EXCLUDED.enabled,
+           device_id = EXCLUDED.device_id,
+           delay_hours = EXCLUDED.delay_hours,
+           message_template = EXCLUDED.message_template,
+           include_payment_modes = EXCLUDED.include_payment_modes,
+           updated_at = NOW()
+       RETURNING id`,
+      [userId, triggerType, payload.enabled, cleanDeviceId, delayHours, encTemplate, payload.include_payment_modes]
+    );
+    return {
+      id: String(res.rows[0].id),
+      trigger_type: triggerType,
+      enabled: payload.enabled,
+      device_id: cleanDeviceId,
+      delay_hours: delayHours,
+      message_template: cleanTemplate,
+      include_payment_modes: payload.include_payment_modes,
+      updated_at: now,
+    };
+  }
+
+  const ruleId = crypto.randomUUID();
+  sqliteDb!
+    .prepare(
+      `INSERT INTO followup_rules (id, user_id, trigger_type, enabled, device_id, delay_hours, message_template, include_payment_modes, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (user_id, trigger_type) DO UPDATE
+       SET enabled = excluded.enabled,
+           device_id = excluded.device_id,
+           delay_hours = excluded.delay_hours,
+           message_template = excluded.message_template,
+           include_payment_modes = excluded.include_payment_modes,
+           updated_at = excluded.updated_at`
+    )
+    .run(
+      ruleId,
+      userId,
+      triggerType,
+      payload.enabled ? 1 : 0,
+      cleanDeviceId,
+      delayHours,
+      encTemplate,
+      payload.include_payment_modes ? 1 : 0,
+      now
+    );
+
+  return {
+    id: ruleId,
+    trigger_type: triggerType,
+    enabled: payload.enabled,
+    device_id: cleanDeviceId,
+    delay_hours: delayHours,
+    message_template: cleanTemplate,
+    include_payment_modes: payload.include_payment_modes,
+    updated_at: now,
+  };
+}
+
+function mapFollowupTask(row: Record<string, unknown>): CustomerFollowupTask {
+  let modes: PaymentModeKey[] = [];
+  if (Array.isArray(row.selected_payment_modes)) {
+    modes = row.selected_payment_modes as PaymentModeKey[];
+  } else if (typeof row.selected_payment_modes === 'string') {
+    try {
+      const parsed = JSON.parse(row.selected_payment_modes);
+      if (Array.isArray(parsed)) modes = parsed as PaymentModeKey[];
+    } catch {
+      modes = [];
+    }
+  }
+
+  const triggerType = isValidFollowupTrigger(row.trigger_type) ? row.trigger_type : 'ORDER_DELIVERED';
+  const status = isValidFollowupStatus(row.status) ? row.status : 'SCHEDULED';
+  const rawQr = decryptField(String(row.custom_qr_data_url || ''), fieldKey);
+  const rawLink = String(row.custom_payment_link || '');
+
+  return {
+    id: String(row.id),
+    user_id: String(row.user_id),
+    device_id: String(row.device_id),
+    channel_label: row.gowa_device_id ? String(row.gowa_device_id) : undefined,
+    trigger_type: triggerType,
+    customer_name: String(row.customer_name || ''),
+    customer_contact: String(row.customer_contact || ''),
+    order_id: String(row.order_id || ''),
+    product_name: String(row.product_name || ''),
+    amount_display: String(row.amount_display || ''),
+    status,
+    custom_payment_note: decryptField(String(row.custom_payment_note || ''), fieldKey),
+    custom_qr_data_url: isValidQrImageDataUrl(rawQr) ? rawQr : '',
+    custom_payment_link: isSafeHttpUrl(rawLink) ? rawLink : '',
+    selected_payment_modes: modes,
+    customer_feedback: decryptField(String(row.customer_feedback || ''), fieldKey),
+    last_message_sent: decryptField(String(row.last_message_sent || ''), fieldKey),
+    created_at: String(row.created_at),
+    sent_at: row.sent_at ? String(row.sent_at) : null,
+    completed_at: row.completed_at ? String(row.completed_at) : null,
+  };
+}
+
+export async function listCustomerFollowups(userId: string, limit = 60): Promise<CustomerFollowupTask[]> {
+  if (pgPool) {
+    const res = await pgPool.query(
+      `SELECT f.*, d.gowa_device_id
+       FROM customer_followups f
+       LEFT JOIN whatsapp_devices d ON d.id = f.device_id
+       WHERE f.user_id = $1
+       ORDER BY f.created_at DESC
+       LIMIT $2`,
+      [userId, limit]
+    );
+    return res.rows.map(mapFollowupTask);
+  }
+
+  const rows = sqliteDb!
+    .prepare(
+      `SELECT f.*, d.gowa_device_id
+       FROM customer_followups f
+       LEFT JOIN whatsapp_devices d ON d.id = f.device_id
+       WHERE f.user_id = ?
+       ORDER BY f.created_at DESC
+       LIMIT ?`
+    )
+    .all(userId, limit) as Array<Record<string, unknown>>;
+  return rows.map(mapFollowupTask);
+}
+
+export async function findCustomerFollowupById(
+  taskId: string,
+  userId: string
+): Promise<CustomerFollowupTask | null> {
+  if (pgPool) {
+    const res = await pgPool.query(
+      `SELECT f.*, d.gowa_device_id
+       FROM customer_followups f
+       LEFT JOIN whatsapp_devices d ON d.id = f.device_id
+       WHERE f.id = $1 AND f.user_id = $2
+       LIMIT 1`,
+      [taskId, userId]
+    );
+    return res.rowCount ? mapFollowupTask(res.rows[0]) : null;
+  }
+
+  const row = sqliteDb!
+    .prepare(
+      `SELECT f.*, d.gowa_device_id
+       FROM customer_followups f
+       LEFT JOIN whatsapp_devices d ON d.id = f.device_id
+       WHERE f.id = ? AND f.user_id = ?
+       LIMIT 1`
+    )
+    .get(taskId, userId) as Record<string, unknown> | undefined;
+  return row ? mapFollowupTask(row) : null;
+}
+
+export async function createCustomerFollowup(
+  userId: string,
+  payload: {
+    device_id: string;
+    trigger_type: FollowupTriggerType;
+    customer_name: string;
+    customer_contact: string;
+    order_id: string;
+    product_name: string;
+    amount_display: string;
+    custom_payment_note?: string;
+    custom_qr_data_url?: string;
+    custom_payment_link?: string;
+    selected_payment_modes?: PaymentModeKey[];
+    status?: FollowupStatus;
+    last_message_sent?: string;
+  }
+): Promise<CustomerFollowupTask> {
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const encNote = payload.custom_payment_note ? encryptField(payload.custom_payment_note.trim().slice(0, 300), fieldKey) : '';
+  const safeQr = payload.custom_qr_data_url && isValidQrImageDataUrl(payload.custom_qr_data_url) ? payload.custom_qr_data_url : '';
+  const encQr = safeQr ? encryptField(safeQr, fieldKey) : '';
+  const safeLink = payload.custom_payment_link && isSafeHttpUrl(payload.custom_payment_link) ? payload.custom_payment_link.trim() : '';
+  const modes = Array.isArray(payload.selected_payment_modes) ? payload.selected_payment_modes : [];
+  const status = payload.status || 'SCHEDULED';
+  const encSentMsg = payload.last_message_sent ? encryptField(payload.last_message_sent.slice(0, 1500), fieldKey) : '';
+  const sentAt = status === 'SENT' ? now : null;
+
+  if (pgPool) {
+    const res = await pgPool.query(
+      `INSERT INTO customer_followups (
+         id, user_id, device_id, trigger_type, customer_name, customer_contact, order_id, product_name,
+         amount_display, status, custom_payment_note, custom_qr_data_url, custom_payment_link, selected_payment_modes,
+         last_message_sent, sent_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16)
+       RETURNING *`,
+      [
+        id,
+        userId,
+        payload.device_id,
+        payload.trigger_type,
+        payload.customer_name.trim().slice(0, 100),
+        payload.customer_contact.trim().slice(0, 64),
+        payload.order_id.trim().slice(0, 48),
+        payload.product_name.trim().slice(0, 140),
+        payload.amount_display.trim().slice(0, 40),
+        status,
+        encNote,
+        encQr,
+        safeLink,
+        JSON.stringify(modes),
+        encSentMsg,
+        sentAt,
+      ]
+    );
+    return mapFollowupTask(res.rows[0]);
+  }
+
+  sqliteDb!
+    .prepare(
+      `INSERT INTO customer_followups (
+         id, user_id, device_id, trigger_type, customer_name, customer_contact, order_id, product_name,
+         amount_display, status, custom_payment_note, custom_qr_data_url, custom_payment_link, selected_payment_modes,
+         customer_feedback, last_message_sent, created_at, sent_at, completed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, NULL)`
+    )
+    .run(
+      id,
+      userId,
+      payload.device_id,
+      payload.trigger_type,
+      payload.customer_name.trim().slice(0, 100),
+      payload.customer_contact.trim().slice(0, 64),
+      payload.order_id.trim().slice(0, 48),
+      payload.product_name.trim().slice(0, 140),
+      payload.amount_display.trim().slice(0, 40),
+      status,
+      encNote,
+      encQr,
+      safeLink,
+      JSON.stringify(modes),
+      encSentMsg,
+      now,
+      sentAt
+    );
+
+  return (await findCustomerFollowupById(id, userId))!;
+}
+
+export async function updateCustomerFollowupStatus(
+  userId: string,
+  taskId: string,
+  params: {
+    status: FollowupStatus;
+    last_message_sent?: string;
+    customer_feedback?: string;
+  }
+): Promise<CustomerFollowupTask | null> {
+  const now = new Date().toISOString();
+  const encMsg = typeof params.last_message_sent === 'string'
+    ? encryptField(params.last_message_sent.slice(0, 1500), fieldKey)
+    : null;
+  const encFeedback = typeof params.customer_feedback === 'string'
+    ? encryptField(params.customer_feedback.slice(0, 400), fieldKey)
+    : null;
+  const isCompleted = params.status === 'PAID' || params.status === 'COMPLETED';
+  const isSent = params.status === 'SENT';
+
+  if (pgPool) {
+    await pgPool.query(
+      `UPDATE customer_followups
+       SET status = $3,
+           last_message_sent = COALESCE($4, last_message_sent),
+           customer_feedback = COALESCE($5, customer_feedback),
+           sent_at = CASE WHEN $6 THEN COALESCE(sent_at, NOW()) ELSE sent_at END,
+           completed_at = CASE WHEN $7 THEN NOW() ELSE completed_at END
+       WHERE id = $1 AND user_id = $2`,
+      [taskId, userId, params.status, encMsg, encFeedback, isSent, isCompleted]
+    );
+    return findCustomerFollowupById(taskId, userId);
+  }
+
+  sqliteDb!
+    .prepare(
+      `UPDATE customer_followups
+       SET status = ?,
+           last_message_sent = COALESCE(?, last_message_sent),
+           customer_feedback = COALESCE(?, customer_feedback),
+           sent_at = CASE WHEN ? = 1 THEN COALESCE(sent_at, ?) ELSE sent_at END,
+           completed_at = CASE WHEN ? = 1 THEN ? ELSE completed_at END
+       WHERE id = ? AND user_id = ?`
+    )
+    .run(
+      params.status,
+      encMsg,
+      encFeedback,
+      isSent ? 1 : 0,
+      now,
+      isCompleted ? 1 : 0,
+      now,
+      taskId,
+      userId
+    );
+  return findCustomerFollowupById(taskId, userId);
+}
+
+export async function recordCustomerFeedbackByContact(
+  userId: string,
+  customerContact: string,
+  feedbackText: string
+): Promise<void> {
+  const cleanContact = customerContact.trim().slice(0, 64);
+  if (!cleanContact || !feedbackText.trim()) return;
+  const encFeedback = encryptField(feedbackText.trim().slice(0, 350), fieldKey);
+  const now = new Date().toISOString();
+
+  if (pgPool) {
+    await pgPool.query(
+      `UPDATE customer_followups
+       SET status = CASE WHEN status IN ('SENT', 'SCHEDULED') THEN 'REPLIED' ELSE status END,
+           customer_feedback = $3
+       WHERE id = (
+         SELECT id FROM customer_followups
+         WHERE user_id = $1 AND customer_contact = $2
+         ORDER BY created_at DESC LIMIT 1
+       )`,
+      [userId, cleanContact, encFeedback]
+    );
+    return;
+  }
+
+  const latest = sqliteDb!
+    .prepare(
+      `SELECT id, status FROM customer_followups WHERE user_id = ? AND customer_contact = ? ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(userId, cleanContact) as { id: string; status: string } | undefined;
+  if (!latest) return;
+
+  const nextStatus = latest.status === 'SENT' || latest.status === 'SCHEDULED' ? 'REPLIED' : latest.status;
+  sqliteDb!
+    .prepare(`UPDATE customer_followups SET status = ?, customer_feedback = ?, sent_at = COALESCE(sent_at, ?) WHERE id = ?`)
+    .run(nextStatus, encFeedback, now, latest.id);
+}
+
+export async function deleteCustomerFollowup(userId: string, taskId: string): Promise<boolean> {
+  if (pgPool) {
+    const res = await pgPool.query('DELETE FROM customer_followups WHERE id = $1 AND user_id = $2', [
+      taskId,
+      userId,
+    ]);
+    return (res.rowCount || 0) > 0;
+  }
+
+  const info = sqliteDb!
+    .prepare('DELETE FROM customer_followups WHERE id = ? AND user_id = ?')
+    .run(taskId, userId);
+  return Number(info.changes) > 0;
+}
+
+export async function recordOutboundFollowupDispatch(params: {
+  userId: string;
+  deviceId: string;
+  recipientContact: string;
+  messagePreview: string;
+}): Promise<{ ok: boolean; remaining_quota: number; reason?: 'QUOTA_EXCEEDED' | 'SUBSCRIPTION_INACTIVE' }> {
+  const cleanRecipient = params.recipientContact.trim().slice(0, 40) || 'Customer';
+  const preview = params.messagePreview.trim().slice(0, 240);
+  const now = new Date().toISOString();
+
+  if (pgPool) {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      const subRes = await client.query(
+        'SELECT status, monthly_message_limit, messages_used_this_cycle FROM subscriptions WHERE user_id = $1 FOR UPDATE',
+        [params.userId]
+      );
+      if (subRes.rowCount === 0 || subRes.rows[0].status !== 'ACTIVE') {
+        await client.query('ROLLBACK');
+        return { ok: false, remaining_quota: 0, reason: 'SUBSCRIPTION_INACTIVE' };
+      }
+      const upd = await client.query(
+        `UPDATE subscriptions
+         SET messages_used_this_cycle = messages_used_this_cycle + 1, updated_at = NOW()
+         WHERE user_id = $1 AND status = 'ACTIVE' AND messages_used_this_cycle < monthly_message_limit
+         RETURNING monthly_message_limit, messages_used_this_cycle`,
+        [params.userId]
+      );
+      if (upd.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return { ok: false, remaining_quota: 0, reason: 'QUOTA_EXCEEDED' };
+      }
+      await client.query(
+        `INSERT INTO message_logs (user_id, device_id, recipient_phone, direction, status, message_preview)
+         VALUES ($1, $2, $3, 'OUTBOUND', 'SENT', $4)`,
+        [params.userId, params.deviceId, cleanRecipient, preview]
+      );
+      await client.query('COMMIT');
+      const r = upd.rows[0];
+      return {
+        ok: true,
+        remaining_quota: Math.max(0, Number(r.monthly_message_limit) - Number(r.messages_used_this_cycle)),
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  const db = sqliteDb!;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const sub = db
+      .prepare('SELECT status, monthly_message_limit, messages_used_this_cycle FROM subscriptions WHERE user_id = ? LIMIT 1')
+      .get(params.userId) as { status: string; monthly_message_limit: number; messages_used_this_cycle: number } | undefined;
+    if (!sub || sub.status !== 'ACTIVE') {
+      db.exec('ROLLBACK');
+      return { ok: false, remaining_quota: 0, reason: 'SUBSCRIPTION_INACTIVE' };
+    }
+    const upd = db
+      .prepare(
+        `UPDATE subscriptions
+         SET messages_used_this_cycle = messages_used_this_cycle + 1, updated_at = ?
+         WHERE user_id = ? AND status = 'ACTIVE' AND messages_used_this_cycle < monthly_message_limit`
+      )
+      .run(now, params.userId);
+    if (Number(upd.changes) === 0) {
+      db.exec('ROLLBACK');
+      return { ok: false, remaining_quota: 0, reason: 'QUOTA_EXCEEDED' };
+    }
+    db.prepare(
+      `INSERT INTO message_logs (id, user_id, device_id, recipient_phone, direction, status, message_preview, created_at)
+       VALUES (?, ?, ?, ?, 'OUTBOUND', 'SENT', ?, ?)`
+    ).run(crypto.randomUUID(), params.userId, params.deviceId, cleanRecipient, preview, now);
+    db.exec('COMMIT');
+    return {
+      ok: true,
+      remaining_quota: Math.max(0, Number(sub.monthly_message_limit) - (Number(sub.messages_used_this_cycle) + 1)),
+    };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+

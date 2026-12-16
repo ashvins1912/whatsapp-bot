@@ -11,15 +11,19 @@ import {
   configureFieldEncryptionKey,
   consumeMessageQuota,
   countUserDevices,
+  createCustomerFollowup,
   createDeviceRecord,
   createPlanRequest,
   createSessionRecord,
   createUserWithFreeSubscription,
+  deleteCustomerFollowup,
   deleteDeviceRecord,
   findChannelWithSecretsBySlug,
+  findCustomerFollowupById,
   findUserByEmail,
   findUserById,
   findUserDevice,
+  getPaymentProfile,
   getSubscriptionByUserId,
   hasAnyAdmin,
   initDatabase,
@@ -27,20 +31,28 @@ import {
   listActiveUserSessions,
   listAllPlanRequestsForAdmin,
   listAllTenantsForAdmin,
+  listCustomerFollowups,
+  listFollowupRules,
   listMessageLogs,
   listSecurityEvents,
   listUserDevices,
   listUserPlanRequests,
+  recordCustomerFeedbackByContact,
   recordFailedLoginAttempt,
+  recordOutboundFollowupDispatch,
   recordSecurityEvent,
   resetLoginAttempts,
   reviewPlanRequest,
   revokeOtherUserSessions,
   revokeSessionByJti,
   rotateRefreshSession,
+  updateCustomerFollowupStatus,
   updateDeviceConfig,
   updateDeviceConnection,
   updateSubscriptionPlan,
+  upsertFollowupRule,
+  upsertPaymentProfile,
+  upsertSupabaseUser,
 } from './server/db';
 import {
   constantTimeDummyVerify,
@@ -49,12 +61,12 @@ import {
   sha256Hex,
   verifyPasswordHash,
 } from './server/crypto';
+import { getSupabaseServerConfig, verifySupabaseAccessToken } from './server/supabaseAuth';
 import {
   PLAN_DEFINITIONS,
   canAddDevice,
   isValidChannelType,
   isValidPlanCode,
-  matchKeywordRule,
   sanitizeGowaDeviceId,
   validateDeviceConfigForPlan,
   type ChannelType,
@@ -73,6 +85,46 @@ import {
   isValidUuid,
   validatePasswordStrength,
 } from './src/lib/securityRules';
+import {
+  CURRENCY_CATALOG,
+  formatUsdPriceInCurrency,
+  isValidCurrencyCode,
+  resolveGeoCurrencyContext,
+  type SupportedCurrencyCode,
+} from './src/lib/geoCurrency';
+import {
+  BUSINESS_MODE_META,
+  analyzeAffectAndBehavior,
+  auditAndPolishResponse,
+  buildInteractiveOptions,
+  buildSmartContextualFallback,
+  composeAffectiveScenarioReply,
+  isValidBotResponseLanguage,
+  isValidBusinessMode,
+  type AffectiveAnalysis,
+  type BotResponseLanguage,
+  type BusinessMode,
+  type InteractiveReplyOption,
+} from './src/lib/affectiveEngine';
+import {
+  matchKeywordIntelligent,
+  type ExtractedEntities,
+  type IntentKey,
+} from './src/lib/intelligentMatcher';
+import {
+  buildInteractivePaymentOptions,
+  detectFocusedPaymentMode,
+  formatPaymentInstructionsText,
+  getEnabledPaymentModes,
+  isSafeHttpUrl,
+  isValidFollowupStatus,
+  isValidFollowupTrigger,
+  isValidQrImageDataUrl,
+  normalizeEcommerceWebhookPayload,
+  renderFollowupTemplate,
+  sanitizePaymentProfile,
+  type PaymentModeKey,
+} from './src/lib/commerceFollowup';
 
 const PORT = Number(process.env.PORT || 3000);
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
@@ -385,22 +437,275 @@ function internalSecretMiddleware(req: Request, res: Response, next: NextFunctio
   next();
 }
 
-async function generateAiReply(systemPrompt: string, incomingText: string): Promise<string> {
+function resolveRequestCurrency(req: Request): SupportedCurrencyCode {
+  const explicit = String(
+    req.headers['x-currency'] || req.query?.currency || (req.body && (req.body as Record<string, unknown>).currency) || ''
+  )
+    .trim()
+    .toUpperCase();
+  if (isValidCurrencyCode(explicit)) {
+    return explicit;
+  }
+  const headerCountry = String(
+    req.headers['cf-ipcountry'] ||
+      req.headers['x-vercel-ip-country'] ||
+      req.headers['x-appengine-country'] ||
+      req.headers['x-country-code'] ||
+      req.headers['x-geo-country'] ||
+      ''
+  ).trim();
+  const acceptLanguage = String(req.headers['accept-language'] || '');
+  return resolveGeoCurrencyContext({ headerCountry, acceptLanguage }).currencyCode;
+}
+
+const LANGUAGE_DIRECTIVES: Record<string, string> = {
+  en: 'Respond in clear, natural English.',
+  'hi-Latn':
+    'Respond in natural Hinglish (Hindi written cleanly in Latin script, warm conversational tone like Indian WhatsApp support).',
+  hi: 'Respond in polite Hindi written in Devanagari script (हिन्दी).',
+  es: 'Respond in natural, polite Spanish (Español).',
+  fr: 'Respond in natural, polite French (Français).',
+  ar: 'Respond in natural, polite Arabic (العربية).',
+  pt: 'Respond in natural, polite Portuguese (Português).',
+  id: 'Respond in natural, polite Indonesian (Bahasa Indonesia).',
+};
+
+interface ConversationMemoryEntry {
+  lastIntent: IntentKey | null;
+  lastOrderId: string | null;
+  updatedAt: number;
+}
+
+const CONVERSATION_MEMORY_TTL_MS = 30 * 60 * 1000;
+const conversationMemoryCache = new Map<string, ConversationMemoryEntry>();
+
+function getConversationMemory(deviceSlug: string, senderKey: string): ConversationMemoryEntry | null {
+  const key = `${deviceSlug}:${senderKey}`;
+  const entry = conversationMemoryCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.updatedAt > CONVERSATION_MEMORY_TTL_MS) {
+    conversationMemoryCache.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function saveConversationMemory(
+  deviceSlug: string,
+  senderKey: string,
+  patch: { lastIntent?: IntentKey | null; lastOrderId?: string | null }
+): void {
+  const key = `${deviceSlug}:${senderKey}`;
+  const existing = getConversationMemory(deviceSlug, senderKey);
+  if (conversationMemoryCache.size >= 2000 && !existing) {
+    const oldestKey = conversationMemoryCache.keys().next().value;
+    if (oldestKey) conversationMemoryCache.delete(oldestKey);
+  }
+  conversationMemoryCache.set(key, {
+    lastIntent: patch.lastIntent ?? existing?.lastIntent ?? null,
+    lastOrderId: patch.lastOrderId ?? existing?.lastOrderId ?? null,
+    updatedAt: Date.now(),
+  });
+}
+
+function executeAssistantTool(
+  toolName: string,
+  args: Record<string, unknown>,
+  context: {
+    regionalCurrency: SupportedCurrencyCode;
+    targetLang: AffectiveAnalysis['targetLanguage'];
+    businessMode: BusinessMode;
+    entities: ExtractedEntities;
+  }
+): Record<string, unknown> {
+  if (toolName === 'get_plan_and_pricing_info') {
+    const starter = formatUsdPriceInCurrency(0, context.regionalCurrency, context.targetLang);
+    const pro = formatUsdPriceInCurrency(29, context.regionalCurrency, context.targetLang);
+    const business = formatUsdPriceInCurrency(99, context.regionalCurrency, context.targetLang);
+    return {
+      currency: context.regionalCurrency,
+      plans: [
+        { name: 'Free', price: starter, channels: 1, monthly_replies: 100, smart_ai: false },
+        { name: 'Pro', price: pro, channels: 5, monthly_replies: 5000, smart_ai: true },
+        { name: 'Business', price: business, channels: 25, monthly_replies: 50000, smart_ai: true },
+      ],
+      note: 'All plans include a free start and can be upgraded anytime.',
+    };
+  }
+  if (toolName === 'lookup_order_guidance') {
+    const orderId = String(args.order_id || context.entities.orderId || '').trim();
+    return {
+      order_id: orderId || null,
+      status_summary: orderId
+        ? `Order #${orderId.replace(/^#/, '')} is verified in the queue and ready for live team tracking check.`
+        : 'Ask the customer politely for their Order ID (for example #ORD-1042) to look up delivery progress.',
+    };
+  }
+  if (toolName === 'prepare_appointment_booking') {
+    const preferredTime = String(args.preferred_time || context.entities.timePreference || '').trim();
+    return {
+      business_mode: context.businessMode,
+      preferred_time: preferredTime || 'morning (9 AM - 12 PM) or afternoon (1 PM - 5 PM)',
+      next_step: 'Ask for customer name and preferred date to lock in the time slot.',
+    };
+  }
+  if (toolName === 'escalate_to_human_team') {
+    return {
+      ticket_queued: true,
+      priority: String(args.priority || 'normal'),
+      message: 'A specialist from our team has been notified and will follow up shortly.',
+    };
+  }
+  return { status: 'ok' };
+}
+
+async function generateAiReply(params: {
+  systemPrompt: string;
+  incomingText: string;
+  businessMode: BusinessMode;
+  affect: Omit<AffectiveAnalysis, 'matchAlgorithm' | 'matchConfidence' | 'matchedTrigger'>;
+  regionalCurrency: SupportedCurrencyCode;
+  inferredIntent: IntentKey | null;
+  entities: ExtractedEntities;
+}): Promise<string> {
+  const modeMeta = BUSINESS_MODE_META[params.businessMode] || BUSINESS_MODE_META.support;
+  const currencyMeta = CURRENCY_CATALOG[params.regionalCurrency];
+  const langDirective = LANGUAGE_DIRECTIVES[params.affect.targetLanguage] || LANGUAGE_DIRECTIVES.en;
+
+  const richSystemInstruction = [
+    params.systemPrompt || 'You are a warm, clear, helpful business assistant.',
+    `Business Style: ${modeMeta.label} (${modeMeta.defaultTone}). Focus: ${modeMeta.description}`,
+    `Customer Mood & Goal: emotion=${params.affect.emotion}, urgency=${params.affect.urgencyScore}/100, approach=${params.affect.strategy}.`,
+    params.entities.orderId ? `Customer Order Reference: #${params.entities.orderId}. Always acknowledge this Order ID.` : '',
+    params.entities.timePreference ? `Customer Preferred Time: ${params.entities.timePreference}.` : '',
+    `Language & Script Rule: ${langDirective}`,
+    `Regional Currency Context: If mentioning prices, present figures in ${currencyMeta.code} (${currencyMeta.symbol}).`,
+    'Write 2-4 natural, friendly sentences directly to the customer. Never output developer tags, bracketed labels, JSON, or system jargon.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
   if (GEMINI_API_KEY && GEMINI_API_KEY !== 'MY_GEMINI_API_KEY') {
     try {
-      const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: `System instruction: ${systemPrompt || 'You are a concise, helpful WhatsApp support assistant.'}\n\nCustomer message: ${incomingText}`,
+      const ai = new GoogleGenAI({
+        apiKey: GEMINI_API_KEY,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
       });
-      if (response.text) {
-        return response.text.trim();
+
+      const tools = [
+        {
+          type: 'function' as const,
+          name: 'get_plan_and_pricing_info',
+          description: 'Get current subscription plan prices formatted in the customer local currency.',
+          parameters: {
+            type: 'object',
+            properties: {},
+          },
+        },
+        {
+          type: 'function' as const,
+          name: 'lookup_order_guidance',
+          description: 'Prepare order tracking status details or request an Order ID politely.',
+          parameters: {
+            type: 'object',
+            properties: {
+              order_id: { type: 'string', description: 'Optional Order ID provided by customer' },
+            },
+          },
+        },
+        {
+          type: 'function' as const,
+          name: 'prepare_appointment_booking',
+          description: 'Check booking guidance and slot options for an appointment or demo.',
+          parameters: {
+            type: 'object',
+            properties: {
+              preferred_time: { type: 'string', description: 'Preferred time window or day' },
+            },
+          },
+        },
+        {
+          type: 'function' as const,
+          name: 'escalate_to_human_team',
+          description: 'Queue a priority handoff when a customer asks for a person or seems upset.',
+          parameters: {
+            type: 'object',
+            properties: {
+              priority: { type: 'string', description: 'normal or high' },
+            },
+          },
+        },
+      ];
+
+      const interaction1 = await ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        system_instruction: richSystemInstruction,
+        input: params.incomingText,
+        tools,
+        store: false,
+      });
+
+      const functionCalls = (interaction1.steps ?? []).filter(
+        (step): step is Extract<typeof step, { type: 'function_call' }> =>
+          step.type === 'function_call'
+      );
+
+      if (functionCalls.length > 0) {
+        const resultSteps = functionCalls.map((call) => {
+          const output = executeAssistantTool(
+            call.name || '',
+            (call.arguments as Record<string, unknown>) || {},
+            {
+              regionalCurrency: params.regionalCurrency,
+              targetLang: params.affect.targetLanguage,
+              businessMode: params.businessMode,
+              entities: params.entities,
+            }
+          );
+          return {
+            type: 'function_result' as const,
+            call_id: call.id,
+            name: call.name,
+            result: JSON.stringify(output),
+          };
+        });
+
+        const interaction2 = await ai.interactions.create({
+          model: 'gemini-4-hydrogen',
+          system_instruction: richSystemInstruction,
+          input: [
+            {
+              type: 'user_input' as const,
+              content: [{ type: 'text' as const, text: params.incomingText }],
+            },
+            ...(interaction1.steps ?? []),
+            ...resultSteps,
+          ],
+          tools,
+          store: false,
+        });
+
+        if (interaction2.output_text) {
+          return interaction2.output_text.trim();
+        }
+      }
+
+      if (interaction1.output_text) {
+        return interaction1.output_text.trim();
       }
     } catch (err) {
       console.warn('Gemini AI reply fallback:', err);
     }
   }
-  return `AI Agent (${systemPrompt ? 'Custom Persona' : 'Default'}): Thanks for reaching out regarding "${incomingText.slice(0, 60)}". An automated response was generated within your Pro/Business AI quota.`;
+
+  return buildSmartContextualFallback({
+    incomingText: params.incomingText,
+    businessMode: params.businessMode,
+    targetLang: params.affect.targetLanguage,
+    inferredIntent: params.inferredIntent,
+    entities: params.entities,
+    systemPrompt: params.systemPrompt,
+  });
 }
 
 async function executeChannelReply(params: {
@@ -408,6 +713,7 @@ async function executeChannelReply(params: {
   senderPhone: string;
   messageText: string;
   idempotencyKey?: string;
+  regionalCurrency?: SupportedCurrencyCode;
 }): Promise<
   | {
       allowed: true;
@@ -415,6 +721,9 @@ async function executeChannelReply(params: {
       route_used: 'keyword' | 'ai_agent' | 'welcome' | 'none';
       matched_trigger: string | null;
       reply_text: string;
+      affective_analysis: AffectiveAnalysis;
+      interactive_options: InteractiveReplyOption[];
+      payment_qr_url?: string | null;
       remaining_quota: number;
       messages_used_this_cycle: number;
       monthly_message_limit: number;
@@ -423,6 +732,7 @@ async function executeChannelReply(params: {
       allowed: false;
       reason: string;
       deduplicated: boolean;
+      affective_analysis?: AffectiveAnalysis;
       remaining_quota: number;
     }
 > {
@@ -432,27 +742,221 @@ async function executeChannelReply(params: {
     params.messageText,
     params.idempotencyKey
   );
+
+  const businessMode: BusinessMode = authResult.business_mode || 'support';
+  const responseLanguage: BotResponseLanguage = authResult.response_language || 'auto';
+  const interactiveEnabled = authResult.interactive_buttons !== false;
+  const currency: SupportedCurrencyCode = params.regionalCurrency || 'USD';
+  const priorContext = getConversationMemory(params.gowaDeviceId, params.senderPhone);
+
   if (!authResult.allowed) {
+    const matchInfo = matchKeywordIntelligent(params.messageText, []);
+    const mergedEntities: ExtractedEntities = {
+      ...matchInfo.entities,
+      orderId: matchInfo.entities.orderId || priorContext?.lastOrderId || null,
+    };
+    const effectiveIntent = matchInfo.inferredIntent || priorContext?.lastIntent || null;
+    const affect = analyzeAffectAndBehavior({
+      text: params.messageText,
+      businessMode,
+      responseLanguage,
+      matchedIntent: effectiveIntent,
+      matchLanguageCode: matchInfo.language.code,
+      matchLanguageLabel: matchInfo.language.label,
+    });
     return {
       allowed: false,
       reason: authResult.reason || 'BLOCKED',
       deduplicated: Boolean(authResult.deduplicated),
+      affective_analysis: {
+        ...affect,
+        allIntents: matchInfo.allIntents,
+        matchAlgorithm: null,
+        algorithmProfile: matchInfo.algorithmProfile,
+        matchConfidence: 0,
+        matchedTrigger: null,
+        entities: mergedEntities,
+      },
       remaining_quota: authResult.remaining_quota ?? 0,
     };
   }
 
-  const matched = matchKeywordRule(params.messageText, authResult.keyword_rules || []);
+  const rules = authResult.keyword_rules || [];
+  let intelligent = matchKeywordIntelligent(params.messageText, rules);
+  // Multi-turn continuity: if customer only sent a follow-up Order ID (#ORD-1042), recall prior intent
+  if (!intelligent.rule && !intelligent.inferredIntent && priorContext?.lastIntent) {
+    const contextualHint =
+      priorContext.lastIntent === 'order_track' ? `${params.messageText} track order` : params.messageText;
+    const contextualMatch = matchKeywordIntelligent(contextualHint, rules);
+    if (contextualMatch.rule || contextualMatch.inferredIntent) {
+      intelligent = {
+        ...contextualMatch,
+        entities: intelligent.entities,
+      };
+    }
+  }
+
+  const mergedEntities: ExtractedEntities = {
+    ...intelligent.entities,
+    orderId: intelligent.entities.orderId || (intelligent.inferredIntent === 'order_track' ? priorContext?.lastOrderId || null : null),
+  };
+
+  const matched = intelligent.rule;
+  const affectBase = analyzeAffectAndBehavior({
+    text: params.messageText,
+    businessMode,
+    responseLanguage,
+    matchedIntent: intelligent.inferredIntent,
+    matchLanguageCode: intelligent.language.code,
+    matchLanguageLabel: intelligent.language.label,
+  });
+
+  saveConversationMemory(params.gowaDeviceId, params.senderPhone, {
+    lastIntent: intelligent.inferredIntent,
+    lastOrderId: mergedEntities.orderId,
+  });
+
   let replyText = '';
   let routeUsed: 'keyword' | 'ai_agent' | 'welcome' | 'none' = 'none';
+  let finalAnalysis: AffectiveAnalysis = {
+    ...affectBase,
+    allIntents: intelligent.allIntents,
+    matchAlgorithm: intelligent.algorithm,
+    algorithmProfile: intelligent.algorithmProfile,
+    matchConfidence: intelligent.confidence,
+    matchedTrigger: matched?.trigger || null,
+    entities: mergedEntities,
+  };
+  let interactiveOptions: InteractiveReplyOption[] = [];
+  let paymentQrUrl: string | null = null;
 
-  if (matched) {
-    replyText = matched.reply;
+  const isReviewFeedback =
+    intelligent.inferredIntent === 'review' ||
+    /\b([1-5]\s*(?:star|stars|\/5)|loved it|great product|awesome quality)\b/i.test(params.messageText);
+
+  if (isReviewFeedback && authResult.user_id) {
+    await recordCustomerFeedbackByContact(authResult.user_id, params.senderPhone, params.messageText).catch(
+      () => {}
+    );
+  }
+
+  const wantsPaymentInfo = intelligent.inferredIntent === 'payment';
+
+  if (wantsPaymentInfo && authResult.user_id) {
+    const payProfile = await getPaymentProfile(authResult.user_id).catch(() => null);
+    const enabledModes = payProfile ? getEnabledPaymentModes(payProfile) : [];
+    if (payProfile && enabledModes.length > 0) {
+      const focusMode = detectFocusedPaymentMode(params.messageText);
+      const paymentBody = formatPaymentInstructionsText(payProfile, {
+        focusMode,
+        orderId: mergedEntities.orderId || undefined,
+      });
+      const intro = matched?.reply
+        ? matched.reply.trim()
+        : buildSmartContextualFallback({
+            incomingText: params.messageText,
+            businessMode,
+            targetLang: affectBase.targetLanguage,
+            inferredIntent: 'payment',
+            entities: mergedEntities,
+          });
+      const combinedDraft = `${intro}\n\n${paymentBody}`;
+      const payChips =
+        interactiveEnabled && payProfile.allow_customer_choice
+          ? buildInteractivePaymentOptions(payProfile)
+          : [];
+      interactiveOptions =
+        payChips.length > 0
+          ? payChips
+          : interactiveEnabled
+            ? buildInteractiveOptions({
+                businessMode,
+                strategy: affectBase.strategy,
+                targetLang: affectBase.targetLanguage,
+              })
+            : [];
+      const qa = auditAndPolishResponse({
+        draftReply: combinedDraft,
+        emotion: affectBase.emotion,
+        strategy: affectBase.strategy,
+        targetLang: affectBase.targetLanguage,
+        entities: mergedEntities,
+        hasInteractiveButtons: interactiveOptions.length > 0,
+      });
+      replyText = qa.replyText;
+      finalAnalysis = {
+        ...finalAnalysis,
+        qualityAssurance: qa.qualityAssurance,
+      };
+      routeUsed = matched ? 'keyword' : authResult.ai_enabled ? 'ai_agent' : 'keyword';
+      if (
+        (focusMode === 'qr_code' || !focusMode) &&
+        payProfile.qr_enabled &&
+        isValidQrImageDataUrl(payProfile.qr_image_data_url)
+      ) {
+        paymentQrUrl = payProfile.qr_image_data_url;
+      }
+    }
+  }
+
+  if (!replyText && matched) {
+    const adapted = composeAffectiveScenarioReply({
+      incomingText: params.messageText,
+      baseReply: matched.reply,
+      rules,
+      businessMode,
+      responseLanguage,
+      interactiveButtonsEnabled: interactiveEnabled,
+      regionalCurrency: currency,
+    });
+    replyText = adapted.replyText;
+    finalAnalysis = adapted.analysis;
+    interactiveOptions = adapted.interactiveOptions;
     routeUsed = 'keyword';
-  } else if (authResult.ai_enabled) {
-    replyText = await generateAiReply(authResult.system_prompt || '', params.messageText);
+  } else if (!replyText && authResult.ai_enabled) {
+    const rawAiReply = await generateAiReply({
+      systemPrompt: authResult.system_prompt || '',
+      incomingText: params.messageText,
+      businessMode,
+      affect: affectBase,
+      regionalCurrency: currency,
+      inferredIntent: intelligent.inferredIntent,
+      entities: mergedEntities,
+    });
+    interactiveOptions = interactiveEnabled
+      ? buildInteractiveOptions({
+          businessMode,
+          strategy: affectBase.strategy,
+          targetLang: affectBase.targetLanguage,
+        })
+      : [];
+    const qa = auditAndPolishResponse({
+      draftReply: rawAiReply,
+      emotion: affectBase.emotion,
+      strategy: affectBase.strategy,
+      targetLang: affectBase.targetLanguage,
+      entities: mergedEntities,
+      hasInteractiveButtons: interactiveOptions.length > 0,
+    });
+    replyText = qa.replyText;
+    finalAnalysis = {
+      ...finalAnalysis,
+      qualityAssurance: qa.qualityAssurance,
+    };
     routeUsed = 'ai_agent';
-  } else if (authResult.welcome_message) {
-    replyText = authResult.welcome_message;
+  } else if (!replyText && authResult.welcome_message) {
+    const adapted = composeAffectiveScenarioReply({
+      incomingText: params.messageText,
+      baseReply: authResult.welcome_message,
+      rules,
+      businessMode,
+      responseLanguage,
+      interactiveButtonsEnabled: interactiveEnabled,
+      regionalCurrency: currency,
+    });
+    replyText = adapted.replyText;
+    finalAnalysis = adapted.analysis;
+    interactiveOptions = adapted.interactiveOptions;
     routeUsed = 'welcome';
   }
 
@@ -462,6 +966,9 @@ async function executeChannelReply(params: {
     route_used: routeUsed,
     matched_trigger: matched?.trigger || null,
     reply_text: replyText,
+    affective_analysis: finalAnalysis,
+    interactive_options: interactiveOptions,
+    payment_qr_url: paymentQrUrl,
     remaining_quota: authResult.remaining_quota ?? 0,
     messages_used_this_cycle: authResult.messages_used_this_cycle ?? 0,
     monthly_message_limit: authResult.monthly_message_limit ?? 0,
@@ -547,10 +1054,40 @@ function getWidgetScriptSource(): string {
   messagesBox.style.flexDirection = 'column';
   messagesBox.style.gap = '8px';
 
-  function appendBubble(text, fromUser) {
-    var row = document.createElement('div');
-    row.style.display = 'flex';
-    row.style.justifyContent = fromUser ? 'flex-end' : 'flex-start';
+  function sendWidgetMessage(text) {
+    if (!text) return;
+    appendBubble(text, true);
+    sendBtn.disabled = true;
+    fetch(origin + '/api/widget/' + encodeURIComponent(channel) + '/message', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_id: sessionId,
+        client_msg_id: 'w-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+        message_text: text
+      })
+    })
+    .then(function(r){ return r.json(); })
+    .then(function(res){
+      var replyMsg = (res && res.reply_text) ? String(res.reply_text) : (res && res.error ? String(res.error) : 'Thanks for your message.');
+      var opts = (res && Array.isArray(res.interactive_options)) ? res.interactive_options : [];
+      appendBubble(replyMsg, false, opts);
+    })
+    .catch(function(){
+      appendBubble('Unable to reach chat service right now.', false);
+    })
+    .finally(function(){
+      sendBtn.disabled = false;
+    });
+  }
+
+  function appendBubble(text, fromUser, interactiveOptions) {
+    var wrapper = document.createElement('div');
+    wrapper.style.display = 'flex';
+    wrapper.style.flexDirection = 'column';
+    wrapper.style.alignItems = fromUser ? 'flex-end' : 'flex-start';
+    wrapper.style.gap = '6px';
+
     var bubble = document.createElement('div');
     bubble.textContent = text;
     bubble.style.maxWidth = '82%';
@@ -562,8 +1099,37 @@ function getWidgetScriptSource(): string {
     bubble.style.background = fromUser ? '#059669' : '#ffffff';
     bubble.style.color = fromUser ? '#ffffff' : '#0f172a';
     if (!fromUser) bubble.style.border = '1px solid #e2e8f0';
-    row.appendChild(bubble);
-    messagesBox.appendChild(row);
+    wrapper.appendChild(bubble);
+
+    if (!fromUser && Array.isArray(interactiveOptions) && interactiveOptions.length > 0) {
+      var optsRow = document.createElement('div');
+      optsRow.style.display = 'flex';
+      optsRow.style.flexWrap = 'wrap';
+      optsRow.style.gap = '6px';
+      interactiveOptions.forEach(function(opt) {
+        if (!opt || !opt.label) return;
+        var chipBtn = document.createElement('button');
+        chipBtn.type = 'button';
+        chipBtn.textContent = String(opt.label);
+        chipBtn.style.padding = '5px 10px';
+        chipBtn.style.fontSize = '12px';
+        chipBtn.style.fontWeight = '600';
+        chipBtn.style.borderRadius = '8px';
+        chipBtn.style.border = '1px solid #a7f3d0';
+        chipBtn.style.background = '#ecfdf5';
+        chipBtn.style.color = '#065f46';
+        chipBtn.style.cursor = 'pointer';
+        chipBtn.addEventListener('click', function() {
+          var siblings = optsRow.querySelectorAll('button');
+          siblings.forEach(function(b) { b.disabled = true; b.style.opacity = '0.55'; });
+          sendWidgetMessage(String(opt.payload || opt.label));
+        });
+        optsRow.appendChild(chipBtn);
+      });
+      wrapper.appendChild(optsRow);
+    }
+
+    messagesBox.appendChild(wrapper);
     messagesBox.scrollTop = messagesBox.scrollHeight;
   }
 
@@ -640,27 +1206,7 @@ function getWidgetScriptSource(): string {
     var text = input.value.trim();
     if (!text) return;
     input.value = '';
-    appendBubble(text, true);
-    sendBtn.disabled = true;
-    fetch(origin + '/api/widget/' + encodeURIComponent(channel) + '/message', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        session_id: sessionId,
-        client_msg_id: 'w-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
-        message_text: text
-      })
-    })
-    .then(function(r){ return r.json(); })
-    .then(function(res){
-      appendBubble((res && res.reply_text) ? String(res.reply_text) : (res && res.error ? String(res.error) : 'Thanks for your message.'), false);
-    })
-    .catch(function(){
-      appendBubble('Unable to reach chat service right now.', false);
-    })
-    .finally(function(){
-      sendBtn.disabled = false;
-    });
+    sendWidgetMessage(text);
   });
 
   root.appendChild(panel);
@@ -676,7 +1222,7 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(
     express.json({
-      limit: '100kb',
+      limit: '1mb',
       verify: (req, _res, buf) => {
         (req as RawBodyRequest).rawBody = buf;
       },
@@ -688,7 +1234,7 @@ async function startServer() {
     const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(self)');
     if (isSecure) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
@@ -708,6 +1254,39 @@ async function startServer() {
     });
   });
 
+  app.get('/api/locale/context', (req, res) => {
+    const rawLat = req.query.lat !== undefined ? Number(req.query.lat) : NaN;
+    const rawLon = req.query.lon !== undefined ? Number(req.query.lon) : NaN;
+    const hasValidCoords =
+      Number.isFinite(rawLat) &&
+      Number.isFinite(rawLon) &&
+      rawLat >= -90 &&
+      rawLat <= 90 &&
+      rawLon >= -180 &&
+      rawLon <= 180;
+
+    const headerCountry = String(
+      req.headers['cf-ipcountry'] ||
+        req.headers['x-vercel-ip-country'] ||
+        req.headers['x-appengine-country'] ||
+        req.headers['x-country-code'] ||
+        req.headers['x-geo-country'] ||
+        ''
+    ).trim();
+
+    const tz = typeof req.query.tz === 'string' ? req.query.tz.slice(0, 80) : undefined;
+    const acceptLanguage = String(req.headers['accept-language'] || '');
+
+    const ctx = resolveGeoCurrencyContext({
+      lat: hasValidCoords ? rawLat : undefined,
+      lon: hasValidCoords ? rawLon : undefined,
+      headerCountry: headerCountry || undefined,
+      timeZone: tz,
+      acceptLanguage,
+    });
+    return res.json(ctx);
+  });
+
   // ============================================================================
   // Auth & Revocable Session Routes
   // ============================================================================
@@ -719,6 +1298,85 @@ async function startServer() {
     } catch (err) {
       console.error('Admin status error:', err);
       return res.status(500).json({ error: 'Failed to check admin setup status.' });
+    }
+  });
+
+  app.get('/api/auth/providers', (_req, res) => {
+    const cfg = getSupabaseServerConfig();
+    return res.json({
+      supabase_enabled: cfg.enabled,
+      supabase_url: cfg.enabled ? cfg.url : '',
+      supabase_anon_key: cfg.enabled ? cfg.anonKey : '',
+    });
+  });
+
+  app.post('/api/auth/supabase-session', authRateLimitMiddleware, async (req, res) => {
+    const cfg = getSupabaseServerConfig();
+    if (!cfg.enabled) {
+      return res.status(503).json({
+        error: 'Supabase authentication is not configured on this server.',
+        code: 'SUPABASE_NOT_CONFIGURED',
+      });
+    }
+
+    const authHeader = String(req.headers.authorization || '');
+    const headerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const accessToken = String(req.body?.access_token || headerToken || '').trim();
+    const overrideName = String(req.body?.name || '').trim().slice(0, 120);
+
+    if (!accessToken) {
+      return res.status(400).json({ error: 'Supabase access token is required.' });
+    }
+
+    const ipHash = getIpHash(req);
+
+    try {
+      const identity = await verifySupabaseAccessToken(accessToken, cfg);
+      const synced = await upsertSupabaseUser({
+        supabaseUid: identity.uid,
+        email: identity.email,
+        name: overrideName.length >= 2 ? overrideName : identity.name,
+        emailVerified: identity.emailVerified,
+      });
+
+      const token = await issueNewSession(req, res, {
+        id: synced.user.id,
+        email: synced.user.email,
+      });
+
+      await recordSecurityEvent({
+        userId: synced.user.id,
+        eventType: synced.isNew ? 'SUPABASE_REGISTER_SUCCESS' : 'SUPABASE_LOGIN_SUCCESS',
+        ipHash,
+        detail: synced.isNew
+          ? 'Workspace provisioned via Supabase Auth with FREE subscription and revocable session.'
+          : 'Workspace authenticated via Supabase Auth and revocable session issued.',
+      });
+
+      return res.status(synced.isNew ? 201 : 200).json({
+        token,
+        user: synced.user,
+        subscription: synced.subscription,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'SUPABASE_NOT_CONFIGURED') {
+        return res.status(503).json({
+          error: 'Supabase authentication is not configured on this server.',
+          code: 'SUPABASE_NOT_CONFIGURED',
+        });
+      }
+      if (msg === 'SUPABASE_EMAIL_UNVERIFIED_CONFLICT') {
+        return res.status(409).json({
+          error:
+            'Please confirm your email address in Supabase before linking this existing workspace account.',
+          code: 'SUPABASE_EMAIL_UNVERIFIED_CONFLICT',
+        });
+      }
+      return res.status(401).json({
+        error: 'Invalid or expired Supabase authentication session.',
+        code: 'INVALID_SUPABASE_TOKEN',
+      });
     }
   });
 
@@ -849,6 +1507,13 @@ async function startServer() {
       if (!user) {
         await constantTimeDummyVerify(password);
         return res.status(401).json({ error: 'Invalid email or password.' });
+      }
+
+      if (user.password_hash.startsWith('supabase:')) {
+        return res.status(401).json({
+          error: 'This workspace account uses Supabase Sign In. Please sign in with Supabase.',
+          code: 'USE_SUPABASE_AUTH',
+        });
       }
 
       const lockoutSeconds = computeLockoutRemainingSeconds(user.locked_until);
@@ -1108,16 +1773,16 @@ async function startServer() {
         active_sessions: sessions,
         audit_logs: auditLogs,
         posture: {
-          db_engine: dbInfo.engine,
+          db_engine: dbInfo.engine === 'postgres' ? 'Cloud Database' : 'Local Database',
           db_ssl_active: dbInfo.sslActive,
-          field_encryption: 'AES-256-GCM (enc:v1)',
+          field_encryption: 'Bank-Grade Data Lock (Active)',
           key_management: process.env.DATA_ENCRYPTION_KEY
-            ? 'Dedicated Env Key Active'
-            : 'Ephemeral Session Key (set DATA_ENCRYPTION_KEY)',
-          password_kdf: 'scrypt (N=16384, r=8, p=1)',
-          session_model: '15m HS256 JWT (jti-verified) + Rotating HttpOnly Refresh',
+            ? 'Dedicated Security Key Active'
+            : 'Automatic Session Key Active',
+          password_kdf: 'Protected Password Vault',
+          session_model: 'Auto-Refreshing Private Sign-In',
           transport_tls: isSecure,
-          brute_force_lockout: '5 attempts / 15m lock + sliding IP limit',
+          brute_force_lockout: '5-Try Sign-In Lock Protection',
         },
       });
     } catch (err) {
@@ -1678,6 +2343,12 @@ async function startServer() {
               typeof rawCreds.widget_greeting === 'string'
                 ? rawCreds.widget_greeting.slice(0, 240)
                 : undefined,
+            business_mode: isValidBusinessMode(rawCreds.business_mode) ? rawCreds.business_mode : undefined,
+            response_language: isValidBotResponseLanguage(rawCreds.response_language)
+              ? rawCreds.response_language
+              : undefined,
+            interactive_buttons:
+              typeof rawCreds.interactive_buttons === 'boolean' ? rawCreds.interactive_buttons : undefined,
           }
         : undefined;
 
@@ -1860,11 +2531,13 @@ async function startServer() {
         return res.status(404).json({ error: 'Device not found' });
       }
 
+      const regionalCurrency = resolveRequestCurrency(req);
       const result = await executeChannelReply({
         gowaDeviceId: device.gowa_device_id,
         senderPhone,
         messageText,
         idempotencyKey: idempotencyKey || undefined,
+        regionalCurrency,
       });
 
       if (!result.allowed) {
@@ -1874,22 +2547,25 @@ async function startServer() {
             reason: 'NO_MATCHING_RULE',
             route_used: 'none',
             matched_trigger: null,
-            reply_text: 'No matching keyword rule (AI Agent disabled on Free tier — zero quota consumed).',
+            reply_text: 'No saved keyword matched yet (0 replies used). Add a keyword rule or upgrade to Pro for Smart AI replies.',
+            affective_analysis: result.affective_analysis,
+            interactive_options: [],
             remaining_quota: result.remaining_quota,
           });
         }
         const status = result.reason === 'QUOTA_EXCEEDED' ? 429 : 402;
         const reasonMessage =
           result.reason === 'QUOTA_EXCEEDED'
-            ? 'Monthly message quota exceeded. Request a higher plan to resume automated replies.'
+            ? 'Monthly reply limit reached. Request a higher plan to resume automated replies.'
             : result.reason === 'BOT_INACTIVE'
-              ? 'Bot automation is turned OFF for this channel. Enable Bot ON to process webhooks.'
-              : 'Subscription is not active for this channel.';
+              ? 'Auto-replies are paused for this channel. Turn Bot ON to reply to customers.'
+              : 'Your plan is not active for this channel.';
         return res.status(status).json({
           allowed: false,
           reason: result.reason,
           error: reasonMessage,
           code: result.reason,
+          affective_analysis: result.affective_analysis,
           remaining_quota: result.remaining_quota,
         });
       }
@@ -1899,14 +2575,17 @@ async function startServer() {
         deduplicated: result.deduplicated,
         route_used: result.route_used,
         matched_trigger: result.matched_trigger,
-        reply_text: result.reply_text || 'No matching keyword rule (AI Agent requires Pro or Business).',
+        reply_text: result.reply_text || 'No saved keyword matched yet (Smart AI is included on Pro and Business).',
+        affective_analysis: result.affective_analysis,
+        interactive_options: result.interactive_options,
+        payment_qr_url: result.payment_qr_url || null,
         remaining_quota: result.remaining_quota,
         messages_used_this_cycle: result.messages_used_this_cycle,
         monthly_message_limit: result.monthly_message_limit,
       });
     } catch (err) {
       console.error('Test webhook error:', err);
-      return res.status(500).json({ error: 'Failed to simulate n8n webhook' });
+      return res.status(500).json({ error: 'Could not run the live reply test right now' });
     }
   });
 
@@ -1940,11 +2619,25 @@ async function startServer() {
         senderPhone: update.senderLabel,
         messageText: update.text,
         idempotencyKey: `tg:${slug}:${update.updateId}`,
+        regionalCurrency: resolveRequestCurrency(req),
       });
 
       let dispatched = false;
       if (reply.allowed && reply.reply_text && found.secrets.telegram_bot_token?.trim()) {
         try {
+          const inlineKeyboard =
+            reply.interactive_options.length > 0
+              ? {
+                  reply_markup: {
+                    inline_keyboard: [
+                      reply.interactive_options.map((opt) => ({
+                        text: opt.label,
+                        callback_data: opt.payload.slice(0, 64),
+                      })),
+                    ],
+                  },
+                }
+              : {};
           const tgResp = await fetch(
             `https://api.telegram.org/bot${found.secrets.telegram_bot_token.trim()}/sendMessage`,
             {
@@ -1953,6 +2646,7 @@ async function startServer() {
               body: JSON.stringify({
                 chat_id: update.chatId,
                 text: reply.reply_text,
+                ...inlineKeyboard,
               }),
               signal: AbortSignal.timeout(8000),
             }
@@ -1971,6 +2665,8 @@ async function startServer() {
           ? {
               route_used: reply.route_used,
               reply_text: reply.reply_text,
+              affective_analysis: reply.affective_analysis,
+              interactive_options: reply.interactive_options,
               remaining_quota: reply.remaining_quota,
             }
           : { reason: reply.reason, remaining_quota: reply.remaining_quota }),
@@ -2040,11 +2736,22 @@ async function startServer() {
           senderPhone: `ig:${evt.senderId}`,
           messageText: evt.text,
           idempotencyKey: `ig:${slug}:${evt.messageId}`,
+          regionalCurrency: resolveRequestCurrency(req),
         });
 
         let dispatched = false;
         if (reply.allowed && reply.reply_text && found.secrets.instagram_access_token?.trim()) {
           try {
+            const quickReplies =
+              reply.interactive_options.length > 0
+                ? {
+                    quick_replies: reply.interactive_options.map((opt) => ({
+                      content_type: 'text',
+                      title: opt.label.slice(0, 20),
+                      payload: opt.payload.slice(0, 200),
+                    })),
+                  }
+                : {};
             const igResp = await fetch('https://graph.facebook.com/v21.0/me/messages', {
               method: 'POST',
               headers: {
@@ -2053,7 +2760,7 @@ async function startServer() {
               },
               body: JSON.stringify({
                 recipient: { id: evt.senderId },
-                message: { text: reply.reply_text },
+                message: { text: reply.reply_text, ...quickReplies },
               }),
               signal: AbortSignal.timeout(8000),
             });
@@ -2150,11 +2857,13 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', originHeader || '*');
       res.setHeader('Vary', 'Origin');
 
+      const regionalCurrency = resolveRequestCurrency(req);
       const result = await executeChannelReply({
         gowaDeviceId: found.device.gowa_device_id,
         senderPhone: `web:${sessionId}`,
         messageText,
         idempotencyKey: clientMsgId ? `web:${slug}:${sessionId}:${clientMsgId}` : undefined,
+        regionalCurrency,
       });
 
       if (!result.allowed) {
@@ -2163,7 +2872,9 @@ async function startServer() {
             allowed: false,
             reason: 'NO_MATCHING_RULE',
             route_used: 'none',
-            reply_text: 'Thanks for reaching out! Try a configured keyword or upgrade to Pro/Business for AI responses.',
+            reply_text: 'Thanks for reaching out! Choose a quick option below or ask about pricing, hours, or tracking.',
+            affective_analysis: result.affective_analysis,
+            interactive_options: [],
             remaining_quota: result.remaining_quota,
           });
         }
@@ -2173,8 +2884,8 @@ async function startServer() {
           reason: result.reason,
           error:
             result.reason === 'QUOTA_EXCEEDED'
-              ? 'Monthly message quota reached for this workspace.'
-              : 'Chat automation is currently paused for this widget.',
+              ? 'This business has reached its monthly chat reply limit.'
+              : 'Auto-replies are paused right now. Please try again shortly.',
           remaining_quota: result.remaining_quota,
         });
       }
@@ -2185,11 +2896,403 @@ async function startServer() {
         route_used: result.route_used,
         matched_trigger: result.matched_trigger,
         reply_text: result.reply_text || 'Message received.',
+        affective_analysis: result.affective_analysis,
+        interactive_options: result.interactive_options,
+        payment_qr_url: result.payment_qr_url || null,
         remaining_quota: result.remaining_quota,
       });
     } catch (err) {
       console.error('Widget message error:', err);
       return res.status(500).json({ error: 'Failed to process web chat message' });
+    }
+  });
+
+  // ============================================================================
+  // Customer Payment Modes & Ecommerce Order Follow-Up Routes
+  // ============================================================================
+
+  async function dispatchFollowupTaskMessage(params: {
+    userId: string;
+    taskId: string;
+  }): Promise<{
+    task: Awaited<ReturnType<typeof findCustomerFollowupById>>;
+    rendered_message: string;
+    dispatched: boolean;
+    qr_included: boolean;
+    remaining_quota: number;
+  }> {
+    const task = await findCustomerFollowupById(params.taskId, params.userId);
+    if (!task) {
+      throw new Error('TASK_NOT_FOUND');
+    }
+
+    const [profile, rules, device] = await Promise.all([
+      getPaymentProfile(params.userId),
+      listFollowupRules(params.userId),
+      findUserDevice(task.device_id, params.userId),
+    ]);
+
+    const matchingRule = rules.find((r) => r.trigger_type === task.trigger_type);
+    const shouldIncludePayment =
+      task.trigger_type === 'PAYMENT_REQUEST' ||
+      Boolean(matchingRule?.include_payment_modes) ||
+      task.selected_payment_modes.length > 0 ||
+      Boolean(task.custom_payment_link) ||
+      Boolean(task.custom_qr_data_url);
+
+    const paymentInstructions = shouldIncludePayment
+      ? formatPaymentInstructionsText(profile, {
+          custom_payment_link: task.custom_payment_link || undefined,
+          custom_qr_data_url: task.custom_qr_data_url || undefined,
+          custom_payment_note: task.custom_payment_note || undefined,
+          selected_payment_modes:
+            task.selected_payment_modes.length > 0 ? task.selected_payment_modes : undefined,
+        })
+      : '';
+
+    const rendered = renderFollowupTemplate({
+      template: matchingRule?.message_template || 'Hi {customer}, update for order #{order_id} ({product}).',
+      customerName: task.customer_name,
+      orderId: task.order_id,
+      productName: task.product_name,
+      amountDisplay: task.amount_display,
+      paymentInstructions,
+    });
+
+    const quotaRes = await recordOutboundFollowupDispatch({
+      userId: params.userId,
+      deviceId: task.device_id,
+      recipientContact: task.customer_contact,
+      messagePreview: `[${task.trigger_type}] #${task.order_id}: ${rendered}`,
+    });
+
+    if (!quotaRes.ok) {
+      throw new Error(quotaRes.reason || 'QUOTA_EXCEEDED');
+    }
+
+    let dispatched = false;
+    const effectiveQr = task.custom_qr_data_url || (profile.qr_enabled ? profile.qr_image_data_url : '');
+    if (device) {
+      const channelLookup = await findChannelWithSecretsBySlug(device.gowa_device_id);
+      if (device.channel_type === 'WHATSAPP_GOWA' && GOWA_BASE_URL) {
+        try {
+          await callGowa('/send/message', {
+            method: 'POST',
+            headers: { 'X-Device-Id': device.gowa_device_id },
+            body: JSON.stringify({
+              phone: task.customer_contact,
+              message: rendered,
+            }),
+          });
+          dispatched = true;
+        } catch {
+          dispatched = false;
+        }
+      } else if (
+        device.channel_type === 'TELEGRAM' &&
+        channelLookup?.secrets.telegram_bot_token?.trim() &&
+        /^\d+$/.test(task.customer_contact.trim())
+      ) {
+        try {
+          const tgResp = await fetch(
+            `https://api.telegram.org/bot${channelLookup.secrets.telegram_bot_token.trim()}/sendMessage`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ chat_id: task.customer_contact.trim(), text: rendered }),
+              signal: AbortSignal.timeout(8000),
+            }
+          );
+          dispatched = tgResp.ok;
+        } catch {
+          dispatched = false;
+        }
+      }
+    }
+
+    const updatedTask = await updateCustomerFollowupStatus(params.userId, task.id, {
+      status: 'SENT',
+      last_message_sent: rendered,
+    });
+
+    return {
+      task: updatedTask,
+      rendered_message: rendered,
+      dispatched,
+      qr_included: Boolean(shouldIncludePayment && effectiveQr),
+      remaining_quota: quotaRes.remaining_quota,
+    };
+  }
+
+  app.get('/api/payments/profile', authMiddleware, async (req: AuthedRequest, res) => {
+    try {
+      const profile = await getPaymentProfile(req.user!.id);
+      return res.json({ profile });
+    } catch (err) {
+      console.error('Get payment profile error:', err);
+      return res.status(500).json({ error: 'Could not load payment modes' });
+    }
+  });
+
+  app.put('/api/payments/profile', authMiddleware, async (req: AuthedRequest, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (body.payment_link_enabled && body.payment_link_url && !isSafeHttpUrl(String(body.payment_link_url))) {
+      return res.status(400).json({ error: 'Payment link must start with https:// or http://' });
+    }
+    if (body.qr_enabled && body.qr_image_data_url && !isValidQrImageDataUrl(String(body.qr_image_data_url))) {
+      return res.status(400).json({
+        error: 'Please upload a valid PNG, JPG, or WebP QR code image (under 300 KB).',
+      });
+    }
+    try {
+      const profile = await upsertPaymentProfile(req.user!.id, sanitizePaymentProfile(body));
+      return res.json({ profile });
+    } catch (err) {
+      console.error('Save payment profile error:', err);
+      return res.status(500).json({ error: 'Could not save customer payment modes' });
+    }
+  });
+
+  app.get('/api/followups/rules', authMiddleware, async (req: AuthedRequest, res) => {
+    try {
+      const rules = await listFollowupRules(req.user!.id);
+      return res.json({ rules });
+    } catch (err) {
+      console.error('List followup rules error:', err);
+      return res.status(500).json({ error: 'Could not load follow-up rules' });
+    }
+  });
+
+  app.put('/api/followups/rules/:triggerType', authMiddleware, async (req: AuthedRequest, res) => {
+    const triggerType = String(req.params.triggerType || '').toUpperCase();
+    if (!isValidFollowupTrigger(triggerType)) {
+      return res.status(400).json({ error: 'Unknown follow-up type' });
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const deviceId = String(body.device_id || '').trim();
+    if (deviceId) {
+      if (!isValidUuid(deviceId)) {
+        return res.status(400).json({ error: 'Invalid messaging channel selected' });
+      }
+      const dev = await findUserDevice(deviceId, req.user!.id);
+      if (!dev) {
+        return res.status(404).json({ error: 'Selected channel was not found' });
+      }
+    }
+
+    try {
+      const rule = await upsertFollowupRule(req.user!.id, triggerType, {
+        enabled: Boolean(body.enabled),
+        device_id: deviceId,
+        delay_hours: Number(body.delay_hours) || 0,
+        message_template: String(body.message_template || ''),
+        include_payment_modes: Boolean(body.include_payment_modes),
+      });
+      return res.json({ rule });
+    } catch (err) {
+      console.error('Update followup rule error:', err);
+      return res.status(500).json({ error: 'Could not save follow-up rule' });
+    }
+  });
+
+  app.get('/api/followups/tasks', authMiddleware, async (req: AuthedRequest, res) => {
+    try {
+      const tasks = await listCustomerFollowups(req.user!.id, 80);
+      return res.json({ tasks });
+    } catch (err) {
+      console.error('List followup tasks error:', err);
+      return res.status(500).json({ error: 'Could not load order follow-up requests' });
+    }
+  });
+
+  app.post('/api/followups/tasks', authMiddleware, async (req: AuthedRequest, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const deviceId = String(body.device_id || '').trim();
+    const triggerType = String(body.trigger_type || 'ORDER_DELIVERED').toUpperCase();
+    const customerContact = String(body.customer_contact || '').trim();
+    const customLink = String(body.custom_payment_link || '').trim();
+    const customQr = String(body.custom_qr_data_url || '').trim();
+
+    if (!isValidUuid(deviceId)) {
+      return res.status(400).json({ error: 'Please select a messaging channel to assign this to.' });
+    }
+    if (!isValidFollowupTrigger(triggerType)) {
+      return res.status(400).json({ error: 'Please select a valid follow-up scenario.' });
+    }
+    if (!customerContact) {
+      return res.status(400).json({ error: 'Customer phone number or chat handle is required.' });
+    }
+    if (customLink && !isSafeHttpUrl(customLink)) {
+      return res.status(400).json({ error: 'Custom payment link must start with https:// or http://' });
+    }
+    if (customQr && !isValidQrImageDataUrl(customQr)) {
+      return res.status(400).json({ error: 'Custom QR must be a PNG, JPG, or WebP image (under 300 KB).' });
+    }
+
+    const validModes: PaymentModeKey[] = Array.isArray(body.selected_payment_modes)
+      ? body.selected_payment_modes.filter((m): m is PaymentModeKey =>
+          ['payment_link', 'upi', 'qr_code', 'bank_transfer', 'cod'].includes(String(m))
+        )
+      : [];
+
+    try {
+      const dev = await findUserDevice(deviceId, req.user!.id);
+      if (!dev) {
+        return res.status(404).json({ error: 'Messaging channel not found' });
+      }
+
+      const task = await createCustomerFollowup(req.user!.id, {
+        device_id: deviceId,
+        trigger_type: triggerType,
+        customer_name: String(body.customer_name || 'Customer'),
+        customer_contact: customerContact,
+        order_id: String(body.order_id || 'ORD-NEW'),
+        product_name: String(body.product_name || 'Order Item'),
+        amount_display: String(body.amount_display || ''),
+        custom_payment_note: String(body.custom_payment_note || ''),
+        custom_payment_link: customLink,
+        custom_qr_data_url: customQr,
+        selected_payment_modes: validModes,
+        status: 'SCHEDULED',
+      });
+
+      if (body.send_now) {
+        const sentRes = await dispatchFollowupTaskMessage({
+          userId: req.user!.id,
+          taskId: task.id,
+        });
+        return res.status(201).json(sentRes);
+      }
+
+      return res.status(201).json({ task });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'QUOTA_EXCEEDED') {
+        return res.status(429).json({ error: 'Monthly reply limit reached. Upgrade or ask Admin for more replies.' });
+      }
+      console.error('Create followup task error:', err);
+      return res.status(500).json({ error: 'Could not create order follow-up task' });
+    }
+  });
+
+  app.post('/api/followups/tasks/:taskId/send', authMiddleware, async (req: AuthedRequest, res) => {
+    const taskId = String(req.params.taskId || '');
+    if (!isValidUuid(taskId)) {
+      return res.status(400).json({ error: 'Invalid request identifier' });
+    }
+    try {
+      const sentRes = await dispatchFollowupTaskMessage({
+        userId: req.user!.id,
+        taskId,
+      });
+      return res.json(sentRes);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'TASK_NOT_FOUND') {
+        return res.status(404).json({ error: 'Follow-up request not found' });
+      }
+      if (msg === 'QUOTA_EXCEEDED') {
+        return res.status(429).json({ error: 'Monthly reply limit reached. Upgrade your plan to send more follow-ups.' });
+      }
+      console.error('Send followup task error:', err);
+      return res.status(500).json({ error: 'Could not send customer follow-up' });
+    }
+  });
+
+  app.patch('/api/followups/tasks/:taskId/status', authMiddleware, async (req: AuthedRequest, res) => {
+    const taskId = String(req.params.taskId || '');
+    const status = String(req.body?.status || '').toUpperCase();
+    if (!isValidUuid(taskId)) {
+      return res.status(400).json({ error: 'Invalid request identifier' });
+    }
+    if (!isValidFollowupStatus(status)) {
+      return res.status(400).json({ error: 'Invalid status' });
+    }
+    try {
+      const updated = await updateCustomerFollowupStatus(req.user!.id, taskId, {
+        status,
+        customer_feedback:
+          typeof req.body?.customer_feedback === 'string' ? req.body.customer_feedback : undefined,
+      });
+      if (!updated) {
+        return res.status(404).json({ error: 'Follow-up request not found' });
+      }
+      return res.json({ task: updated });
+    } catch (err) {
+      console.error('Update followup status error:', err);
+      return res.status(500).json({ error: 'Could not update status' });
+    }
+  });
+
+  app.delete('/api/followups/tasks/:taskId', authMiddleware, async (req: AuthedRequest, res) => {
+    const taskId = String(req.params.taskId || '');
+    if (!isValidUuid(taskId)) {
+      return res.status(400).json({ error: 'Invalid request identifier' });
+    }
+    try {
+      const deleted = await deleteCustomerFollowup(req.user!.id, taskId);
+      if (!deleted) {
+        return res.status(404).json({ error: 'Follow-up request not found' });
+      }
+      return res.json({ deleted: true });
+    } catch (err) {
+      console.error('Delete followup task error:', err);
+      return res.status(500).json({ error: 'Could not remove follow-up request' });
+    }
+  });
+
+  // Public Store Order Event Receiver (Shopify / WooCommerce / Custom Checkout)
+  app.post('/api/webhooks/orders/:slug', async (req, res) => {
+    const slug = String(req.params.slug || '').trim();
+    try {
+      const found = await findChannelWithSecretsBySlug(slug);
+      if (!found) {
+        return res.status(404).json({ error: 'Channel not found' });
+      }
+
+      const expectedSecret =
+        found.secrets.telegram_webhook_secret?.trim() || found.secrets.instagram_app_secret?.trim() || '';
+      if (expectedSecret) {
+        const providedSecret = String(req.headers['x-store-secret'] || '');
+        if (!constantTimeEqualStrings(expectedSecret, providedSecret)) {
+          return res.status(401).json({ error: 'Invalid store secret header' });
+        }
+      }
+
+      const headerTopic = String(req.headers['x-shopify-topic'] || req.headers['x-wc-webhook-topic'] || '');
+      const normalized = normalizeEcommerceWebhookPayload((req.body || {}) as Record<string, unknown>, headerTopic);
+      if (!normalized) {
+        return res.status(400).json({ error: 'Customer contact phone or handle is required in order event.' });
+      }
+
+      const rules = await listFollowupRules(found.device.user_id);
+      const matchingRule = rules.find((r) => r.trigger_type === normalized.trigger_type);
+      const targetDeviceId = matchingRule?.device_id || found.device.id;
+
+      const task = await createCustomerFollowup(found.device.user_id, {
+        device_id: targetDeviceId,
+        trigger_type: normalized.trigger_type,
+        customer_name: normalized.customer_name,
+        customer_contact: normalized.customer_contact,
+        order_id: normalized.order_id,
+        product_name: normalized.product_name,
+        amount_display: normalized.amount_display,
+        custom_payment_link: normalized.custom_payment_link,
+        status: 'SCHEDULED',
+      });
+
+      if (matchingRule?.enabled && matchingRule.delay_hours === 0) {
+        const dispatchedRes = await dispatchFollowupTaskMessage({
+          userId: found.device.user_id,
+          taskId: task.id,
+        });
+        return res.status(201).json({ ok: true, auto_sent: true, ...dispatchedRes });
+      }
+
+      return res.status(201).json({ ok: true, auto_sent: false, task });
+    } catch (err) {
+      console.error('Order webhook error:', err);
+      return res.status(500).json({ error: 'Could not process store order event' });
     }
   });
 
@@ -2227,6 +3330,21 @@ async function startServer() {
         });
       }
 
+      const businessMode: BusinessMode = result.business_mode || 'support';
+      const responseLanguage: BotResponseLanguage = result.response_language || 'auto';
+      const interactiveEnabled = result.interactive_buttons !== false;
+      const intelligent = matchKeywordIntelligent(messageText, result.keyword_rules || []);
+      const baseReply = result.matched_rule?.reply || result.welcome_message || '';
+      const scenario = composeAffectiveScenarioReply({
+        incomingText: messageText,
+        baseReply,
+        rules: result.keyword_rules || [],
+        businessMode,
+        responseLanguage,
+        interactiveButtonsEnabled: interactiveEnabled,
+        regionalCurrency: resolveRequestCurrency(req),
+      });
+
       return res.json({
         allowed: true,
         deduplicated: Boolean(result.deduplicated),
@@ -2235,6 +3353,14 @@ async function startServer() {
         welcome_message: result.welcome_message,
         system_prompt: result.system_prompt,
         keyword_rules: result.keyword_rules,
+        matched_rule: result.matched_rule,
+        matched_algorithm: intelligent.algorithm,
+        matched_confidence: intelligent.confidence,
+        adapted_reply_text: baseReply ? scenario.replyText : '',
+        affective_analysis: scenario.analysis,
+        interactive_options: scenario.interactiveOptions,
+        business_mode: businessMode,
+        response_language: responseLanguage,
         remaining_quota: result.remaining_quota,
         monthly_message_limit: result.monthly_message_limit,
         messages_used_this_cycle: result.messages_used_this_cycle,

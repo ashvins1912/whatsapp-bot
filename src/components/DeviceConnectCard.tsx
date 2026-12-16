@@ -36,6 +36,15 @@ import {
   buildWebWidgetEmbedSnippet,
   type ChannelCredentialsConfig,
 } from '../lib/channelMeta';
+import {
+  BUSINESS_MODE_META,
+  getFriendlyEmotionLabel,
+  getFriendlyMatcherLabel,
+  getFriendlyStrategyLabel,
+  type BotResponseLanguage,
+  type BusinessMode,
+} from '../lib/affectiveEngine';
+import { UI_LANGUAGES, useLocale } from '../lib/LocaleContext';
 import { WebWidgetPreviewModal } from './WebWidgetPreviewModal';
 
 interface DeviceConnectCardProps {
@@ -72,6 +81,7 @@ export function DeviceConnectCard({
   onRefresh,
   onOpenPlans,
 }: DeviceConnectCardProps) {
+  const { t, currency } = useLocale();
   const [creating, setCreating] = useState(false);
   const [selectedChannelType, setSelectedChannelType] = useState<ChannelType>('WHATSAPP_GOWA');
   const [deviceLabel, setDeviceLabel] = useState('');
@@ -91,6 +101,9 @@ export function DeviceConnectCard({
   // Bot Configuration Drawer state
   const [configDevice, setConfigDevice] = useState<WhatsAppDevice | null>(null);
   const [botActive, setBotActive] = useState(false);
+  const [businessMode, setBusinessMode] = useState<BusinessMode>('support');
+  const [responseLanguage, setResponseLanguage] = useState<BotResponseLanguage>('auto');
+  const [interactiveButtons, setInteractiveButtons] = useState(true);
   const [welcomeMessage, setWelcomeMessage] = useState('');
   const [systemPrompt, setSystemPrompt] = useState('');
   const [keywordRules, setKeywordRules] = useState<KeywordRule[]>([]);
@@ -114,7 +127,7 @@ export function DeviceConnectCard({
   const [savingConfig, setSavingConfig] = useState(false);
   const [configError, setConfigError] = useState<string | null>(null);
   const [configSuccess, setConfigSuccess] = useState<string | null>(null);
-  const [dryRunMessage, setDryRunMessage] = useState('Can you send pricing?');
+  const [dryRunMessage, setDryRunMessage] = useState('bhaiya kimat kya hai?');
 
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
@@ -159,6 +172,9 @@ export function DeviceConnectCard({
   function openConfigDrawer(device: WhatsAppDevice) {
     setConfigDevice(device);
     setBotActive(device.bot_active);
+    setBusinessMode(device.channel_summary?.business_mode || 'support');
+    setResponseLanguage(device.channel_summary?.response_language || 'auto');
+    setInteractiveButtons(device.channel_summary?.interactive_buttons !== false);
     setWelcomeMessage(device.welcome_message || '');
     setSystemPrompt(device.system_prompt || '');
     setKeywordRules(device.keyword_rules || []);
@@ -329,33 +345,34 @@ export function DeviceConnectCard({
     setConfigSuccess(null);
     setSavingConfig(true);
     try {
-      let channelCredentials: Partial<ChannelCredentialsConfig> | undefined;
+      const channelCredentials: Partial<ChannelCredentialsConfig> = {
+        business_mode: businessMode,
+        response_language: responseLanguage,
+        interactive_buttons: interactiveButtons,
+      };
       if (configDevice.channel_type === 'TELEGRAM') {
-        channelCredentials = {
-          ...(telegramBotToken.trim() ? { telegram_bot_token: telegramBotToken.trim() } : {}),
-          ...(telegramWebhookSecret.trim()
-            ? { telegram_webhook_secret: telegramWebhookSecret.trim() }
-            : {}),
-        };
+        if (telegramBotToken.trim()) {
+          channelCredentials.telegram_bot_token = telegramBotToken.trim();
+        }
+        if (telegramWebhookSecret.trim()) {
+          channelCredentials.telegram_webhook_secret = telegramWebhookSecret.trim();
+        }
       } else if (configDevice.channel_type === 'INSTAGRAM') {
-        channelCredentials = {
-          instagram_page_id: instagramPageId.trim(),
-          ...(instagramAccessToken.trim()
-            ? { instagram_access_token: instagramAccessToken.trim() }
-            : {}),
-          ...(instagramVerifyToken.trim()
-            ? { instagram_verify_token: instagramVerifyToken.trim() }
-            : {}),
-          ...(instagramAppSecret.trim()
-            ? { instagram_app_secret: instagramAppSecret.trim() }
-            : {}),
-        };
+        channelCredentials.instagram_page_id = instagramPageId.trim();
+        if (instagramAccessToken.trim()) {
+          channelCredentials.instagram_access_token = instagramAccessToken.trim();
+        }
+        if (instagramVerifyToken.trim()) {
+          channelCredentials.instagram_verify_token = instagramVerifyToken.trim();
+        }
+        if (instagramAppSecret.trim()) {
+          channelCredentials.instagram_app_secret = instagramAppSecret.trim();
+        }
       } else if (configDevice.channel_type === 'WEB_WIDGET') {
-        channelCredentials = {
-          widget_title: widgetTitle.trim() || 'RelayWA Support',
-          widget_greeting: widgetGreeting.trim() || 'Hi! How can we help you today?',
-          allowed_origins: allowedOrigins.trim() || '*',
-        };
+        channelCredentials.widget_title = widgetTitle.trim() || 'RelayWA Support';
+        channelCredentials.widget_greeting =
+          widgetGreeting.trim() || 'Hi! How can we help you today?';
+        channelCredentials.allowed_origins = allowedOrigins.trim() || '*';
       }
 
       const res = await api.updateDeviceConfig(configDevice.id, {
@@ -415,10 +432,10 @@ export function DeviceConnectCard({
       <div className="px-6 py-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h2 className="font-display text-lg font-semibold text-slate-900">
-            Connected Bot Channels &amp; Rules
+            {t('channels_title')}
           </h2>
           <p className="mt-0.5 text-sm text-slate-600">
-            Connect WhatsApp (GOWA), Telegram bots, Instagram DMs, or an embeddable Web Chat UI under one shared quota.
+            {t('channels_subtitle')}
           </p>
         </div>
 
@@ -429,7 +446,7 @@ export function DeviceConnectCard({
               onClick={onOpenPlans}
               className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 whitespace-nowrap cursor-pointer"
             >
-              Upgrade for more slots
+              {t('channels_upgrade_slots')}
             </button>
           )}
           <button
@@ -437,8 +454,8 @@ export function DeviceConnectCard({
             disabled={!allowAdd}
             title={
               allowAdd
-                ? 'Connect a new bot channel'
-                : `Plan limit reached (${devices.length}/${maxDevices} channels). Upgrade to add more.`
+                ? t('channels_add_btn')
+                : `${devices.length}/${maxDevices}`
             }
             onClick={() => {
               setError(null);
@@ -447,7 +464,7 @@ export function DeviceConnectCard({
             className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
-            <span>Add Bot Channel</span>
+            <span>{t('channels_add_btn')}</span>
           </button>
         </div>
       </div>
@@ -465,7 +482,7 @@ export function DeviceConnectCard({
         >
           <div>
             <span className="block text-xs font-semibold uppercase tracking-wider text-slate-600">
-              1. Choose Messaging Channel
+              {t('channels_step_1')}
             </span>
             <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
               {CHANNEL_ORDER.map((type) => {
@@ -499,7 +516,7 @@ export function DeviceConnectCard({
           <div className="flex flex-col sm:flex-row sm:items-end gap-3">
             <div className="flex-1">
               <label htmlFor="new-device-label" className="block text-xs font-medium text-slate-700">
-                2. Channel Slug Prefix (optional)
+                {t('channels_step_2')}
               </label>
               <input
                 id="new-device-label"
@@ -524,7 +541,7 @@ export function DeviceConnectCard({
                 onClick={() => setShowCreatePrompt(false)}
                 className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
-                Cancel
+                {t('channels_cancel')}
               </button>
               <button
                 type="submit"
@@ -532,12 +549,12 @@ export function DeviceConnectCard({
                 className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
               >
                 {creating
-                  ? 'Provisioning...'
+                  ? '...'
                   : selectedChannelType === 'WHATSAPP_GOWA'
-                    ? 'Generate QR Session'
+                    ? 'Show QR Code'
                     : selectedChannelType === 'WEB_WIDGET'
-                      ? 'Create Web Widget'
-                      : `Connect ${CHANNEL_META[selectedChannelType].shortLabel}`}
+                      ? 'Create Website Chat'
+                      : `Add ${CHANNEL_META[selectedChannelType].shortLabel}`}
               </button>
             </div>
           </div>
@@ -556,10 +573,10 @@ export function DeviceConnectCard({
           <div className="py-10 text-center border border-dashed border-slate-300 rounded-xl">
             <Smartphone className="mx-auto h-8 w-8 text-slate-400" aria-hidden="true" />
             <h3 className="mt-3 font-display text-base font-semibold text-slate-900">
-              No bot channels connected yet
+              {t('channels_empty_title')}
             </h3>
             <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
-              Add WhatsApp (GOWA), Telegram Bot, Instagram DM, or an embeddable Web Chat UI to start handling automated replies.
+              {t('channels_empty_desc')}
             </p>
             <button
               type="button"
@@ -567,7 +584,7 @@ export function DeviceConnectCard({
               className="mt-4 inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 cursor-pointer"
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
-              <span>Add Bot Channel</span>
+              <span>{t('channels_add_btn')}</span>
             </button>
           </div>
         ) : (
@@ -576,19 +593,22 @@ export function DeviceConnectCard({
               const isConnected = device.connection_status === 'CONNECTED';
               const isQrReady = device.connection_status === 'QR_READY';
               const channelMeta = CHANNEL_META[device.channel_type || 'WHATSAPP_GOWA'];
+              const modeInfo =
+                BUSINESS_MODE_META[device.channel_summary?.business_mode || 'support'];
+              const langPref = device.channel_summary?.response_language || 'auto';
 
               const connectionDescriptor =
                 device.channel_type === 'WEB_WIDGET'
-                  ? device.channel_summary?.widget_title || 'Web Chat Ready'
+                  ? device.channel_summary?.widget_title || 'Website Chat Ready'
                   : device.channel_type === 'TELEGRAM'
                     ? device.channel_summary?.has_telegram_token
-                      ? 'Bot Token Saved'
-                      : 'Add @BotFather token'
+                      ? 'Telegram Connected'
+                      : 'Needs Telegram Bot Key'
                     : device.channel_type === 'INSTAGRAM'
                       ? device.channel_summary?.has_instagram_token
-                        ? `IG Page ${device.channel_summary.instagram_page_id || 'Linked'}`
-                        : 'Add Meta Page token'
-                      : device.phone_number || 'Awaiting QR pairing';
+                        ? `Instagram Page ${device.channel_summary.instagram_page_id || 'Linked'}`
+                        : 'Needs Instagram Page Key'
+                      : device.phone_number || 'Ready to link phone';
 
               return (
                 <div
@@ -636,16 +656,13 @@ export function DeviceConnectCard({
                       <span className="font-mono tabular-nums">{connectionDescriptor}</span>
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums">
-                        {device.keyword_rules.length} keyword{' '}
-                        {device.keyword_rules.length === 1 ? 'rule' : 'rules'}
+                        {device.keyword_rules.length} rules
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span>
-                        {aiEnabled && device.system_prompt
-                          ? 'AI prompt configured'
-                          : aiEnabled
-                            ? 'AI fallback ready'
-                            : 'Keyword mode'}
+                      <span>{modeInfo.label}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono">
+                        {langPref === 'auto' ? 'Auto-Lang' : langPref}
                       </span>
                     </div>
                   </div>
@@ -663,7 +680,7 @@ export function DeviceConnectCard({
                           : 'border-slate-200 bg-slate-100 text-slate-600 hover:bg-slate-200'
                       }`}
                     >
-                      <span>{device.bot_active ? 'Bot ON' : 'Bot OFF'}</span>
+                      <span>{device.bot_active ? t('channels_bot_on') : t('channels_bot_off')}</span>
                     </button>
 
                     {device.channel_type === 'WHATSAPP_GOWA' && !isConnected && (
@@ -673,7 +690,7 @@ export function DeviceConnectCard({
                         className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100 whitespace-nowrap cursor-pointer"
                       >
                         <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Scan QR</span>
+                        <span>{t('channels_scan_qr')}</span>
                       </button>
                     )}
 
@@ -684,7 +701,7 @@ export function DeviceConnectCard({
                         className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap cursor-pointer"
                       >
                         <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Test Web Chat UI</span>
+                        <span>{t('channels_test_web_chat')}</span>
                       </button>
                     )}
 
@@ -694,7 +711,7 @@ export function DeviceConnectCard({
                       className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
                     >
                       <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Configure Bot</span>
+                      <span>{t('channels_configure_bot')}</span>
                     </button>
 
                     <button
@@ -726,7 +743,7 @@ export function DeviceConnectCard({
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h3 id="qr-modal-title" className="font-display text-lg font-bold text-slate-900">
-                  Pair WhatsApp Device
+                  Link Your WhatsApp Phone
                 </h3>
                 <p className="mt-1 text-xs text-slate-600 font-mono">
                   {qrDevice.gowa_device_id}
@@ -746,26 +763,26 @@ export function DeviceConnectCard({
               {qrImage ? (
                 <img
                   src={qrImage}
-                  alt={`WhatsApp QR pairing code for ${qrDevice.gowa_device_id}`}
+                  alt={`WhatsApp QR code for ${qrDevice.gowa_device_id}`}
                   referrerPolicy="no-referrer"
                   className="h-52 w-52 rounded-lg border border-slate-200 bg-white p-2 object-contain"
                 />
               ) : (
                 <div className="h-52 w-52 flex flex-col items-center justify-center text-slate-500">
                   <RefreshCw className="h-6 w-6 animate-spin text-emerald-600" aria-hidden="true" />
-                  <span className="mt-2 text-xs">Requesting QR from GOWA...</span>
+                  <span className="mt-2 text-xs">Preparing QR code...</span>
                 </div>
               )}
 
               <p className="mt-4 text-xs text-slate-600 text-center">
-                Open WhatsApp on your phone, go to Linked Devices, and scan this code. Polling status every 3s ({qrStatus}).
+                Open WhatsApp on your phone, tap Linked Devices, and scan this code. Checking automatically ({qrStatus === 'CONNECTED' ? 'Connected' : 'Waiting'}).
               </p>
             </div>
 
             {qrMode === 'sandbox' && (
               <div className="mt-4 pt-4 border-t border-slate-200 flex items-center justify-between gap-3">
                 <span className="text-xs text-slate-500">
-                  Preview gateway active
+                  Demo phone link ready
                 </span>
                 <button
                   type="button"
@@ -773,7 +790,7 @@ export function DeviceConnectCard({
                   onClick={handleSimulatePair}
                   className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap cursor-pointer"
                 >
-                  {pairingInProgress ? 'Pairing...' : 'Simulate WhatsApp Scan'}
+                  {pairingInProgress ? 'Connecting...' : 'Test Instant Link'}
                 </button>
               </div>
             )}
@@ -835,16 +852,16 @@ export function DeviceConnectCard({
               {/* Master Bot Toggle */}
               <div className="flex items-center justify-between gap-4 pb-5 border-b border-slate-200">
                 <div>
-                  <div className="text-sm font-semibold text-slate-900">Master Auto-Reply Switch</div>
+                  <div className="text-sm font-semibold text-slate-900">{t('config_master_switch')}</div>
                   <div className="text-xs text-slate-600">
-                    When disabled, inbound webhooks or widget messages are paused without consuming quota.
+                    {t('config_master_switch_desc')}
                   </div>
                 </div>
                 <button
                   type="button"
                   role="switch"
                   aria-checked={botActive}
-                  aria-label="Master Auto-Reply Switch"
+                  aria-label={t('config_master_switch')}
                   onClick={() => setBotActive((prev) => !prev)}
                   className={`relative inline-flex h-7 w-12 shrink-0 rounded-full border-2 border-transparent transition-colors cursor-pointer ${
                     botActive ? 'bg-emerald-600' : 'bg-slate-300'
@@ -858,24 +875,97 @@ export function DeviceConnectCard({
                 </button>
               </div>
 
+              {/* Adaptive Intelligence: Business Mode, Response Language, Interactive Buttons */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div>
+                    <label htmlFor="cfg-business-mode" className="block text-xs font-semibold text-slate-900">
+                      {t('config_business_mode')}
+                    </label>
+                    <p className="mt-0.5 text-[11px] text-slate-500 leading-snug">
+                      {t('config_business_mode_desc')}
+                    </p>
+                    <select
+                      id="cfg-business-mode"
+                      value={businessMode}
+                      onChange={(e) => setBusinessMode(e.target.value as BusinessMode)}
+                      className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-900 focus:border-emerald-600 focus:outline-none"
+                    >
+                      {(Object.keys(BUSINESS_MODE_META) as BusinessMode[]).map((modeKey) => (
+                        <option key={modeKey} value={modeKey}>
+                          {BUSINESS_MODE_META[modeKey].label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label htmlFor="cfg-bot-language" className="block text-xs font-semibold text-slate-900">
+                      {t('config_bot_language')}
+                    </label>
+                    <p className="mt-0.5 text-[11px] text-slate-500 leading-snug">
+                      {t('config_bot_language_desc')}
+                    </p>
+                    <select
+                      id="cfg-bot-language"
+                      value={responseLanguage}
+                      onChange={(e) => setResponseLanguage(e.target.value as BotResponseLanguage)}
+                      className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-900 focus:border-emerald-600 focus:outline-none"
+                    >
+                      <option value="auto">Auto-Detect (Hinglish, Hindi, ES, FR, AR, PT, ID, EN)</option>
+                      {UI_LANGUAGES.map((opt) => (
+                        <option key={opt.code} value={opt.code}>
+                          {opt.nativeLabel} ({opt.englishLabel})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-4">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900">{t('config_interactive_chips')}</div>
+                    <div className="text-[11px] text-slate-600">
+                      {t('config_interactive_chips_desc')}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={interactiveButtons}
+                    aria-label={t('config_interactive_chips')}
+                    onClick={() => setInteractiveButtons((prev) => !prev)}
+                    className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors cursor-pointer ${
+                      interactiveButtons ? 'bg-emerald-600' : 'bg-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white transition-transform ${
+                        interactiveButtons ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
               {/* Channel-Specific Credentials & Endpoints */}
               {configDevice.channel_type === 'TELEGRAM' && (
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
                       <Send className="h-4 w-4 text-emerald-600" aria-hidden="true" />
-                      <span>Telegram Bot API Credentials</span>
+                      <span>Telegram Bot Connection</span>
                     </div>
-                    <span className="font-mono text-[11px] text-slate-500">AES-256-GCM encrypted</span>
+                    <span className="text-[11px] font-medium text-emerald-700">Safely Encrypted</span>
                   </div>
 
                   <div>
-                    <span className="block text-xs font-medium text-slate-700">Inbound Webhook URL</span>
+                    <span className="block text-xs font-medium text-slate-700">Auto-Reply Link</span>
                     <div className="mt-1 flex items-center gap-2">
                       <input
                         type="text"
                         readOnly
-                        aria-label="Telegram webhook URL"
+                        aria-label="Telegram auto-reply link"
                         value={`${origin}/api/webhooks/telegram/${configDevice.gowa_device_id}`}
                         className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-700"
                       />
@@ -896,14 +986,14 @@ export function DeviceConnectCard({
                         className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
                       >
                         <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{syncingTelegram ? 'Syncing...' : 'Sync'}</span>
+                        <span>{syncingTelegram ? 'Connecting...' : 'Connect'}</span>
                       </button>
                     </div>
                   </div>
 
                   <div>
                     <label htmlFor="tg-token" className="block text-xs font-medium text-slate-700">
-                      Bot Token from @BotFather
+                      Telegram Bot Key (from @BotFather)
                     </label>
                     <input
                       id="tg-token"
@@ -912,8 +1002,8 @@ export function DeviceConnectCard({
                       onChange={(e) => setTelegramBotToken(e.target.value)}
                       placeholder={
                         configDevice.channel_summary?.has_telegram_token
-                          ? '•••• saved in encrypted vault (enter to rotate)'
-                          : '123456789:AAH...'
+                          ? '•••• saved safely (type here to update)'
+                          : 'Paste your Telegram bot key'
                       }
                       className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
@@ -921,7 +1011,7 @@ export function DeviceConnectCard({
 
                   <div>
                     <label htmlFor="tg-secret" className="block text-xs font-medium text-slate-700">
-                      Webhook Secret Token (X-Telegram-Bot-Api-Secret-Token)
+                      Bot Security Passphrase (Optional)
                     </label>
                     <input
                       id="tg-secret"
@@ -930,8 +1020,8 @@ export function DeviceConnectCard({
                       onChange={(e) => setTelegramWebhookSecret(e.target.value)}
                       placeholder={
                         configDevice.channel_summary?.telegram_secret_set
-                          ? '•••• saved (enter to update)'
-                          : 'Optional secret header for webhook verification'
+                          ? '•••• saved (type here to update)'
+                          : 'Optional private passphrase for extra safety'
                       }
                       className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
@@ -944,9 +1034,9 @@ export function DeviceConnectCard({
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
                       <AtSign className="h-4 w-4 text-emerald-600" aria-hidden="true" />
-                      <span>Instagram Messaging API (Meta)</span>
+                      <span>Instagram Messages Setup</span>
                     </div>
-                    <span className="font-mono text-[11px] text-slate-500">HMAC-SHA256 verified</span>
+                    <span className="text-[11px] font-medium text-emerald-700">Verified &amp; Safe</span>
                   </div>
 
                   <div>
@@ -988,7 +1078,7 @@ export function DeviceConnectCard({
                     </div>
                     <div>
                       <label htmlFor="ig-verify" className="block text-xs font-medium text-slate-700">
-                        Webhook Verify Token
+                        Verification Passphrase
                       </label>
                       <input
                         id="ig-verify"
@@ -998,7 +1088,7 @@ export function DeviceConnectCard({
                         placeholder={
                           configDevice.channel_summary?.instagram_verify_token_set
                             ? '•••• saved'
-                            : 'Used for GET hub.verify_token'
+                            : 'Choose any short passphrase'
                         }
                         className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                       />
@@ -1007,7 +1097,7 @@ export function DeviceConnectCard({
 
                   <div>
                     <label htmlFor="ig-token" className="block text-xs font-medium text-slate-700">
-                      Page Access Token (Graph API v21.0)
+                      Instagram Page Key
                     </label>
                     <input
                       id="ig-token"
@@ -1016,8 +1106,8 @@ export function DeviceConnectCard({
                       onChange={(e) => setInstagramAccessToken(e.target.value)}
                       placeholder={
                         configDevice.channel_summary?.has_instagram_token
-                          ? '•••• saved in encrypted vault (enter to rotate)'
-                          : 'EAAB...'
+                          ? '•••• saved safely (type here to update)'
+                          : 'Paste your Instagram page access key'
                       }
                       className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
@@ -1025,7 +1115,7 @@ export function DeviceConnectCard({
 
                   <div>
                     <label htmlFor="ig-secret" className="block text-xs font-medium text-slate-700">
-                      Meta App Secret (X-Hub-Signature-256)
+                      App Security Key (Optional)
                     </label>
                     <input
                       id="ig-secret"
@@ -1034,8 +1124,8 @@ export function DeviceConnectCard({
                       onChange={(e) => setInstagramAppSecret(e.target.value)}
                       placeholder={
                         configDevice.channel_summary?.has_instagram_secret
-                          ? '•••• saved (enter to update)'
-                          : 'Optional HMAC-SHA256 verification secret'
+                          ? '•••• saved (type here to update)'
+                          : 'Optional extra protection key from Meta'
                       }
                       className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
@@ -1048,7 +1138,7 @@ export function DeviceConnectCard({
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
                       <Globe className="h-4 w-4 text-emerald-600" aria-hidden="true" />
-                      <span>Embeddable Web Chat UI Settings</span>
+                      <span>Website Chat Box Settings</span>
                     </div>
                     <button
                       type="button"
@@ -1059,14 +1149,14 @@ export function DeviceConnectCard({
                       }}
                       className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 cursor-pointer"
                     >
-                      Open Live Chat UI
+                      Open Live Chat
                     </button>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label htmlFor="web-title" className="block text-xs font-medium text-slate-700">
-                        Chat Header Title
+                        Chat Box Title
                       </label>
                       <input
                         id="web-title"
@@ -1078,7 +1168,7 @@ export function DeviceConnectCard({
                     </div>
                     <div>
                       <label htmlFor="web-origins" className="block text-xs font-medium text-slate-700">
-                        Allowed Origins (CSV or *)
+                        Approved Websites (* for any site)
                       </label>
                       <input
                         id="web-origins"
@@ -1093,7 +1183,7 @@ export function DeviceConnectCard({
 
                   <div>
                     <label htmlFor="web-greeting" className="block text-xs font-medium text-slate-700">
-                      Initial Greeting Bubble
+                      Opening Greeting Message
                     </label>
                     <input
                       id="web-greeting"
@@ -1106,7 +1196,7 @@ export function DeviceConnectCard({
 
                   <div>
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-medium text-slate-700">Website Embed Tag</span>
+                      <span className="text-xs font-medium text-slate-700">Add to Your Website</span>
                       <button
                         type="button"
                         onClick={() =>
@@ -1114,7 +1204,7 @@ export function DeviceConnectCard({
                         }
                         className="text-xs font-semibold text-slate-700 hover:text-slate-900 underline underline-offset-2 cursor-pointer"
                       >
-                        {copiedUrl ? 'Copied!' : 'Copy <script> tag'}
+                        {copiedUrl ? 'Copied!' : 'Copy Website Code'}
                       </button>
                     </div>
                     <pre className="mt-1 rounded-lg bg-slate-900 text-slate-100 p-2.5 font-mono text-[11px] overflow-x-auto">
@@ -1129,9 +1219,9 @@ export function DeviceConnectCard({
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
                     <Sparkles className="h-4 w-4 text-emerald-600" aria-hidden="true" />
-                    <span>Quick-Start Bot Presets</span>
+                    <span>{t('config_presets_title')}</span>
                   </div>
-                  <span className="text-xs text-slate-500">1-click setup</span>
+                  <span className="text-xs text-slate-500">1-click</span>
                 </div>
                 <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-3 gap-2">
                   {BOT_PRESET_TEMPLATES.map((preset) => (
@@ -1143,7 +1233,7 @@ export function DeviceConnectCard({
                     >
                       <div className="text-xs font-semibold text-slate-900">{preset.name}</div>
                       <div className="mt-0.5 text-[11px] text-slate-600 leading-snug">
-                        {preset.keyword_rules.length} keyword rules
+                        {preset.keyword_rules.length} rules
                       </div>
                     </button>
                   ))}
@@ -1153,8 +1243,8 @@ export function DeviceConnectCard({
               {/* Keyword Auto-Reply Rules */}
               <div>
                 <div className="flex items-center justify-between">
-                  <h4 className="text-sm font-semibold text-slate-900">Keyword Auto-Reply Rules</h4>
-                  <span className="text-xs text-slate-500">Available on all plans</span>
+                  <h4 className="text-sm font-semibold text-slate-900">{t('config_rules_title')}</h4>
+                  <span className="text-xs text-slate-500">{t('config_rules_all_plans')}</span>
                 </div>
 
                 <div className="mt-3 space-y-2.5">
@@ -1188,10 +1278,10 @@ export function DeviceConnectCard({
                 </div>
 
                 <div className="mt-3 p-3.5 rounded-lg border border-slate-200 bg-white space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    <div className="sm:col-span-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                    <div className="sm:col-span-7">
                       <label htmlFor="kw-trigger" className="block text-xs font-medium text-slate-700">
-                        Trigger Keyword
+                        {t('config_trigger_label')}
                       </label>
                       <input
                         id="kw-trigger"
@@ -1202,9 +1292,9 @@ export function DeviceConnectCard({
                         className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                       />
                     </div>
-                    <div>
+                    <div className="sm:col-span-5">
                       <label htmlFor="kw-match" className="block text-xs font-medium text-slate-700">
-                        Match Type
+                        {t('config_match_type')}
                       </label>
                       <select
                         id="kw-match"
@@ -1214,14 +1304,14 @@ export function DeviceConnectCard({
                         }
                         className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                       >
-                        <option value="contains">Contains</option>
-                        <option value="exact">Exact</option>
+                        <option value="contains">Smart Match (Typos &amp; Hinglish)</option>
+                        <option value="exact">Exact Words Only</option>
                       </select>
                     </div>
                   </div>
                   <div>
                     <label htmlFor="kw-reply" className="block text-xs font-medium text-slate-700">
-                      Automated Reply
+                      {t('config_reply_label')}
                     </label>
                     <textarea
                       id="kw-reply"
@@ -1238,7 +1328,7 @@ export function DeviceConnectCard({
                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer"
                   >
                     <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Add Keyword Rule</span>
+                    <span>{t('config_add_rule')}</span>
                   </button>
                 </div>
               </div>
@@ -1247,7 +1337,7 @@ export function DeviceConnectCard({
               <div className="pt-4 border-t border-slate-200">
                 <div className="flex items-center justify-between gap-2">
                   <label htmlFor="ai-system-prompt" className="text-sm font-semibold text-slate-900">
-                    AI Agent System Prompt
+                    {t('config_ai_prompt_label')}
                   </label>
                   {!aiEnabled && (
                     <button
@@ -1259,13 +1349,13 @@ export function DeviceConnectCard({
                       className="inline-flex items-center gap-1 text-xs font-semibold text-amber-700 hover:text-amber-800 underline underline-offset-2 cursor-pointer"
                     >
                       <Lock className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Request Pro Access</span>
+                      <span>{t('plans_request_access', { plan: 'Pro' })}</span>
                     </button>
                   )}
                 </div>
                 <p className="mt-1 text-xs text-slate-600">
-                  Used across WhatsApp, Telegram, Instagram &amp; Web Chat when no keyword rule matches.{' '}
-                  {planCode === 'FREE' ? 'Disabled on Free plan.' : 'Active on your plan.'}
+                  {t('config_ai_prompt_desc')}{' '}
+                  {planCode === 'FREE' ? '(FREE tier)' : `(${planCode})`}
                 </p>
                 <textarea
                   id="ai-system-prompt"
@@ -1275,7 +1365,7 @@ export function DeviceConnectCard({
                   onChange={(e) => setSystemPrompt(e.target.value)}
                   placeholder={
                     aiEnabled
-                      ? 'You are a helpful support specialist for Acme Corp. Answer shipping and order questions concisely...'
+                      ? 'You are a helpful support specialist for Acme Corp...'
                       : 'Request Pro or Business access (Admin-approved free) to enable AI Agent fallback replies.'
                   }
                   className="mt-2 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed focus:border-emerald-600 focus:outline-none"
@@ -1285,7 +1375,7 @@ export function DeviceConnectCard({
               {/* Custom Welcome Message (Locked on FREE tier) */}
               <div>
                 <label htmlFor="welcome-msg" className="block text-sm font-semibold text-slate-900">
-                  Custom Welcome Message
+                  {t('config_welcome_label')}
                 </label>
                 <input
                   id="welcome-msg"
@@ -1302,22 +1392,36 @@ export function DeviceConnectCard({
                 />
               </div>
 
-              {/* Interactive Dry-Run Previewer (Zero Quota Consumed) */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2.5">
+              {/* Interactive Phonetic & Affective Dry-Run Simulator (Zero Quota Consumed) */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <label htmlFor="dry-run-input" className="text-xs font-semibold text-slate-900">
-                    Dry-Run Rule Previewer (Zero Quota Used)
+                    {t('config_dry_run_title')}
                   </label>
-                  <span className="font-mono text-[11px] text-slate-500">
-                    Client-side test
-                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    'bhaiya kimat kya hai?',
+                    'mera order #ORD-1042 kaha hai bahut late ho gaya!!',
+                    'hi bhaiya pricing aur hours batao',
+                    'precio por favor',
+                  ].map((sample) => (
+                    <button
+                      key={sample}
+                      type="button"
+                      onClick={() => setDryRunMessage(sample)}
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-emerald-600 hover:text-emerald-800 cursor-pointer"
+                    >
+                      {sample}
+                    </button>
+                  ))}
                 </div>
                 <input
                   id="dry-run-input"
                   type="text"
                   value={dryRunMessage}
                   onChange={(e) => setDryRunMessage(e.target.value)}
-                  placeholder="Type a sample customer message..."
+                  placeholder={t('config_dry_run_placeholder')}
                   className="block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                 />
                 {(() => {
@@ -1326,21 +1430,27 @@ export function DeviceConnectCard({
                     keywordRules,
                     aiEnabled,
                     systemPrompt,
-                    welcomeMessage
+                    welcomeMessage,
+                    {
+                      businessMode,
+                      responseLanguage,
+                      interactiveButtonsEnabled: interactiveButtons,
+                      regionalCurrency: currency,
+                    }
                   );
                   return (
-                    <div className="rounded-lg border border-slate-200 bg-white p-3 text-xs space-y-1">
-                      <div className="flex items-center justify-between text-slate-500">
+                    <div className="rounded-lg border border-slate-200 bg-white p-3.5 text-xs space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-slate-500">
                         <span>
-                          Route:{' '}
-                          <strong className="font-mono text-slate-900">
+                          Answered by:{' '}
+                          <strong className="text-slate-900">
                             {preview.route === 'keyword'
-                              ? `Keyword ("${preview.matchedTrigger}")`
+                              ? `Keyword Rule ("${preview.matchedTrigger}")`
                               : preview.route === 'ai_agent'
-                                ? 'AI Agent'
+                                ? 'Smart AI Assistant'
                                 : preview.route === 'welcome'
-                                  ? 'Welcome Fallback'
-                                  : 'No Match (Skipped)'}
+                                  ? 'Welcome Greeting'
+                                  : 'Suggested Preview'}
                           </strong>
                         </span>
                         <span
@@ -1348,10 +1458,74 @@ export function DeviceConnectCard({
                             preview.wouldSend ? 'text-emerald-700' : 'text-slate-500'
                           }`}
                         >
-                          {preview.wouldSend ? 'Would reply (1 quota)' : '0 quota consumed'}
+                          {preview.wouldSend ? t('dry_run_would_reply') : t('dry_run_zero_quota')}
                         </span>
                       </div>
-                      <p className="text-slate-800">{preview.replyText}</p>
+
+                      {preview.analysis && (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-100 text-[11px]">
+                          <div>
+                            <div className="text-slate-400">{t('dry_run_detected_lang')}</div>
+                            <div className="font-semibold text-slate-800">
+                              {preview.analysis.detectedLanguageLabel}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-slate-400">{t('dry_run_emotion')}</div>
+                            <div className="font-semibold text-slate-800">
+                              {getFriendlyEmotionLabel(preview.analysis.emotion)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-slate-400">{t('dry_run_strategy')}</div>
+                            <div className="font-semibold text-slate-800 truncate">
+                              {getFriendlyStrategyLabel(preview.analysis.strategy)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-slate-400">{t('dry_run_algorithm')}</div>
+                            <div className="font-semibold text-slate-800">
+                              {getFriendlyMatcherLabel(
+                                preview.analysis.matchAlgorithm,
+                                preview.analysis.matchConfidence
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {preview.analysis?.qualityAssurance && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-emerald-50/70 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-900">
+                          <span className="font-semibold">
+                            Quality Check: {preview.analysis.qualityAssurance.score}/100 ·{' '}
+                            {preview.analysis.qualityAssurance.summaryLabel}
+                          </span>
+                          {preview.analysis.entities?.orderId && (
+                            <span className="font-semibold">
+                              Noted Order #{preview.analysis.entities.orderId}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      <p className="text-slate-800 leading-relaxed whitespace-pre-wrap">
+                        {preview.replyText}
+                      </p>
+
+                      {preview.interactiveOptions && preview.interactiveOptions.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {preview.interactiveOptions.map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => setDryRunMessage(opt.payload)}
+                              className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   );
                 })()}
@@ -1363,14 +1537,14 @@ export function DeviceConnectCard({
                   onClick={() => setConfigDevice(null)}
                   className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
-                  Cancel
+                  {t('channels_cancel')}
                 </button>
                 <button
                   type="submit"
                   disabled={savingConfig}
                   className="rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 cursor-pointer"
                 >
-                  {savingConfig ? 'Saving...' : 'Save Configuration'}
+                  {savingConfig ? t('config_saving') : t('config_save')}
                 </button>
               </div>
             </form>
