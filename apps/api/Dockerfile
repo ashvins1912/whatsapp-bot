@@ -11,6 +11,7 @@ COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist-server ./dist-server
 COPY --from=build /app/backend ./backend
+COPY --from=build /app/n8n ./n8n
 USER node
 EXPOSE 3000
 CMD ["node","dist-server/server.mjs"]

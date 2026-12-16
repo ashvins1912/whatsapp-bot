@@ -5,7 +5,7 @@
       "parameters": {
         "httpMethod": "POST",
         "path": "gowa-inbound",
-        "responseMode": "onReceived",
+        "responseMode": "lastNode",
         "options": {}
       },
       "id": "webhook-gowa-multi",
@@ -53,6 +53,15 @@
                 "type": "string",
                 "operation": "notEquals"
               }
+            },
+            {
+              "id": "require-inbound-secret",
+              "leftValue": "={{ $json.headers['x-relaywa-webhook-secret'] || '' }}",
+              "rightValue": "={{ $env.GOWA_WEBHOOK_SECRET }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
             }
           ],
           "combinator": "and"
@@ -71,7 +80,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.BACKEND_URL }}/api/internal/n8n/authorize-and-reply",
+        "url": "={{ $env.BACKEND_URL }}/api/internal/n8n/process-and-send",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
@@ -91,13 +100,9 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ gowa_device_id: $json.headers['x-device-id'] || $json.body.device_id, sender_phone: ($json.body.from || $json.body.sender_phone || '').replace(/@s\\.whatsapp\\.net$/, ''), message_text: $json.body.message?.text || $json.body.message_text || '' }) }}",
+        "jsonBody": "={{ JSON.stringify({ gowa_device_id: $json.headers['x-device-id'] || $json.body.device_id, sender_phone: ($json.body.from || $json.body.sender_phone || '').replace(/@s\\.whatsapp\\.net$/, ''), message_text: $json.body.message?.text || $json.body.message_text || '', message_id: String($json.body.message_id || $json.body.message?.id || '') }) }}",
         "options": {
-          "response": {
-            "response": {
-              "neverError": true
-            }
-          }
+          "timeout": 30000
         }
       },
       "id": "authorize-consume-quota",
@@ -107,219 +112,6 @@
       "position": [
         700,
         280
-      ]
-    },
-    {
-      "parameters": {
-        "conditions": {
-          "options": {
-            "caseSensitive": true,
-            "leftValue": "",
-            "typeValidation": "strict"
-          },
-          "conditions": [
-            {
-              "id": "check-allowed",
-              "leftValue": "={{ $json.allowed }}",
-              "rightValue": true,
-              "operator": {
-                "type": "boolean",
-                "operation": "equals"
-              }
-            },
-            {
-              "id": "not-duplicate",
-              "leftValue": "={{ $json.deduplicated ?? false }}",
-              "rightValue": false,
-              "operator": {
-                "type": "boolean",
-                "operation": "equals"
-              }
-            }
-          ],
-          "combinator": "and"
-        },
-        "options": {}
-      },
-      "id": "quota-gate",
-      "name": "Quota Gate",
-      "type": "n8n-nodes-base.if",
-      "typeVersion": 2,
-      "position": [
-        940,
-        280
-      ]
-    },
-    {
-      "parameters": {
-        "jsCode": "const auth = $input.first().json;\nconst webhook = $('Webhook Trigger (GOWA Multi)').first().json;\nconst incoming = String(webhook.body?.message?.text || webhook.body?.message_text || '').trim();\nconst normalized = incoming.toLowerCase();\nconst rules = Array.isArray(auth.keyword_rules) ? auth.keyword_rules : [];\n\nlet matchedReply = null;\nfor (const rule of rules) {\n  const trigger = String(rule.trigger || '').trim().toLowerCase();\n  if (!trigger) continue;\n  if (rule.matchType === 'exact') {\n    if (normalized === trigger) { matchedReply = rule.reply; break; }\n  } else {\n    if (normalized.includes(trigger)) { matchedReply = rule.reply; break; }\n  }\n}\n\nreturn [{\n  json: {\n    route: matchedReply ? 'keyword' : (auth.ai_enabled ? 'ai' : 'none'),\n    reply_text: matchedReply || '',\n    ai_enabled: Boolean(auth.ai_enabled),\n    system_prompt: auth.system_prompt || 'You are a helpful WhatsApp business assistant.',\n    incoming_text: incoming,\n    device_id: webhook.headers?.['x-device-id'] || webhook.body?.device_id,\n    recipient_phone: String(webhook.body?.from || webhook.body?.sender_phone || '').replace(/@s\\.whatsapp\\.net$/, '')\n  }\n}];"
-      },
-      "id": "evaluate-keyword-rules",
-      "name": "Match Tenant Keyword Rules",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [
-        1180,
-        200
-      ]
-    },
-    {
-      "parameters": {
-        "rules": {
-          "values": [
-            {
-              "conditions": {
-                "options": {
-                  "caseSensitive": true,
-                  "leftValue": "",
-                  "typeValidation": "strict"
-                },
-                "conditions": [
-                  {
-                    "leftValue": "={{ $json.route }}",
-                    "rightValue": "keyword",
-                    "operator": {
-                      "type": "string",
-                      "operation": "equals"
-                    }
-                  }
-                ],
-                "combinator": "and"
-              },
-              "renameOutput": true,
-              "outputKey": "Keyword Match"
-            },
-            {
-              "conditions": {
-                "options": {
-                  "caseSensitive": true,
-                  "leftValue": "",
-                  "typeValidation": "strict"
-                },
-                "conditions": [
-                  {
-                    "leftValue": "={{ $json.route }}",
-                    "rightValue": "ai",
-                    "operator": {
-                      "type": "string",
-                      "operation": "equals"
-                    }
-                  }
-                ],
-                "combinator": "and"
-              },
-              "renameOutput": true,
-              "outputKey": "AI Agent"
-            }
-          ]
-        },
-        "options": {}
-      },
-      "id": "routing-switch",
-      "name": "Routing Switch (Keyword vs AI)",
-      "type": "n8n-nodes-base.switch",
-      "typeVersion": 3,
-      "position": [
-        1420,
-        200
-      ]
-    },
-    {
-      "parameters": {
-        "modelId": {
-          "__rl": true,
-          "value": "gpt-4o-mini",
-          "mode": "list"
-        },
-        "messages": {
-          "values": [
-            {
-              "role": "system",
-              "content": "={{ $json.system_prompt }}"
-            },
-            {
-              "role": "user",
-              "content": "={{ $json.incoming_text }}"
-            }
-          ]
-        },
-        "options": {}
-      },
-      "id": "openai-tenant-agent",
-      "name": "Tenant AI Agent (OpenAI)",
-      "type": "@n8n/n8n-nodes-langchain.openAi",
-      "typeVersion": 1.6,
-      "position": [
-        1660,
-        320
-      ]
-    },
-    {
-      "parameters": {
-        "assignments": {
-          "assignments": [
-            {
-              "id": "ai-reply-text",
-              "name": "reply_text",
-              "value": "={{ $json.message?.content || $json.text || '' }}",
-              "type": "string"
-            },
-            {
-              "id": "ai-device-id",
-              "name": "device_id",
-              "value": "={{ $('Match Tenant Keyword Rules').first().json.device_id }}",
-              "type": "string"
-            },
-            {
-              "id": "ai-recipient",
-              "name": "recipient_phone",
-              "value": "={{ $('Match Tenant Keyword Rules').first().json.recipient_phone }}",
-              "type": "string"
-            }
-          ]
-        },
-        "options": {}
-      },
-      "id": "format-ai-reply",
-      "name": "Format AI Reply Payload",
-      "type": "n8n-nodes-base.set",
-      "typeVersion": 3.4,
-      "position": [
-        1900,
-        320
-      ]
-    },
-    {
-      "parameters": {
-        "method": "POST",
-        "url": "={{ $env.GOWA_BASE_URL }}/send/message",
-        "authentication": "genericCredentialType",
-        "genericAuthType": "httpBasicAuth",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "X-Device-Id",
-              "value": "={{ $('Webhook Trigger (GOWA Multi)').first().json.body.device_id || $json.device_id }}"
-            },
-            {
-              "name": "Content-Type",
-              "value": "application/json"
-            }
-          ]
-        },
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ phone: $json.recipient_phone + '@s.whatsapp.net', message: $json.reply_text }) }}",
-        "options": {}
-      },
-      "id": "send-gowa-reply",
-      "name": "Send Reply via Tenant Device",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [
-        2160,
-        200
       ]
     }
   ],
@@ -345,87 +137,14 @@
           }
         ]
       ]
-    },
-    "Authorize & Consume Quota": {
-      "main": [
-        [
-          {
-            "node": "Quota Gate",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Quota Gate": {
-      "main": [
-        [
-          {
-            "node": "Match Tenant Keyword Rules",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Match Tenant Keyword Rules": {
-      "main": [
-        [
-          {
-            "node": "Routing Switch (Keyword vs AI)",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Routing Switch (Keyword vs AI)": {
-      "main": [
-        [
-          {
-            "node": "Send Reply via Tenant Device",
-            "type": "main",
-            "index": 0
-          }
-        ],
-        [
-          {
-            "node": "Tenant AI Agent (OpenAI)",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Tenant AI Agent (OpenAI)": {
-      "main": [
-        [
-          {
-            "node": "Format AI Reply Payload",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Format AI Reply Payload": {
-      "main": [
-        [
-          {
-            "node": "Send Reply via Tenant Device",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
     }
   },
   "active": false,
   "settings": {
     "executionOrder": "v1"
   },
-  "versionId": "1.0.0",
   "meta": {
     "templateCredsSetupCompleted": false
-  }
+  },
+  "id": "RelayWAGowaInbound"
 }

@@ -107,7 +107,7 @@ services:
         value: "false"
       - key: BACKEND_URL
         sync: false
-      - key: GOWA_BASE_URL
+      - key: GOWA_WEBHOOK_SECRET
         sync: false
       - fromGroup: relaywa-internal
 envVarGroups:

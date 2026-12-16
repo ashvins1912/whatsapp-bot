@@ -3282,6 +3282,23 @@ async function startServer() {
   // Internal n8n Enforcement Endpoint (Protected by x-internal-secret)
   // ============================================================================
 
+  app.post('/api/internal/n8n/process-and-send', internalSecretMiddleware, async (req, res) => {
+    const device = String(req.body?.gowa_device_id || '').trim();
+    const sender = String(req.body?.sender_phone || '').trim();
+    const message = String(req.body?.message_text || '').trim();
+    const id = String(req.body?.message_id || '').trim();
+    if (!device || device.length > 100 || !/^\+?\d{5,20}$/.test(sender) || !message || message.length > 1000 || !id || id.length > 200) return res.status(400).json({error:'Invalid inbound message'});
+    if (!GOWA_BASE_URL) return res.status(503).json({error:'GOWA unavailable'});
+    try {
+      const result = await executeChannelReply({gowaDeviceId:device,senderPhone:sender,messageText:message,idempotencyKey:JSON.stringify([device,id]),regionalCurrency:resolveRequestCurrency(req)});
+      if (!result.allowed || result.deduplicated || !result.reply_text) return res.json({allowed:result.allowed,deduplicated:result.deduplicated,sent:false});
+      await sendGowaTextMessage(getGowaContext(),device,sender,result.reply_text);
+      return res.json({allowed:true,sent:true});
+    } catch {
+      return res.status(502).json({error:'Inbound processing or delivery failed'});
+    }
+  });
+
   app.post('/api/internal/n8n/authorize-and-reply', internalSecretMiddleware, async (req, res) => {
     const gowaDeviceId = String(req.body?.gowa_device_id || '').trim().slice(0, 100);
     const senderPhone = String(req.body?.sender_phone || '').trim().slice(0, 40);
