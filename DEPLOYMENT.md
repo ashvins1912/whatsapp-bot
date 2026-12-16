@@ -1,0 +1,186 @@
+# RelayWA Production Deployment Guide
+
+This runbook walks through deploying **RelayWA** with **PostgreSQL (TLS)**, **GOWA (`go-whatsapp-web-multidevice`)**, and **n8n** in production.
+
+![RelayWA Deployment Pipeline](docs/images/deployment-pipeline.jpg)
+
+---
+
+## Architecture Topology
+
+![RelayWA System Architecture](docs/images/architecture-diagram.jpg)
+
+1. **Public Internet -> Reverse Proxy (HTTPS) -> RelayWA (`server.ts`, port `3000`)**
+2. **RelayWA -> PostgreSQL** (encrypted over TLS 1.2+)
+3. **RelayWA -> GOWA Multi-Device Container** (private internal network; Basic Auth credentials never leave the backend)
+4. **GOWA Webhook -> n8n -> RelayWA Internal API** (`/api/internal/n8n/authorize-and-reply` protected by `x-internal-secret`)
+
+---
+
+## Step 1: Generate Cryptographic Secrets & `.env`
+
+Copy `.env.example` to `.env` on your server and generate strong random secrets:
+
+```bash
+cp .env.example .env
+
+# Generate required keys
+echo "JWT_SECRET=$(openssl rand -hex 32)"
+echo "DATA_ENCRYPTION_KEY=$(openssl rand -hex 32)"
+echo "INTERNAL_N8N_SECRET=$(openssl rand -hex 24)"
+echo "ADMIN_BOOTSTRAP_PASSCODE=$(openssl rand -hex 16)"
+```
+
+Populate `.env` with production values:
+
+```env
+PORT=3000
+NODE_ENV=production
+APP_URL="https://bot.yourdomain.com"
+
+# PostgreSQL with TLS
+DATABASE_URL="postgresql://relaywa_user:STRONG_DB_PASS@db.internal:5432/relaywa?sslmode=require"
+DATABASE_SSL=true
+DATABASE_SSL_REJECT_UNAUTHORIZED=true
+# Optional custom CA PEM file path:
+# DATABASE_CA_CERT_PATH=/etc/ssl/certs/rds-ca.pem
+
+# Security Keys
+JWT_SECRET="<64-hex-chars>"
+DATA_ENCRYPTION_KEY="<64-hex-chars>"
+INTERNAL_N8N_SECRET="<48-hex-chars>"
+ADMIN_BOOTSTRAP_PASSCODE="<optional-bootstrap-code>"
+
+# GOWA Internal Connectivity (Server-side only)
+GOWA_BASE_URL="http://gowa:3000"
+GOWA_BASIC_AUTH="gowa_admin:STRONG_GOWA_PASS"
+
+# Optional Gemini AI Agent Key for PRO / BUSINESS tenants
+GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
+```
+
+> **Security Note:** Always set a persistent `DATA_ENCRYPTION_KEY` in production. If omitted, the server falls back to deriving a key from `JWT_SECRET`, and changing either invalidates encrypted `welcome_message` and `system_prompt` fields.
+
+---
+
+## Step 2: Provision PostgreSQL & Apply Schema
+
+Create the PostgreSQL database and apply `/backend/schema.sql`:
+
+```bash
+psql "$DATABASE_URL" -f backend/schema.sql
+```
+
+This creates and indexes all 8 required tables:
+- `users`, `subscriptions`, `whatsapp_devices`, `message_logs`
+- `user_sessions`, `security_audit_logs`, `plan_requests`, `webhook_idempotency`
+
+---
+
+## Step 3: Deploy GOWA & n8n (Docker Compose Example)
+
+Run GOWA in multi-device mode and n8n on the same private Docker network as RelayWA. Never expose GOWA's port directly to the public internet without authentication.
+
+```yaml
+services:
+  gowa:
+    image: aldinokemal2104/go-whatsapp-web-multidevice:latest
+    restart: unless-stopped
+    environment:
+      - APP_BASIC_AUTH=gowa_admin:STRONG_GOWA_PASS
+      - WHATSAPP_WEBHOOK=http://n8n:5678/webhook/gowa-inbound
+    volumes:
+      - gowa_storage:/app/storages
+    ports:
+      - "127.0.0.1:3001:3000"
+
+  n8n:
+    image: n8nio/n8n:latest
+    restart: unless-stopped
+    environment:
+      - BACKEND_URL=http://relaywa:3000
+      - INTERNAL_N8N_SECRET=${INTERNAL_N8N_SECRET}
+      - GOWA_BASE_URL=http://gowa:3000
+    volumes:
+      - n8n_data:/home/node/.n8n
+    ports:
+      - "127.0.0.1:5678:5678"
+
+volumes:
+  gowa_storage:
+  n8n_data:
+```
+
+---
+
+## Step 4: Import & Activate the n8n Workflow
+
+1. Open n8n (`https://n8n.yourdomain.com` or `http://127.0.0.1:5678`).
+2. Import **`/n8n/multi-tenant-gowa-n8n.json`** (or copy it directly from the **n8n Automation** tab inside RelayWA).
+3. Configure n8n HTTP Request credentials / environment variables:
+   - `BACKEND_URL`: RelayWA URL (`http://relaywa:3000`)
+   - `INTERNAL_N8N_SECRET`: Matches `.env` (`x-internal-secret` header)
+   - `GOWA_BASE_URL`: Internal GOWA URL (`http://gowa:3000`)
+4. Activate the workflow. Ensure incoming requests pass an `x-idempotency-key` header (e.g., GOWA `message_id`) so webhook retries never double-deduct tenant quota.
+
+---
+
+## Step 5: Build & Start RelayWA Behind HTTPS
+
+Install production dependencies, compile the Vite frontend bundle, verify TypeScript checks, and start the Express server:
+
+```bash
+npm ci
+npm run lint
+npm run build
+npm start
+```
+
+Verify server health:
+
+```bash
+curl -s http://127.0.0.1:3000/api/health
+# Expected: {"ok":true,"db":"postgres","db_ssl":true,"gowa_mode":"live"}
+```
+
+### Reverse Proxy (Nginx) Checklist
+RelayWA relies on `X-Forwarded-Proto: https` and `X-Forwarded-Host` to issue `Secure`, `HttpOnly`, `Partitioned` refresh cookies and pass CSRF origin validation (`app.set('trust proxy', 1)` is pre-configured):
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name bot.yourdomain.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+```
+
+---
+
+## Step 6: Claim Initial Admin & Approve Free Access
+
+1. Navigate to your deployed URL (`https://bot.yourdomain.com`).
+2. Click **First-Time Admin Setup** below the sign-in form (visible only before any `ADMIN` exists in the database).
+3. Enter your administrator details, a strong 10+ character password, and `ADMIN_BOOTSTRAP_PASSCODE` (if configured).
+   - Once created, `/api/auth/claim-admin` permanently locks (`HTTP 409`).
+4. Regular users register on the **Free** tier (`1` device, `100` replies/mo) and submit **Pro** or **Business** requests from **Plans & Quotas**.
+5. Open **Admin Approvals** to grant or decline free tier upgrades:
+
+![Admin Approvals Queue in Production](docs/images/admin-approvals.png)
+
+---
+
+## Post-Deployment Verification Checklist
+
+- [ ] `/api/health` returns `"db":"postgres"`, `"db_ssl":true`, and `"gowa_mode":"live"`.
+- [ ] First-Time Admin Setup button disappears immediately after claiming the initial admin.
+- [ ] **Add WhatsApp Number** generates a live GOWA QR code without exposing `GOWA_BASIC_AUTH` to browser network logs.
+- [ ] **Dry-Run Rule Previewer** matches configured keywords with `0 quota consumed`.
+- [ ] Calling `/api/internal/n8n/authorize-and-reply` twice with the same `x-idempotency-key` returns `"deduplicated":true` and increments quota only once.
