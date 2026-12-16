@@ -1,0 +1,6 @@
+{
+  "name": "RelayWA — Multi-Tenant WhatsApp Bot SaaS",
+  "description": "Multi-tenant WhatsApp automation SaaS with tiered subscription quotas, GOWA multi-device QR pairing, and n8n webhook enforcement.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
