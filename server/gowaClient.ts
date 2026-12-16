@@ -1,3 +1,4 @@
+import { pinnedFetch } from './tlsPinning';
 export interface GowaClientContext {
   baseUrl: string;
   basicAuth?: string;
@@ -89,13 +90,14 @@ async function requestGowaJson(
   options: { method?: string; body?: string; headers?: Record<string, string> } = {}
 ): Promise<Record<string, unknown>> {
   const baseUrl = normalizeGowaBaseUrl(ctx.baseUrl);
-  const fetchFn = ctx.fetchImpl || fetch;
+  const fetchFn = ctx.fetchImpl || (process.env.GOWA_TLS_PINS ? pinnedFetch(process.env.GOWA_TLS_PINS.split(',').map(p => p.trim()), process.env.GOWA_TLS_CA_PEM) : fetch);
   const normalizedPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
 
   const res = await fetchFn(`${baseUrl}${normalizedPath}`, {
     method: options.method || 'GET',
     body: options.body,
     headers: buildGowaHeaders(ctx.basicAuth, options.headers || {}),
+    redirect: 'error',
     signal: AbortSignal.timeout(10_000),
   });
 
@@ -154,9 +156,9 @@ async function fetchGowaQrImageAsDataUrl(
   }
 
   const targetUrl = resolveGowaAssetUrl(ctx.baseUrl, trimmed);
-  if (!targetUrl) return null;
+  if (!targetUrl || new URL(targetUrl).origin !== new URL(ctx.baseUrl).origin) return null;
 
-  const fetchFn = ctx.fetchImpl || fetch;
+  const fetchFn = ctx.fetchImpl || (process.env.GOWA_TLS_PINS ? pinnedFetch(process.env.GOWA_TLS_PINS.split(',').map(p => p.trim()), process.env.GOWA_TLS_CA_PEM) : fetch);
   try {
     const headers: Record<string, string> = {};
     if (ctx.basicAuth?.trim()) {
@@ -169,17 +171,17 @@ async function fetchGowaQrImageAsDataUrl(
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
-      return targetUrl;
+      return null;
     }
 
     const contentType = res.headers.get('content-type') || 'image/png';
     if (!contentType.toLowerCase().startsWith('image/')) {
-      return targetUrl;
+      return null;
     }
     const buf = Buffer.from(await res.arrayBuffer());
     return `data:${contentType.split(';')[0].trim()};base64,${buf.toString('base64')}`;
   } catch {
-    return targetUrl;
+    return null;
   }
 }
 
