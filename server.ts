@@ -63,6 +63,14 @@ import {
 } from './server/crypto';
 import { getSupabaseServerConfig, verifySupabaseAccessToken } from './server/supabaseAuth';
 import {
+  ensureGowaDeviceRegistered,
+  fetchGowaQrOrStatus,
+  logoutAndDeleteGowaDevice,
+  normalizeGowaBaseUrl,
+  sendGowaTextMessage,
+  type GowaClientContext,
+} from './server/gowaClient';
+import {
   PLAN_DEFINITIONS,
   canAddDevice,
   isValidChannelType,
@@ -129,7 +137,7 @@ import {
 const PORT = Number(process.env.PORT || 3000);
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
 const INTERNAL_N8N_SECRET = process.env.INTERNAL_N8N_SECRET || crypto.randomBytes(24).toString('hex');
-const GOWA_BASE_URL = (process.env.GOWA_BASE_URL || '').trim().replace(/\/+$/, '');
+const GOWA_BASE_URL = normalizeGowaBaseUrl(process.env.GOWA_BASE_URL || '');
 const GOWA_BASIC_AUTH = (process.env.GOWA_BASIC_AUTH || '').trim();
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 
@@ -315,42 +323,11 @@ async function issueNewSession(
   return accessToken;
 }
 
-function gowaHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...extra,
+function getGowaContext(): GowaClientContext {
+  return {
+    baseUrl: GOWA_BASE_URL,
+    basicAuth: GOWA_BASIC_AUTH,
   };
-  if (GOWA_BASIC_AUTH) {
-    headers['Authorization'] = `Basic ${Buffer.from(GOWA_BASIC_AUTH).toString('base64')}`;
-  }
-  return headers;
-}
-
-async function callGowa(
-  endpointPath: string,
-  options: { method?: string; body?: string; headers?: Record<string, string> } = {}
-): Promise<Record<string, unknown>> {
-  const res = await fetch(`${GOWA_BASE_URL}${endpointPath}`, {
-    method: options.method || 'GET',
-    body: options.body,
-    headers: gowaHeaders(options.headers || {}),
-    signal: AbortSignal.timeout(10_000),
-  });
-  const text = await res.text();
-  let json: Record<string, unknown> = {};
-  try {
-    json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-  } catch {
-    json = { raw: text };
-  }
-  if (!res.ok) {
-    const err = new Error(String(json?.message || `GOWA HTTP ${res.status}`)) as Error & {
-      status?: number;
-    };
-    err.status = res.status;
-    throw err;
-  }
-  return json;
 }
 
 async function authMiddleware(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
@@ -2100,10 +2077,7 @@ async function startServer() {
       const gowaDeviceId = `${slug}-${crypto.randomBytes(3).toString('hex')}`;
 
       if (channelType === 'WHATSAPP_GOWA' && GOWA_BASE_URL) {
-        await callGowa('/devices', {
-          method: 'POST',
-          body: JSON.stringify({ device_id: gowaDeviceId }),
-        });
+        await ensureGowaDeviceRegistered(getGowaContext(), gowaDeviceId);
       }
 
       const initialStatus =
@@ -2157,26 +2131,21 @@ async function startServer() {
       }
 
       if (GOWA_BASE_URL) {
-        const gowaResp = await callGowa('/app/login', {
-          method: 'GET',
-          headers: { 'X-Device-Id': device.gowa_device_id },
-        });
-        const results = (gowaResp.results || gowaResp || {}) as Record<string, unknown>;
-        const isConnected = Boolean(results.is_connected || results.connected || results.jid);
-        const phone = results.jid
-          ? String(results.jid).split('@')[0].split(':')[0]
-          : device.phone_number;
-        const nextStatus = isConnected ? 'CONNECTED' : 'QR_READY';
+        const gowaState = await fetchGowaQrOrStatus(
+          getGowaContext(),
+          device.gowa_device_id,
+          device.phone_number
+        );
 
-        await updateDeviceConnection(device.id, nextStatus, phone);
+        await updateDeviceConnection(device.id, gowaState.status, gowaState.phone_number);
 
         return res.json({
           device_id: device.id,
           gowa_device_id: device.gowa_device_id,
-          status: nextStatus,
-          phone_number: phone,
-          qr_link: results.qr_link || results.qr_code || null,
-          qr_duration: Number(results.qr_duration || 30),
+          status: gowaState.status,
+          phone_number: gowaState.phone_number,
+          qr_link: gowaState.qr_link,
+          qr_duration: gowaState.qr_duration,
           gowa_mode: 'live',
         });
       }
@@ -2462,13 +2431,7 @@ async function startServer() {
       }
 
       if (GOWA_BASE_URL) {
-        await callGowa('/app/logout', {
-          method: 'GET',
-          headers: { 'X-Device-Id': device.gowa_device_id },
-        }).catch(() => {});
-        await callGowa(`/devices/${encodeURIComponent(device.gowa_device_id)}`, {
-          method: 'DELETE',
-        }).catch(() => {});
+        await logoutAndDeleteGowaDevice(getGowaContext(), device.gowa_device_id);
       } else {
         sandboxPairedDevices.delete(device.gowa_device_id);
       }
@@ -2976,14 +2939,12 @@ async function startServer() {
       const channelLookup = await findChannelWithSecretsBySlug(device.gowa_device_id);
       if (device.channel_type === 'WHATSAPP_GOWA' && GOWA_BASE_URL) {
         try {
-          await callGowa('/send/message', {
-            method: 'POST',
-            headers: { 'X-Device-Id': device.gowa_device_id },
-            body: JSON.stringify({
-              phone: task.customer_contact,
-              message: rendered,
-            }),
-          });
+          await sendGowaTextMessage(
+            getGowaContext(),
+            device.gowa_device_id,
+            task.customer_contact,
+            rendered
+          );
           dispatched = true;
         } catch {
           dispatched = false;

@@ -89,21 +89,44 @@ docker compose up -d --build
 
 Services started by `docker compose`:
 - **`relaywa` (`http://localhost:3000`)**: Built from `Dockerfile` (`NODE_ENV=production`, `npm start`), serving the compiled React.js static UI and Node.js API/webhook gateway (`/api/*`, `/widget.js`, `/api/webhooks/telegram/:slug`, `/api/webhooks/instagram/:slug`).
-- **`gowa` (`127.0.0.1:3001` internal to host)**: `aldinokemal2104/go-whatsapp-web-multidevice:latest` with persistent session storage and `WHATSAPP_WEBHOOK=http://n8n:5678/webhook/gowa-inbound`.
+- **`gowa` (`127.0.0.1:3001` internal to host)**: `aldinokemal2104/go-whatsapp-web-multidevice:latest` with persistent session storage and `WHATSAPP_WEBHOOK=http://n8n:5678/webhook/gowa-multi`.
 - **`n8n` (`http://localhost:5678`)**: `n8nio/n8n:latest` wired with `BACKEND_URL=http://relaywa:3000`, `GOWA_BASE_URL=http://gowa:3000`, and `/n8n` mounted read-only at `/workflows`.
 - **`postgres`**: `postgres:16-alpine` automatically initialized from `./backend/schema.sql`.
 
 ---
 
-## Step 4: Import & Activate the n8n Workflow
+## Step 4: Connect Fiber GoWA & n8n (In-App + Automation Workflow)
 
-1. Open n8n (`https://n8n.yourdomain.com` or `http://127.0.0.1:5678`).
-2. Import **`/workflows/multi-tenant-gowa-n8n.json`** (mounted inside the n8n container, or copy it directly from the **n8n Automation** tab inside RelayWA).
-3. Configure n8n HTTP Request credentials / environment variables:
-   - `BACKEND_URL`: RelayWA URL (`http://relaywa:3000`)
+### 4A. Wire Fiber GoWA (`go-whatsapp-web-multidevice`)
+RelayWA communicates with Fiber GoWA exclusively from the backend (`server.ts` + `server/gowaClient.ts`), supporting both **v10+** (`/devices/:device_id/login`, `/devices/:device_id/status`, `/devices/:device_id/logout`) and **legacy** (`/app/login`, `/app/logout`) routes, and automatically proxies GOWA QR PNG images as base64 data URLs so `GOWA_BASIC_AUTH` never reaches the browser.
+
+1. **Docker Compose (automatic):** `docker-compose.yml` already sets:
+   - `GOWA_BASE_URL=http://gowa:3000` and `GOWA_BASIC_AUTH=${GOWA_BASIC_AUTH}` on `relaywa`
+   - `APP_BASIC_AUTH=${GOWA_BASIC_AUTH}` and `WHATSAPP_WEBHOOK=http://n8n:5678/webhook/gowa-multi` on `gowa`
+2. **External Fiber GoWA Server (optional):** If running Fiber GoWA outside Compose, set these in RelayWA's `.env` and start Fiber GoWA with matching values:
+   - In RelayWA `.env`:
+     - `GOWA_BASE_URL="http://your-gowa-host:3001"` (no trailing path mismatch; `/devices` and `/send/message` are appended automatically)
+     - `GOWA_BASIC_AUTH="gowa_admin:STRONG_GOWA_PASS"`
+   - In Fiber GoWA env / flags:
+     - `APP_BASIC_AUTH="gowa_admin:STRONG_GOWA_PASS"`
+     - `WHATSAPP_WEBHOOK="https://n8n.yourdomain.com/webhook/gowa-multi"`
+
+### 4B. Import & Activate the n8n Workflow
+1. Open n8n (`https://n8n.yourdomain.com` or `http://localhost:5678`).
+2. Import **`/workflows/multi-tenant-gowa-n8n.json`** (mounted inside the n8n container, or copy it from **Connect & Test → Developer & External App Connections (Optional)** inside RelayWA).
+3. Verify the webhook trigger path is **`gowa-multi`** (full URL: `http://n8n:5678/webhook/gowa-multi`).
+4. Configure n8n environment variables / HTTP Basic Auth credentials:
+   - `BACKEND_URL`: RelayWA URL (`http://relaywa:3000` inside Docker)
    - `INTERNAL_N8N_SECRET`: Matches `.env` (`x-internal-secret` header)
-   - `GOWA_BASE_URL`: Internal GOWA URL (`http://gowa:3000`)
-4. Activate the workflow. Ensure incoming requests pass an `x-idempotency-key` header (e.g., GOWA `message_id`) so webhook retries never double-deduct tenant quota.
+   - `GOWA_BASE_URL`: Internal GOWA URL (`http://gowa:3000` inside Docker)
+   - **Send Reply via Tenant Device** node: Attach HTTP Basic Auth matching `GOWA_BASIC_AUTH`.
+5. Toggle the workflow **Active**. Ensure incoming requests pass an `x-idempotency-key` header (e.g., GOWA `message_id`) so webhook retries never double-deduct tenant quota.
+
+### 4C. Pair WhatsApp Inside RelayWA
+1. Open the RelayWA dashboard (`http://localhost:3000`) and go to **Overview & Channels**.
+2. Click **Add Channel → WhatsApp**, enter a label, and click **Pair QR**.
+3. Scan the QR code using **WhatsApp → Linked Devices** on your phone.
+4. Confirm `GET /api/health` returns `"gowa_mode": "live"`. If GOWA returns `404` because a device container was recreated, RelayWA automatically re-registers the `device_id` (`POST /devices`) and retries `/devices/:device_id/login`.
 
 ---
 

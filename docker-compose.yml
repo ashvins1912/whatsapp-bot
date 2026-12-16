@@ -22,7 +22,7 @@ services:
     restart: unless-stopped
     environment:
       APP_BASIC_AUTH: ${GOWA_BASIC_AUTH:?Set GOWA_BASIC_AUTH in .env}
-      WHATSAPP_WEBHOOK: http://n8n:5678/webhook/gowa-inbound
+      WHATSAPP_WEBHOOK: http://n8n:5678/webhook/gowa-multi
     volumes:
       - gowa_storage:/app/storages
     ports:
