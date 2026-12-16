@@ -1,4 +1,5 @@
 import type {
+  ChannelType,
   DeviceConnectionStatus,
   KeywordRule,
   MessageDirection,
@@ -8,6 +9,7 @@ import type {
   SubscriptionStatus,
   UserRole,
 } from './quotaRules';
+import type { ChannelCredentialsConfig, RedactedChannelSummary } from './channelMeta';
 
 export interface UserProfile {
   id: string;
@@ -47,6 +49,8 @@ export interface WhatsAppDevice {
   id: string;
   user_id: string;
   gowa_device_id: string;
+  channel_type: ChannelType;
+  channel_summary: RedactedChannelSummary;
   phone_number: string | null;
   connection_status: DeviceConnectionStatus;
   bot_active: boolean;
@@ -382,10 +386,10 @@ export const api = {
     return request<{ devices: WhatsAppDevice[]; gowa_mode: 'live' | 'sandbox' }>('/api/devices');
   },
 
-  async createDevice(label: string) {
+  async createDevice(label: string, channel_type: ChannelType = 'WHATSAPP_GOWA') {
     return request<{ device: WhatsAppDevice }>('/api/devices/create', {
       method: 'POST',
-      body: JSON.stringify({ label }),
+      body: JSON.stringify({ label, channel_type }),
     });
   },
 
@@ -407,6 +411,7 @@ export const api = {
       welcome_message: string;
       system_prompt: string;
       keyword_rules: KeywordRule[];
+      channel_credentials?: Partial<ChannelCredentialsConfig>;
     }
   ) {
     return request<{ device: WhatsAppDevice }>(
@@ -416,6 +421,17 @@ export const api = {
         body: JSON.stringify(payload),
       }
     );
+  },
+
+  async registerTelegramWebhook(deviceId: string) {
+    return request<{
+      ok: boolean;
+      registered: boolean;
+      webhook_url: string;
+      message: string;
+    }>(`/api/devices/${encodeURIComponent(deviceId)}/telegram-webhook`, {
+      method: 'POST',
+    });
   },
 
   async deleteDevice(deviceId: string) {
@@ -437,5 +453,15 @@ export const api = {
         body: JSON.stringify(payload),
       }
     );
+  },
+
+  async sendWidgetMessage(
+    channelSlug: string,
+    payload: { session_id: string; client_msg_id: string; message_text: string }
+  ) {
+    return request<WebhookTestResult>(`/api/widget/${encodeURIComponent(channelSlug)}/message`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 };

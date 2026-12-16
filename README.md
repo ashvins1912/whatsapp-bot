@@ -59,6 +59,19 @@ When no administrator exists, **First-Time Admin Setup** (`POST /api/auth/claim-
 
 ---
 
+## Quick Start (Docker — Full Stack)
+
+Start **PostgreSQL**, **GOWA**, **n8n**, and **RelayWA** (Node.js API service + compiled React.js static UI via `npm start`):
+
+```bash
+cp .env.example .env
+# Populate POSTGRES_PASSWORD, JWT_SECRET, DATA_ENCRYPTION_KEY, INTERNAL_N8N_SECRET, GOWA_BASIC_AUTH
+docker compose up -d --build
+```
+
+- **RelayWA Dashboard & API:** `http://localhost:3000`
+- **n8n Automation UI:** `http://localhost:5678`
+
 ## Quick Start (Local Development)
 
 1. **Install dependencies:**
@@ -72,10 +85,7 @@ When no administrator exists, **First-Time Admin Setup** (`POST /api/auth/claim-
    When `DATABASE_URL` and `GOWA_BASE_URL` are left blank, the server runs automatically with embedded `node:sqlite` (`.data/relaywa.db`) and a local QR pairing sandbox.
 3. **Run unit tests:**
    ```bash
-   npx tsx --test src/lib/quotaRules.test.ts
-   npx tsx --test src/lib/securityRules.test.ts
-   npx tsx --test server/crypto.test.ts
-   npx tsx --test src/lib/botTemplates.test.ts
+   npx tsx --test src/lib/quotaRules.test.ts src/lib/securityRules.test.ts server/crypto.test.ts src/lib/botTemplates.test.ts src/lib/channelHelpers.test.ts
    ```
 4. **Start the application:**
    ```bash
@@ -90,7 +100,9 @@ For full production setup (PostgreSQL TLS, Dockerized GOWA, n8n workflow import,
 ## Project Structure
 
 ```text
-├── server.ts                       # Express API, RBAC, Auth/Refresh, GOWA proxy & Vite middleware
+├── Dockerfile                      # Multi-stage React static UI + Node API container (npm start)
+├── docker-compose.yml              # Orchestrates RelayWA, GOWA, n8n, and PostgreSQL
+├── server.ts                       # Express API, omnichannel webhooks, GOWA proxy & static/Vite serving
 ├── server/
 │   ├── db.ts                       # Dual PostgreSQL + node:sqlite atomic quota & RBAC data layer
 │   └── crypto.ts                   # AES-256-GCM encryption & scrypt hashing utilities
@@ -102,8 +114,8 @@ For full production setup (PostgreSQL TLS, Dockerized GOWA, n8n workflow import,
 │   └── multi-tenant-gowa-n8n.json  # Importable multi-tenant n8n workflow template
 ├── src/
 │   ├── App.tsx                     # Workspace shell & Admin/User navigation
-│   ├── components/                 # Auth, Usage, Devices/QR/Presets, Logs/CSV, Admin, Security views
-│   └── lib/                        # API client, quota rules, bot presets, CSV & security helpers
+│   ├── components/                 # Auth, Usage, Omnichannel Channels/QR/Widget, Logs, Admin, Security views
+│   └── lib/                        # API client, quota rules, channel parsers, presets & security helpers
 ├── DEPLOYMENT.md                   # Production deployment guide
 └── docs/images/                    # Architecture diagrams and verified UI screenshots
 ```

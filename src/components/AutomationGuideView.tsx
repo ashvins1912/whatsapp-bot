@@ -112,10 +112,10 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-4 border-b border-slate-200">
           <div>
             <h2 className="font-display text-lg font-semibold text-slate-900">
-              Live n8n Quota &amp; Routing Tester
+              Live Omnichannel Quota &amp; Routing Tester
             </h2>
             <p className="mt-0.5 text-sm text-slate-600">
-              Trigger an inbound GOWA webhook event to verify atomic quota consumption, keyword matching, and AI gating.
+              Trigger an inbound message event against any connected WhatsApp, Telegram, Instagram, or Web Chat channel.
             </p>
           </div>
           <div className="flex items-center gap-3 shrink-0">
@@ -140,7 +140,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
         <form onSubmit={handleTestWebhook} className="mt-5 grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
           <div className="md:col-span-4">
             <label htmlFor="sim-device" className="block text-xs font-medium text-slate-700">
-              Target Tenant Device
+              Target Bot Channel
             </label>
             <select
               id="sim-device"
@@ -149,11 +149,11 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
               className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
             >
               {devices.length === 0 ? (
-                <option value="">No devices available</option>
+                <option value="">No channels available</option>
               ) : (
                 devices.map((d) => (
                   <option key={d.id} value={d.id}>
-                    {d.gowa_device_id} ({d.bot_active ? 'Bot ON' : 'Bot OFF'})
+                    [{d.channel_type}] {d.gowa_device_id} ({d.bot_active ? 'Bot ON' : 'Bot OFF'})
                   </option>
                 ))
               )}
@@ -162,7 +162,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
 
           <div className="md:col-span-3">
             <label htmlFor="sim-phone" className="block text-xs font-medium text-slate-700">
-              Customer Phone
+              Sender Handle / Phone
             </label>
             <input
               id="sim-phone"
@@ -175,7 +175,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
 
           <div className="md:col-span-3">
             <label htmlFor="sim-message" className="block text-xs font-medium text-slate-700">
-              Incoming WhatsApp Text
+              Incoming Customer Message
             </label>
             <input
               id="sim-message"
@@ -225,6 +225,58 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
             </p>
           </div>
         )}
+      </section>
+
+      {/* Omnichannel Webhook Reference */}
+      <section aria-label="Omnichannel webhook endpoints" className="bg-white border border-slate-200 rounded-xl p-6">
+        <h2 className="font-display text-lg font-semibold text-slate-900">
+          Omnichannel Integration Endpoints
+        </h2>
+        <p className="mt-0.5 text-sm text-slate-600">
+          All channels enforce your atomic monthly reply quota, keyword rules, and encrypted AI system prompt.
+        </p>
+
+        <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+            <div className="font-semibold text-slate-900">Telegram Bot API Webhook</div>
+            <div className="mt-1 font-mono text-slate-700 break-all">
+              POST /api/webhooks/telegram/:slug
+            </div>
+            <p className="mt-1.5 text-slate-600">
+              Verifies <span className="font-mono">X-Telegram-Bot-Api-Secret-Token</span> and automatically replies via Telegram <span className="font-mono">sendMessage</span>.
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+            <div className="font-semibold text-slate-900">Instagram DM Webhook (Meta Graph v21.0)</div>
+            <div className="mt-1 font-mono text-slate-700 break-all">
+              GET/POST /api/webhooks/instagram/:slug
+            </div>
+            <p className="mt-1.5 text-slate-600">
+              Handles Meta <span className="font-mono">hub.challenge</span> verification and validates <span className="font-mono">X-Hub-Signature-256</span> HMAC-SHA256 payloads.
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+            <div className="font-semibold text-slate-900">Embeddable Web Chat UI Widget</div>
+            <div className="mt-1 font-mono text-slate-700 break-all">
+              &lt;script src=&quot;/widget.js&quot; data-channel=&quot;:slug&quot;&gt;
+            </div>
+            <p className="mt-1.5 text-slate-600">
+              Enforces per-channel <span className="font-mono">allowed_origins</span> CORS allowlisting and rate-limited visitor chat sessions.
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+            <div className="font-semibold text-slate-900">WhatsApp GOWA + n8n Gateway</div>
+            <div className="mt-1 font-mono text-slate-700 break-all">
+              POST /api/internal/n8n/authorize-and-reply
+            </div>
+            <p className="mt-1.5 text-slate-600">
+              Protected by <span className="font-mono">x-internal-secret</span> and <span className="font-mono">x-idempotency-key</span> deduplication.
+            </p>
+          </div>
+        </div>
       </section>
 
       {/* Importable n8n Workflow JSON */}

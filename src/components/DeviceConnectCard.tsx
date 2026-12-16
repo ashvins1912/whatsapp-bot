@@ -1,10 +1,17 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
+  AtSign,
+  Check,
   CheckCircle2,
+  Copy,
+  Globe,
+  Link2,
   Lock,
+  MessageSquare,
   Plus,
   QrCode,
   RefreshCw,
+  Send,
   Settings2,
   Smartphone,
   Sparkles,
@@ -13,12 +20,23 @@ import {
   X,
 } from 'lucide-react';
 import { ApiError, api, type WhatsAppDevice } from '../lib/api';
-import { canAddDevice, type KeywordRule, type PlanCode } from '../lib/quotaRules';
+import {
+  canAddDevice,
+  type ChannelType,
+  type KeywordRule,
+  type PlanCode,
+} from '../lib/quotaRules';
 import {
   BOT_PRESET_TEMPLATES,
   simulateBotDryRun,
   type BotPresetTemplate,
 } from '../lib/botTemplates';
+import {
+  CHANNEL_META,
+  buildWebWidgetEmbedSnippet,
+  type ChannelCredentialsConfig,
+} from '../lib/channelMeta';
+import { WebWidgetPreviewModal } from './WebWidgetPreviewModal';
 
 interface DeviceConnectCardProps {
   devices: WhatsAppDevice[];
@@ -28,6 +46,21 @@ interface DeviceConnectCardProps {
   loading: boolean;
   onRefresh: () => Promise<void>;
   onOpenPlans: () => void;
+}
+
+const CHANNEL_ORDER: ChannelType[] = ['WHATSAPP_GOWA', 'TELEGRAM', 'INSTAGRAM', 'WEB_WIDGET'];
+
+function ChannelIcon({ type, className }: { type: ChannelType; className?: string }) {
+  switch (type) {
+    case 'TELEGRAM':
+      return <Send className={className} aria-hidden="true" />;
+    case 'INSTAGRAM':
+      return <AtSign className={className} aria-hidden="true" />;
+    case 'WEB_WIDGET':
+      return <Globe className={className} aria-hidden="true" />;
+    default:
+      return <Smartphone className={className} aria-hidden="true" />;
+  }
 }
 
 export function DeviceConnectCard({
@@ -40,16 +73,20 @@ export function DeviceConnectCard({
   onOpenPlans,
 }: DeviceConnectCardProps) {
   const [creating, setCreating] = useState(false);
+  const [selectedChannelType, setSelectedChannelType] = useState<ChannelType>('WHATSAPP_GOWA');
   const [deviceLabel, setDeviceLabel] = useState('');
   const [showCreatePrompt, setShowCreatePrompt] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Live QR Modal state
+  // Live QR Modal state (WhatsApp GOWA)
   const [qrDevice, setQrDevice] = useState<WhatsAppDevice | null>(null);
   const [qrImage, setQrImage] = useState<string | null>(null);
   const [qrStatus, setQrStatus] = useState<string>('QR_READY');
   const [qrMode, setQrMode] = useState<'live' | 'sandbox'>('sandbox');
   const [pairingInProgress, setPairingInProgress] = useState(false);
+
+  // Live Web Chat Widget Tester Modal
+  const [widgetDevice, setWidgetDevice] = useState<WhatsAppDevice | null>(null);
 
   // Bot Configuration Drawer state
   const [configDevice, setConfigDevice] = useState<WhatsAppDevice | null>(null);
@@ -60,6 +97,20 @@ export function DeviceConnectCard({
   const [newTrigger, setNewTrigger] = useState('');
   const [newReply, setNewReply] = useState('');
   const [newMatchType, setNewMatchType] = useState<'contains' | 'exact'>('contains');
+
+  // Channel-specific credential fields
+  const [telegramBotToken, setTelegramBotToken] = useState('');
+  const [telegramWebhookSecret, setTelegramWebhookSecret] = useState('');
+  const [instagramPageId, setInstagramPageId] = useState('');
+  const [instagramAccessToken, setInstagramAccessToken] = useState('');
+  const [instagramVerifyToken, setInstagramVerifyToken] = useState('');
+  const [instagramAppSecret, setInstagramAppSecret] = useState('');
+  const [widgetTitle, setWidgetTitle] = useState('');
+  const [widgetGreeting, setWidgetGreeting] = useState('');
+  const [allowedOrigins, setAllowedOrigins] = useState('*');
+  const [copiedUrl, setCopiedUrl] = useState(false);
+  const [syncingTelegram, setSyncingTelegram] = useState(false);
+
   const [savingConfig, setSavingConfig] = useState(false);
   const [configError, setConfigError] = useState<string | null>(null);
   const [configSuccess, setConfigSuccess] = useState<string | null>(null);
@@ -114,6 +165,19 @@ export function DeviceConnectCard({
     setNewTrigger('');
     setNewReply('');
     setNewMatchType('contains');
+
+    setTelegramBotToken('');
+    setTelegramWebhookSecret('');
+    setInstagramPageId(device.channel_summary?.instagram_page_id || '');
+    setInstagramAccessToken('');
+    setInstagramVerifyToken('');
+    setInstagramAppSecret('');
+    setWidgetTitle(device.channel_summary?.widget_title || 'RelayWA Support');
+    setWidgetGreeting(
+      device.channel_summary?.widget_greeting || 'Hi! How can we help you today?'
+    );
+    setAllowedOrigins(device.channel_summary?.allowed_origins || '*');
+
     setConfigError(null);
     setConfigSuccess(null);
   }
@@ -123,17 +187,32 @@ export function DeviceConnectCard({
     setError(null);
     setCreating(true);
     try {
-      const label = deviceLabel.trim() || 'support';
-      const res = await api.createDevice(label);
+      const defaultLabel =
+        selectedChannelType === 'TELEGRAM'
+          ? 'tg-bot'
+          : selectedChannelType === 'INSTAGRAM'
+            ? 'ig-dm'
+            : selectedChannelType === 'WEB_WIDGET'
+              ? 'web-chat'
+              : 'support';
+      const label = deviceLabel.trim() || defaultLabel;
+      const res = await api.createDevice(label, selectedChannelType);
       setDeviceLabel('');
       setShowCreatePrompt(false);
       await onRefresh();
-      setQrDevice(res.device);
+
+      if (res.device.channel_type === 'WHATSAPP_GOWA') {
+        setQrDevice(res.device);
+      } else if (res.device.channel_type === 'WEB_WIDGET') {
+        setWidgetDevice(res.device);
+      } else {
+        openConfigDrawer(res.device);
+      }
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
       } else {
-        setError('Could not register new WhatsApp device.');
+        setError('Could not register new bot channel.');
       }
     } finally {
       setCreating(false);
@@ -218,6 +297,31 @@ export function DeviceConnectCard({
     }
   }
 
+  async function handleCopyText(text: string) {
+    await navigator.clipboard.writeText(text);
+    setCopiedUrl(true);
+    window.setTimeout(() => setCopiedUrl(false), 2000);
+  }
+
+  async function handleSyncTelegramWebhook() {
+    if (!configDevice) return;
+    setSyncingTelegram(true);
+    setConfigError(null);
+    setConfigSuccess(null);
+    try {
+      const res = await api.registerTelegramWebhook(configDevice.id);
+      setConfigSuccess(res.message);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setConfigError(err.message);
+      } else {
+        setConfigError('Failed to register Telegram webhook.');
+      }
+    } finally {
+      setSyncingTelegram(false);
+    }
+  }
+
   async function handleSaveConfig(e: FormEvent) {
     e.preventDefault();
     if (!configDevice) return;
@@ -225,15 +329,50 @@ export function DeviceConnectCard({
     setConfigSuccess(null);
     setSavingConfig(true);
     try {
+      let channelCredentials: Partial<ChannelCredentialsConfig> | undefined;
+      if (configDevice.channel_type === 'TELEGRAM') {
+        channelCredentials = {
+          ...(telegramBotToken.trim() ? { telegram_bot_token: telegramBotToken.trim() } : {}),
+          ...(telegramWebhookSecret.trim()
+            ? { telegram_webhook_secret: telegramWebhookSecret.trim() }
+            : {}),
+        };
+      } else if (configDevice.channel_type === 'INSTAGRAM') {
+        channelCredentials = {
+          instagram_page_id: instagramPageId.trim(),
+          ...(instagramAccessToken.trim()
+            ? { instagram_access_token: instagramAccessToken.trim() }
+            : {}),
+          ...(instagramVerifyToken.trim()
+            ? { instagram_verify_token: instagramVerifyToken.trim() }
+            : {}),
+          ...(instagramAppSecret.trim()
+            ? { instagram_app_secret: instagramAppSecret.trim() }
+            : {}),
+        };
+      } else if (configDevice.channel_type === 'WEB_WIDGET') {
+        channelCredentials = {
+          widget_title: widgetTitle.trim() || 'RelayWA Support',
+          widget_greeting: widgetGreeting.trim() || 'Hi! How can we help you today?',
+          allowed_origins: allowedOrigins.trim() || '*',
+        };
+      }
+
       const res = await api.updateDeviceConfig(configDevice.id, {
         bot_active: botActive,
         welcome_message: aiEnabled ? welcomeMessage : '',
         system_prompt: aiEnabled ? systemPrompt : '',
         keyword_rules: keywordRules,
+        channel_credentials: channelCredentials,
       });
       setConfigDevice(res.device);
+      setTelegramBotToken('');
+      setTelegramWebhookSecret('');
+      setInstagramAccessToken('');
+      setInstagramVerifyToken('');
+      setInstagramAppSecret('');
       await onRefresh();
-      setConfigSuccess('Bot configuration saved and synced for n8n routing.');
+      setConfigSuccess('Channel credentials and bot rules saved.');
     } catch (err) {
       if (err instanceof ApiError) {
         setConfigError(err.message);
@@ -253,6 +392,9 @@ export function DeviceConnectCard({
       if (configDevice?.id === device.id) {
         setConfigDevice(null);
       }
+      if (widgetDevice?.id === device.id) {
+        setWidgetDevice(null);
+      }
       await onRefresh();
     } catch (err) {
       if (err instanceof ApiError) {
@@ -263,15 +405,20 @@ export function DeviceConnectCard({
     }
   }
 
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+
   return (
-    <section aria-label="WhatsApp devices and bot rules" className="bg-white border border-slate-200 rounded-xl">
+    <section
+      aria-label="Connected bot channels and rules"
+      className="bg-white border border-slate-200 rounded-xl"
+    >
       <div className="px-6 py-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h2 className="font-display text-lg font-semibold text-slate-900">
-            WhatsApp Devices &amp; Bot Rules
+            Connected Bot Channels &amp; Rules
           </h2>
           <p className="mt-0.5 text-sm text-slate-600">
-            Pair multi-device WhatsApp numbers via GOWA and configure automated reply rules.
+            Connect WhatsApp (GOWA), Telegram bots, Instagram DMs, or an embeddable Web Chat UI under one shared quota.
           </p>
         </div>
 
@@ -290,8 +437,8 @@ export function DeviceConnectCard({
             disabled={!allowAdd}
             title={
               allowAdd
-                ? 'Connect a new WhatsApp number'
-                : `Plan limit reached (${devices.length}/${maxDevices} devices). Upgrade to add more.`
+                ? 'Connect a new bot channel'
+                : `Plan limit reached (${devices.length}/${maxDevices} channels). Upgrade to add more.`
             }
             onClick={() => {
               setError(null);
@@ -300,7 +447,7 @@ export function DeviceConnectCard({
             className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
-            <span>Add WhatsApp Number</span>
+            <span>Add Bot Channel</span>
           </button>
         </div>
       </div>
@@ -314,41 +461,90 @@ export function DeviceConnectCard({
       {showCreatePrompt && allowAdd && (
         <form
           onSubmit={handleCreateDevice}
-          className="mx-6 mt-5 p-4 rounded-lg bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-end gap-3"
+          className="mx-6 mt-5 p-5 rounded-xl bg-slate-50 border border-slate-200 space-y-4"
         >
-          <div className="flex-1">
-            <label htmlFor="new-device-label" className="block text-xs font-medium text-slate-700">
-              Device Slug Prefix (optional)
-            </label>
-            <input
-              id="new-device-label"
-              type="text"
-              value={deviceLabel}
-              onChange={(e) => setDeviceLabel(e.target.value)}
-              placeholder="e.g. sales, support-eu, billing"
-              className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
-            />
+          <div>
+            <span className="block text-xs font-semibold uppercase tracking-wider text-slate-600">
+              1. Choose Messaging Channel
+            </span>
+            <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              {CHANNEL_ORDER.map((type) => {
+                const meta = CHANNEL_META[type];
+                const selected = selectedChannelType === type;
+                return (
+                  <button
+                    key={type}
+                    type="button"
+                    onClick={() => setSelectedChannelType(type)}
+                    className={`text-left rounded-lg border p-3 transition-colors cursor-pointer ${
+                      selected
+                        ? 'border-emerald-600 bg-emerald-50/70'
+                        : 'border-slate-200 bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                      <ChannelIcon
+                        type={type}
+                        className={`h-4 w-4 ${selected ? 'text-emerald-700' : 'text-slate-500'}`}
+                      />
+                      <span>{meta.label}</span>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-600 leading-snug">{meta.description}</p>
+                  </button>
+                );
+              })}
+            </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowCreatePrompt(false)}
-              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={creating}
-              className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
-            >
-              {creating ? 'Provisioning...' : 'Generate QR Session'}
-            </button>
+
+          <div className="flex flex-col sm:flex-row sm:items-end gap-3">
+            <div className="flex-1">
+              <label htmlFor="new-device-label" className="block text-xs font-medium text-slate-700">
+                2. Channel Slug Prefix (optional)
+              </label>
+              <input
+                id="new-device-label"
+                type="text"
+                value={deviceLabel}
+                onChange={(e) => setDeviceLabel(e.target.value)}
+                placeholder={
+                  selectedChannelType === 'TELEGRAM'
+                    ? 'e.g. support-tg'
+                    : selectedChannelType === 'INSTAGRAM'
+                      ? 'e.g. brand-ig'
+                      : selectedChannelType === 'WEB_WIDGET'
+                        ? 'e.g. site-chat'
+                        : 'e.g. sales, support-eu'
+                }
+                className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+              />
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowCreatePrompt(false)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={creating}
+                className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+              >
+                {creating
+                  ? 'Provisioning...'
+                  : selectedChannelType === 'WHATSAPP_GOWA'
+                    ? 'Generate QR Session'
+                    : selectedChannelType === 'WEB_WIDGET'
+                      ? 'Create Web Widget'
+                      : `Connect ${CHANNEL_META[selectedChannelType].shortLabel}`}
+              </button>
+            </div>
           </div>
         </form>
       )}
 
-      {/* Device List */}
+      {/* Channel List */}
       <div className="p-6">
         {loading ? (
           <div className="space-y-3">
@@ -360,10 +556,10 @@ export function DeviceConnectCard({
           <div className="py-10 text-center border border-dashed border-slate-300 rounded-xl">
             <Smartphone className="mx-auto h-8 w-8 text-slate-400" aria-hidden="true" />
             <h3 className="mt-3 font-display text-base font-semibold text-slate-900">
-              No WhatsApp numbers connected
+              No bot channels connected yet
             </h3>
             <p className="mt-1 text-sm text-slate-600 max-w-md mx-auto">
-              Add your first GOWA device to pair a WhatsApp account via QR code and start handling inbound messages.
+              Add WhatsApp (GOWA), Telegram Bot, Instagram DM, or an embeddable Web Chat UI to start handling automated replies.
             </p>
             <button
               type="button"
@@ -371,7 +567,7 @@ export function DeviceConnectCard({
               className="mt-4 inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 cursor-pointer"
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
-              <span>Add WhatsApp Number</span>
+              <span>Add Bot Channel</span>
             </button>
           </div>
         ) : (
@@ -379,6 +575,20 @@ export function DeviceConnectCard({
             {devices.map((device) => {
               const isConnected = device.connection_status === 'CONNECTED';
               const isQrReady = device.connection_status === 'QR_READY';
+              const channelMeta = CHANNEL_META[device.channel_type || 'WHATSAPP_GOWA'];
+
+              const connectionDescriptor =
+                device.channel_type === 'WEB_WIDGET'
+                  ? device.channel_summary?.widget_title || 'Web Chat Ready'
+                  : device.channel_type === 'TELEGRAM'
+                    ? device.channel_summary?.has_telegram_token
+                      ? 'Bot Token Saved'
+                      : 'Add @BotFather token'
+                    : device.channel_type === 'INSTAGRAM'
+                      ? device.channel_summary?.has_instagram_token
+                        ? `IG Page ${device.channel_summary.instagram_page_id || 'Linked'}`
+                        : 'Add Meta Page token'
+                      : device.phone_number || 'Awaiting QR pairing';
 
               return (
                 <div
@@ -387,6 +597,11 @@ export function DeviceConnectCard({
                 >
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2.5">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                        <ChannelIcon type={device.channel_type || 'WHATSAPP_GOWA'} className="h-3.5 w-3.5 text-slate-500" />
+                        <span>{channelMeta.shortLabel}</span>
+                      </span>
+                      <span aria-hidden="true" className="text-slate-300">·</span>
                       <span className="font-mono text-sm font-semibold text-slate-900">
                         {device.gowa_device_id}
                       </span>
@@ -408,18 +623,21 @@ export function DeviceConnectCard({
                           <WifiOff className="h-3.5 w-3.5" aria-hidden="true" />
                         )}
                         <span>
-                          {isConnected ? 'Connected' : isQrReady ? 'QR Ready' : 'Disconnected'}
+                          {isConnected
+                            ? 'Connected'
+                            : isQrReady
+                              ? 'QR Ready'
+                              : 'Setup Pending'}
                         </span>
                       </span>
                     </div>
 
                     <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-600">
-                      <span className="font-mono tabular-nums">
-                        {device.phone_number || 'Awaiting QR pairing'}
-                      </span>
+                      <span className="font-mono tabular-nums">{connectionDescriptor}</span>
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums">
-                        {device.keyword_rules.length} keyword {device.keyword_rules.length === 1 ? 'rule' : 'rules'}
+                        {device.keyword_rules.length} keyword{' '}
+                        {device.keyword_rules.length === 1 ? 'rule' : 'rules'}
                       </span>
                       <span aria-hidden="true">·</span>
                       <span>
@@ -432,7 +650,7 @@ export function DeviceConnectCard({
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-3 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                     <button
                       type="button"
                       role="switch"
@@ -448,7 +666,7 @@ export function DeviceConnectCard({
                       <span>{device.bot_active ? 'Bot ON' : 'Bot OFF'}</span>
                     </button>
 
-                    {!isConnected && (
+                    {device.channel_type === 'WHATSAPP_GOWA' && !isConnected && (
                       <button
                         type="button"
                         onClick={() => setQrDevice(device)}
@@ -456,6 +674,17 @@ export function DeviceConnectCard({
                       >
                         <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Scan QR</span>
+                      </button>
+                    )}
+
+                    {device.channel_type === 'WEB_WIDGET' && (
+                      <button
+                        type="button"
+                        onClick={() => setWidgetDevice(device)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap cursor-pointer"
+                      >
+                        <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Test Web Chat UI</span>
                       </button>
                     )}
 
@@ -472,7 +701,7 @@ export function DeviceConnectCard({
                       type="button"
                       disabled={deletingId === device.id}
                       onClick={() => handleDeleteDevice(device)}
-                      aria-label={`Remove device ${device.gowa_device_id}`}
+                      aria-label={`Remove channel ${device.gowa_device_id}`}
                       className="inline-flex items-center justify-center rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-700 disabled:opacity-50 transition-colors cursor-pointer"
                     >
                       <Trash2 className="h-4 w-4" aria-hidden="true" />
@@ -485,7 +714,7 @@ export function DeviceConnectCard({
         )}
       </div>
 
-      {/* Live QR Code Scanner Modal */}
+      {/* Live QR Code Scanner Modal (WhatsApp GOWA) */}
       {qrDevice && (
         <div
           role="dialog"
@@ -552,6 +781,15 @@ export function DeviceConnectCard({
         </div>
       )}
 
+      {/* Interactive Web Chat Widget Tester Modal */}
+      {widgetDevice && (
+        <WebWidgetPreviewModal
+          device={widgetDevice}
+          onClose={() => setWidgetDevice(null)}
+          onRefresh={onRefresh}
+        />
+      )}
+
       {/* Bot Configuration Drawer */}
       {configDevice && (
         <div
@@ -564,10 +802,12 @@ export function DeviceConnectCard({
             <div className="px-6 py-5 border-b border-slate-200 flex items-center justify-between gap-4">
               <div>
                 <h3 id="config-drawer-title" className="font-display text-lg font-bold text-slate-900">
-                  Bot Configuration
+                  {CHANNEL_META[configDevice.channel_type || 'WHATSAPP_GOWA'].label} Configuration
                 </h3>
                 <p className="text-xs text-slate-500 font-mono mt-0.5">
-                  {configDevice.gowa_device_id} · {configDevice.phone_number || 'Unpaired'}
+                  {configDevice.gowa_device_id} ·{' '}
+                  {configDevice.phone_number ||
+                    CHANNEL_META[configDevice.channel_type || 'WHATSAPP_GOWA'].shortLabel}
                 </p>
               </div>
               <button
@@ -597,7 +837,7 @@ export function DeviceConnectCard({
                 <div>
                   <div className="text-sm font-semibold text-slate-900">Master Auto-Reply Switch</div>
                   <div className="text-xs text-slate-600">
-                    When disabled, n8n ignores inbound webhooks for this number without consuming quota.
+                    When disabled, inbound webhooks or widget messages are paused without consuming quota.
                   </div>
                 </div>
                 <button
@@ -617,6 +857,272 @@ export function DeviceConnectCard({
                   />
                 </button>
               </div>
+
+              {/* Channel-Specific Credentials & Endpoints */}
+              {configDevice.channel_type === 'TELEGRAM' && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                      <Send className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                      <span>Telegram Bot API Credentials</span>
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-500">AES-256-GCM encrypted</span>
+                  </div>
+
+                  <div>
+                    <span className="block text-xs font-medium text-slate-700">Inbound Webhook URL</span>
+                    <div className="mt-1 flex items-center gap-2">
+                      <input
+                        type="text"
+                        readOnly
+                        aria-label="Telegram webhook URL"
+                        value={`${origin}/api/webhooks/telegram/${configDevice.gowa_device_id}`}
+                        className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleCopyText(`${origin}/api/webhooks/telegram/${configDevice.gowa_device_id}`)
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        {copiedUrl ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                        <span>Copy</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={syncingTelegram}
+                        onClick={handleSyncTelegramWebhook}
+                        className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{syncingTelegram ? 'Syncing...' : 'Sync'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label htmlFor="tg-token" className="block text-xs font-medium text-slate-700">
+                      Bot Token from @BotFather
+                    </label>
+                    <input
+                      id="tg-token"
+                      type="password"
+                      value={telegramBotToken}
+                      onChange={(e) => setTelegramBotToken(e.target.value)}
+                      placeholder={
+                        configDevice.channel_summary?.has_telegram_token
+                          ? '•••• saved in encrypted vault (enter to rotate)'
+                          : '123456789:AAH...'
+                      }
+                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="tg-secret" className="block text-xs font-medium text-slate-700">
+                      Webhook Secret Token (X-Telegram-Bot-Api-Secret-Token)
+                    </label>
+                    <input
+                      id="tg-secret"
+                      type="password"
+                      value={telegramWebhookSecret}
+                      onChange={(e) => setTelegramWebhookSecret(e.target.value)}
+                      placeholder={
+                        configDevice.channel_summary?.telegram_secret_set
+                          ? '•••• saved (enter to update)'
+                          : 'Optional secret header for webhook verification'
+                      }
+                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {configDevice.channel_type === 'INSTAGRAM' && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                      <AtSign className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                      <span>Instagram Messaging API (Meta)</span>
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-500">HMAC-SHA256 verified</span>
+                  </div>
+
+                  <div>
+                    <span className="block text-xs font-medium text-slate-700">Meta Webhook Callback URL</span>
+                    <div className="mt-1 flex items-center gap-2">
+                      <input
+                        type="text"
+                        readOnly
+                        aria-label="Instagram webhook callback URL"
+                        value={`${origin}/api/webhooks/instagram/${configDevice.gowa_device_id}`}
+                        className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleCopyText(`${origin}/api/webhooks/instagram/${configDevice.gowa_device_id}`)
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        {copiedUrl ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                        <span>Copy</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="ig-page-id" className="block text-xs font-medium text-slate-700">
+                        Instagram / Page ID
+                      </label>
+                      <input
+                        id="ig-page-id"
+                        type="text"
+                        value={instagramPageId}
+                        onChange={(e) => setInstagramPageId(e.target.value)}
+                        placeholder="17841400..."
+                        className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="ig-verify" className="block text-xs font-medium text-slate-700">
+                        Webhook Verify Token
+                      </label>
+                      <input
+                        id="ig-verify"
+                        type="password"
+                        value={instagramVerifyToken}
+                        onChange={(e) => setInstagramVerifyToken(e.target.value)}
+                        placeholder={
+                          configDevice.channel_summary?.instagram_verify_token_set
+                            ? '•••• saved'
+                            : 'Used for GET hub.verify_token'
+                        }
+                        className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label htmlFor="ig-token" className="block text-xs font-medium text-slate-700">
+                      Page Access Token (Graph API v21.0)
+                    </label>
+                    <input
+                      id="ig-token"
+                      type="password"
+                      value={instagramAccessToken}
+                      onChange={(e) => setInstagramAccessToken(e.target.value)}
+                      placeholder={
+                        configDevice.channel_summary?.has_instagram_token
+                          ? '•••• saved in encrypted vault (enter to rotate)'
+                          : 'EAAB...'
+                      }
+                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="ig-secret" className="block text-xs font-medium text-slate-700">
+                      Meta App Secret (X-Hub-Signature-256)
+                    </label>
+                    <input
+                      id="ig-secret"
+                      type="password"
+                      value={instagramAppSecret}
+                      onChange={(e) => setInstagramAppSecret(e.target.value)}
+                      placeholder={
+                        configDevice.channel_summary?.has_instagram_secret
+                          ? '•••• saved (enter to update)'
+                          : 'Optional HMAC-SHA256 verification secret'
+                      }
+                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {configDevice.channel_type === 'WEB_WIDGET' && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                      <Globe className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                      <span>Embeddable Web Chat UI Settings</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const dev = configDevice;
+                        setConfigDevice(null);
+                        setWidgetDevice(dev);
+                      }}
+                      className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 cursor-pointer"
+                    >
+                      Open Live Chat UI
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="web-title" className="block text-xs font-medium text-slate-700">
+                        Chat Header Title
+                      </label>
+                      <input
+                        id="web-title"
+                        type="text"
+                        value={widgetTitle}
+                        onChange={(e) => setWidgetTitle(e.target.value)}
+                        className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="web-origins" className="block text-xs font-medium text-slate-700">
+                        Allowed Origins (CSV or *)
+                      </label>
+                      <input
+                        id="web-origins"
+                        type="text"
+                        value={allowedOrigins}
+                        onChange={(e) => setAllowedOrigins(e.target.value)}
+                        placeholder="*, https://mysite.com"
+                        className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label htmlFor="web-greeting" className="block text-xs font-medium text-slate-700">
+                      Initial Greeting Bubble
+                    </label>
+                    <input
+                      id="web-greeting"
+                      type="text"
+                      value={widgetGreeting}
+                      onChange={(e) => setWidgetGreeting(e.target.value)}
+                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-slate-700">Website Embed Tag</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleCopyText(buildWebWidgetEmbedSnippet(origin, configDevice.gowa_device_id))
+                        }
+                        className="text-xs font-semibold text-slate-700 hover:text-slate-900 underline underline-offset-2 cursor-pointer"
+                      >
+                        {copiedUrl ? 'Copied!' : 'Copy <script> tag'}
+                      </button>
+                    </div>
+                    <pre className="mt-1 rounded-lg bg-slate-900 text-slate-100 p-2.5 font-mono text-[11px] overflow-x-auto">
+                      {buildWebWidgetEmbedSnippet(origin, configDevice.gowa_device_id)}
+                    </pre>
+                  </div>
+                </div>
+              )}
 
               {/* 1-Click Bot Rule Presets */}
               <div className="pb-5 border-b border-slate-200">
@@ -753,12 +1259,12 @@ export function DeviceConnectCard({
                       className="inline-flex items-center gap-1 text-xs font-semibold text-amber-700 hover:text-amber-800 underline underline-offset-2 cursor-pointer"
                     >
                       <Lock className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Upgrade to Pro</span>
+                      <span>Request Pro Access</span>
                     </button>
                   )}
                 </div>
                 <p className="mt-1 text-xs text-slate-600">
-                  Used by n8n when no keyword rule matches.{' '}
+                  Used across WhatsApp, Telegram, Instagram &amp; Web Chat when no keyword rule matches.{' '}
                   {planCode === 'FREE' ? 'Disabled on Free plan.' : 'Active on your plan.'}
                 </p>
                 <textarea
@@ -770,7 +1276,7 @@ export function DeviceConnectCard({
                   placeholder={
                     aiEnabled
                       ? 'You are a helpful support specialist for Acme Corp. Answer shipping and order questions concisely...'
-                      : 'Upgrade to Pro ($29/mo) or Business ($99/mo) to enable AI Agent fallback replies.'
+                      : 'Request Pro or Business access (Admin-approved free) to enable AI Agent fallback replies.'
                   }
                   className="mt-2 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed focus:border-emerald-600 focus:outline-none"
                 />
@@ -811,7 +1317,7 @@ export function DeviceConnectCard({
                   type="text"
                   value={dryRunMessage}
                   onChange={(e) => setDryRunMessage(e.target.value)}
-                  placeholder="Type a sample customer WhatsApp message..."
+                  placeholder="Type a sample customer message..."
                   className="block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                 />
                 {(() => {

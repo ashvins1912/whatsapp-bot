@@ -77,46 +77,28 @@ This creates and indexes all 8 required tables:
 
 ---
 
-## Step 3: Deploy GOWA & n8n (Docker Compose Example)
+## Step 3: Launch Full Stack with Docker (`relaywa`, `gowa`, `n8n`, `postgres`)
 
-Run GOWA in multi-device mode and n8n on the same private Docker network as RelayWA. Never expose GOWA's port directly to the public internet without authentication.
+This repository includes a production **`Dockerfile`** (which compiles the React.js static UI into `dist/`, bundles the Node.js Express API into `dist-server/server.mjs`, and runs `npm start`) and **`docker-compose.yml`** to start all four services together:
 
-```yaml
-services:
-  gowa:
-    image: aldinokemal2104/go-whatsapp-web-multidevice:latest
-    restart: unless-stopped
-    environment:
-      - APP_BASIC_AUTH=gowa_admin:STRONG_GOWA_PASS
-      - WHATSAPP_WEBHOOK=http://n8n:5678/webhook/gowa-inbound
-    volumes:
-      - gowa_storage:/app/storages
-    ports:
-      - "127.0.0.1:3001:3000"
-
-  n8n:
-    image: n8nio/n8n:latest
-    restart: unless-stopped
-    environment:
-      - BACKEND_URL=http://relaywa:3000
-      - INTERNAL_N8N_SECRET=${INTERNAL_N8N_SECRET}
-      - GOWA_BASE_URL=http://gowa:3000
-    volumes:
-      - n8n_data:/home/node/.n8n
-    ports:
-      - "127.0.0.1:5678:5678"
-
-volumes:
-  gowa_storage:
-  n8n_data:
+```bash
+# Ensure required secrets are populated in .env first:
+# POSTGRES_PASSWORD, JWT_SECRET, DATA_ENCRYPTION_KEY, INTERNAL_N8N_SECRET, GOWA_BASIC_AUTH
+docker compose up -d --build
 ```
+
+Services started by `docker compose`:
+- **`relaywa` (`http://localhost:3000`)**: Built from `Dockerfile` (`NODE_ENV=production`, `npm start`), serving the compiled React.js static UI and Node.js API/webhook gateway (`/api/*`, `/widget.js`, `/api/webhooks/telegram/:slug`, `/api/webhooks/instagram/:slug`).
+- **`gowa` (`127.0.0.1:3001` internal to host)**: `aldinokemal2104/go-whatsapp-web-multidevice:latest` with persistent session storage and `WHATSAPP_WEBHOOK=http://n8n:5678/webhook/gowa-inbound`.
+- **`n8n` (`http://localhost:5678`)**: `n8nio/n8n:latest` wired with `BACKEND_URL=http://relaywa:3000`, `GOWA_BASE_URL=http://gowa:3000`, and `/n8n` mounted read-only at `/workflows`.
+- **`postgres`**: `postgres:16-alpine` automatically initialized from `./backend/schema.sql`.
 
 ---
 
 ## Step 4: Import & Activate the n8n Workflow
 
 1. Open n8n (`https://n8n.yourdomain.com` or `http://127.0.0.1:5678`).
-2. Import **`/n8n/multi-tenant-gowa-n8n.json`** (or copy it directly from the **n8n Automation** tab inside RelayWA).
+2. Import **`/workflows/multi-tenant-gowa-n8n.json`** (mounted inside the n8n container, or copy it directly from the **n8n Automation** tab inside RelayWA).
 3. Configure n8n HTTP Request credentials / environment variables:
    - `BACKEND_URL`: RelayWA URL (`http://relaywa:3000`)
    - `INTERNAL_N8N_SECRET`: Matches `.env` (`x-internal-secret` header)
@@ -125,15 +107,15 @@ volumes:
 
 ---
 
-## Step 5: Build & Start RelayWA Behind HTTPS
+## Step 5: Standalone Node.js Build & Health Check (Without Compose)
 
-Install production dependencies, compile the Vite frontend bundle, verify TypeScript checks, and start the Express server:
+If running the Node API + React static UI directly on a host outside Docker:
 
 ```bash
 npm ci
 npm run lint
-npm run build
-npm start
+npm run build   # Builds React static UI (dist/) + Node API bundle (dist-server/server.mjs)
+npm start       # Runs NODE_ENV=production node dist-server/server.mjs
 ```
 
 Verify server health:

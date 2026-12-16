@@ -1,0 +1,100 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-relaywa}
+      POSTGRES_USER: ${POSTGRES_USER:-relaywa_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-relaywa_user} -d ${POSTGRES_DB:-relaywa}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - relaywa_net
+
+  gowa:
+    image: aldinokemal2104/go-whatsapp-web-multidevice:latest
+    restart: unless-stopped
+    environment:
+      APP_BASIC_AUTH: ${GOWA_BASIC_AUTH:?Set GOWA_BASIC_AUTH in .env}
+      WHATSAPP_WEBHOOK: http://n8n:5678/webhook/gowa-inbound
+    volumes:
+      - gowa_storage:/app/storages
+    ports:
+      - "127.0.0.1:3001:3000"
+    networks:
+      - relaywa_net
+
+  n8n:
+    image: n8nio/n8n:latest
+    restart: unless-stopped
+    depends_on:
+      relaywa:
+        condition: service_healthy
+    environment:
+      N8N_HOST: ${N8N_HOST:-localhost}
+      N8N_PORT: 5678
+      N8N_PROTOCOL: ${N8N_PROTOCOL:-http}
+      WEBHOOK_URL: ${N8N_WEBHOOK_URL:-http://localhost:5678/}
+      BACKEND_URL: http://relaywa:3000
+      INTERNAL_N8N_SECRET: ${INTERNAL_N8N_SECRET:?Set INTERNAL_N8N_SECRET in .env}
+      GOWA_BASE_URL: http://gowa:3000
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n:/workflows:ro
+    ports:
+      - "${N8N_PORT:-5678}:5678"
+    networks:
+      - relaywa_net
+
+  relaywa:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      gowa:
+        condition: service_started
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-relaywa_user}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-relaywa}
+      DATABASE_SSL: ${DATABASE_SSL:-false}
+      DATABASE_SSL_REJECT_UNAUTHORIZED: ${DATABASE_SSL_REJECT_UNAUTHORIZED:-true}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:?Set DATA_ENCRYPTION_KEY in .env}
+      INTERNAL_N8N_SECRET: ${INTERNAL_N8N_SECRET:?Set INTERNAL_N8N_SECRET in .env}
+      ADMIN_BOOTSTRAP_PASSCODE: ${ADMIN_BOOTSTRAP_PASSCODE:-}
+      GOWA_BASE_URL: http://gowa:3000
+      GOWA_BASIC_AUTH: ${GOWA_BASIC_AUTH:?Set GOWA_BASIC_AUTH in .env}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    volumes:
+      - relaywa_data:/app/.data
+    ports:
+      - "${PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    networks:
+      - relaywa_net
+
+volumes:
+  postgres_data:
+  gowa_storage:
+  n8n_data:
+  relaywa_data:
+
+networks:
+  relaywa_net:
+    driver: bridge

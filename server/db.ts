@@ -6,6 +6,7 @@ import pg from 'pg';
 import {
   PLAN_DEFINITIONS,
   matchKeywordRule,
+  type ChannelType,
   type DeviceConnectionStatus,
   type KeywordRule,
   type MessageDirection,
@@ -15,6 +16,11 @@ import {
   type SubscriptionStatus,
   type UserRole,
 } from '../src/lib/quotaRules';
+import {
+  redactChannelConfig,
+  type ChannelCredentialsConfig,
+  type RedactedChannelSummary,
+} from '../src/lib/channelHelpers';
 import { shouldUseDbSsl } from '../src/lib/securityRules';
 import {
   decryptField,
@@ -54,6 +60,8 @@ export interface DeviceRecord {
   id: string;
   user_id: string;
   gowa_device_id: string;
+  channel_type: ChannelType;
+  channel_summary: RedactedChannelSummary;
   phone_number: string | null;
   connection_status: DeviceConnectionStatus;
   bot_active: boolean;
@@ -190,11 +198,34 @@ function mapSqliteSubscription(row: Record<string, unknown>): SubscriptionRecord
   };
 }
 
+function decryptChannelConfig(raw: unknown): ChannelCredentialsConfig {
+  if (!raw || typeof raw !== 'string') return {};
+  const decrypted = decryptField(raw, fieldKey);
+  if (!decrypted) return {};
+  try {
+    const parsed = JSON.parse(decrypted);
+    return parsed && typeof parsed === 'object' ? (parsed as ChannelCredentialsConfig) : {};
+  } catch {
+    return {};
+  }
+}
+
 function mapDevice(row: Record<string, unknown>): DeviceRecord {
+  const channelTypeRaw = String(row.channel_type || 'WHATSAPP_GOWA');
+  const channelType: ChannelType =
+    channelTypeRaw === 'TELEGRAM' ||
+    channelTypeRaw === 'INSTAGRAM' ||
+    channelTypeRaw === 'WEB_WIDGET'
+      ? channelTypeRaw
+      : 'WHATSAPP_GOWA';
+  const decConfig = decryptChannelConfig(row.channel_config);
+
   return {
     id: String(row.id),
     user_id: String(row.user_id),
     gowa_device_id: String(row.gowa_device_id),
+    channel_type: channelType,
+    channel_summary: redactChannelConfig(decConfig),
     phone_number: row.phone_number ? String(row.phone_number) : null,
     connection_status: row.connection_status as DeviceConnectionStatus,
     bot_active: Boolean(row.bot_active),
@@ -280,6 +311,8 @@ export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; s
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       gowa_device_id TEXT NOT NULL UNIQUE,
+      channel_type TEXT NOT NULL DEFAULT 'WHATSAPP_GOWA',
+      channel_config TEXT NOT NULL DEFAULT '',
       phone_number TEXT,
       connection_status TEXT NOT NULL DEFAULT 'DISCONNECTED',
       bot_active INTEGER NOT NULL DEFAULT 0,
@@ -354,6 +387,15 @@ export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; s
   }
   if (!colNames.has('locked_until')) {
     sqliteDb.exec('ALTER TABLE users ADD COLUMN locked_until TEXT;');
+  }
+
+  const devCols = sqliteDb.prepare('PRAGMA table_info(whatsapp_devices)').all() as Array<{ name: string }>;
+  const devColNames = new Set(devCols.map((c) => c.name));
+  if (!devColNames.has('channel_type')) {
+    sqliteDb.exec("ALTER TABLE whatsapp_devices ADD COLUMN channel_type TEXT NOT NULL DEFAULT 'WHATSAPP_GOWA';");
+  }
+  if (!devColNames.has('channel_config')) {
+    sqliteDb.exec("ALTER TABLE whatsapp_devices ADD COLUMN channel_config TEXT NOT NULL DEFAULT '';");
   }
 
   await seedDemoDataSqlite(sqliteDb);
@@ -1591,27 +1633,74 @@ export async function findUserDevice(
   return row ? mapDevice(row) : null;
 }
 
-export async function createDeviceRecord(
-  userId: string,
+export async function findChannelWithSecretsBySlug(
   gowaDeviceId: string
-): Promise<DeviceRecord> {
-  const now = new Date().toISOString();
+): Promise<{ device: DeviceRecord; secrets: ChannelCredentialsConfig } | null> {
   if (pgPool) {
     const res = await pgPool.query(
-      `INSERT INTO whatsapp_devices (user_id, gowa_device_id, connection_status, bot_active, keyword_rules)
-       VALUES ($1, $2, 'QR_READY', false, '[]'::jsonb)
+      'SELECT * FROM whatsapp_devices WHERE gowa_device_id = $1 LIMIT 1',
+      [gowaDeviceId]
+    );
+    if (res.rowCount === 0) return null;
+    const row = res.rows[0];
+    return {
+      device: mapDevice(row),
+      secrets: decryptChannelConfig(row.channel_config),
+    };
+  }
+  const row = sqliteDb!
+    .prepare('SELECT * FROM whatsapp_devices WHERE gowa_device_id = ? LIMIT 1')
+    .get(gowaDeviceId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    device: mapDevice(row),
+    secrets: decryptChannelConfig(row.channel_config),
+  };
+}
+
+export async function createDeviceRecord(
+  userId: string,
+  gowaDeviceId: string,
+  channelType: ChannelType = 'WHATSAPP_GOWA',
+  initialStatus: DeviceConnectionStatus = 'QR_READY',
+  initialConfig: ChannelCredentialsConfig = {}
+): Promise<DeviceRecord> {
+  const now = new Date().toISOString();
+  const encryptedChannelCfg = encryptField(JSON.stringify(initialConfig), fieldKey);
+
+  if (pgPool) {
+    const res = await pgPool.query(
+      `INSERT INTO whatsapp_devices (user_id, gowa_device_id, channel_type, channel_config, connection_status, bot_active, keyword_rules)
+       VALUES ($1, $2, $3, $4, $5, $6, '[]'::jsonb)
        RETURNING *`,
-      [userId, gowaDeviceId]
+      [
+        userId,
+        gowaDeviceId,
+        channelType,
+        encryptedChannelCfg,
+        initialStatus,
+        channelType === 'WEB_WIDGET',
+      ]
     );
     return mapDevice(res.rows[0]);
   }
   const id = crypto.randomUUID();
   sqliteDb!
     .prepare(
-      `INSERT INTO whatsapp_devices (id, user_id, gowa_device_id, phone_number, connection_status, bot_active, welcome_message, system_prompt, keyword_rules, created_at, updated_at)
-       VALUES (?, ?, ?, NULL, 'QR_READY', 0, '', '', '[]', ?, ?)`
+      `INSERT INTO whatsapp_devices (id, user_id, gowa_device_id, channel_type, channel_config, phone_number, connection_status, bot_active, welcome_message, system_prompt, keyword_rules, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, NULL, ?, ?, '', '', '[]', ?, ?)`
     )
-    .run(id, userId, gowaDeviceId, now, now);
+    .run(
+      id,
+      userId,
+      gowaDeviceId,
+      channelType,
+      encryptedChannelCfg,
+      initialStatus,
+      channelType === 'WEB_WIDGET' ? 1 : 0,
+      now,
+      now
+    );
   return (await findUserDevice(id, userId))!;
 }
 
@@ -1651,11 +1740,67 @@ export async function updateDeviceConfig(
     welcome_message: string;
     system_prompt: string;
     keyword_rules: KeywordRule[];
+    channel_credentials?: Partial<ChannelCredentialsConfig>;
+    connection_status?: DeviceConnectionStatus;
+    phone_number?: string | null;
   }
 ): Promise<DeviceRecord | null> {
   const now = new Date().toISOString();
   const encryptedWelcome = encryptField(config.welcome_message, fieldKey);
   const encryptedPrompt = encryptField(config.system_prompt, fieldKey);
+
+  // Merge incoming channel credentials with existing secrets so blank fields preserve saved secrets
+  let nextEncryptedChannelCfg: string | null = null;
+  if (config.channel_credentials) {
+    let existingSecrets: ChannelCredentialsConfig = {};
+    if (pgPool) {
+      const cur = await pgPool.query(
+        'SELECT channel_config FROM whatsapp_devices WHERE id = $1 AND user_id = $2 LIMIT 1',
+        [deviceId, userId]
+      );
+      if (cur.rowCount) {
+        existingSecrets = decryptChannelConfig(cur.rows[0].channel_config);
+      }
+    } else {
+      const cur = sqliteDb!
+        .prepare('SELECT channel_config FROM whatsapp_devices WHERE id = ? AND user_id = ? LIMIT 1')
+        .get(deviceId, userId) as { channel_config: string } | undefined;
+      if (cur) {
+        existingSecrets = decryptChannelConfig(cur.channel_config);
+      }
+    }
+
+    const merged: ChannelCredentialsConfig = { ...existingSecrets };
+    const patch = config.channel_credentials;
+    if (typeof patch.telegram_bot_token === 'string' && patch.telegram_bot_token.trim()) {
+      merged.telegram_bot_token = patch.telegram_bot_token.trim();
+    }
+    if (typeof patch.telegram_webhook_secret === 'string' && patch.telegram_webhook_secret.trim()) {
+      merged.telegram_webhook_secret = patch.telegram_webhook_secret.trim();
+    }
+    if (typeof patch.instagram_page_id === 'string') {
+      merged.instagram_page_id = patch.instagram_page_id.trim();
+    }
+    if (typeof patch.instagram_access_token === 'string' && patch.instagram_access_token.trim()) {
+      merged.instagram_access_token = patch.instagram_access_token.trim();
+    }
+    if (typeof patch.instagram_verify_token === 'string' && patch.instagram_verify_token.trim()) {
+      merged.instagram_verify_token = patch.instagram_verify_token.trim();
+    }
+    if (typeof patch.instagram_app_secret === 'string' && patch.instagram_app_secret.trim()) {
+      merged.instagram_app_secret = patch.instagram_app_secret.trim();
+    }
+    if (typeof patch.allowed_origins === 'string') {
+      merged.allowed_origins = patch.allowed_origins.trim() || '*';
+    }
+    if (typeof patch.widget_title === 'string') {
+      merged.widget_title = patch.widget_title.trim().slice(0, 80) || 'Support Chat';
+    }
+    if (typeof patch.widget_greeting === 'string') {
+      merged.widget_greeting = patch.widget_greeting.trim().slice(0, 240) || 'Hi! How can we help you today?';
+    }
+    nextEncryptedChannelCfg = encryptField(JSON.stringify(merged), fieldKey);
+  }
 
   if (pgPool) {
     const res = await pgPool.query(
@@ -1664,8 +1809,11 @@ export async function updateDeviceConfig(
            welcome_message = $3,
            system_prompt = $4,
            keyword_rules = $5::jsonb,
+           channel_config = COALESCE($6, channel_config),
+           connection_status = COALESCE($7, connection_status),
+           phone_number = COALESCE($8, phone_number),
            updated_at = NOW()
-       WHERE id = $1 AND user_id = $6
+       WHERE id = $1 AND user_id = $9
        RETURNING *`,
       [
         deviceId,
@@ -1673,11 +1821,15 @@ export async function updateDeviceConfig(
         encryptedWelcome,
         encryptedPrompt,
         JSON.stringify(config.keyword_rules),
+        nextEncryptedChannelCfg,
+        config.connection_status ?? null,
+        config.phone_number ?? null,
         userId,
       ]
     );
     return res.rowCount ? mapDevice(res.rows[0]) : null;
   }
+
   sqliteDb!
     .prepare(
       `UPDATE whatsapp_devices
@@ -1685,6 +1837,9 @@ export async function updateDeviceConfig(
            welcome_message = ?,
            system_prompt = ?,
            keyword_rules = ?,
+           channel_config = COALESCE(?, channel_config),
+           connection_status = COALESCE(?, connection_status),
+           phone_number = COALESCE(?, phone_number),
            updated_at = ?
        WHERE id = ? AND user_id = ?`
     )
@@ -1693,6 +1848,9 @@ export async function updateDeviceConfig(
       encryptedWelcome,
       encryptedPrompt,
       JSON.stringify(config.keyword_rules),
+      nextEncryptedChannelCfg,
+      config.connection_status ?? null,
+      config.phone_number ?? null,
       now,
       deviceId,
       userId

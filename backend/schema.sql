@@ -38,11 +38,14 @@ CREATE TABLE IF NOT EXISTS subscriptions (
 CREATE INDEX IF NOT EXISTS idx_subscriptions_user_status
   ON subscriptions (user_id, status);
 
--- 3. WhatsApp Devices (GOWA Multi-Device Mapping & Bot Configuration)
+-- 3. Connected Bot Channels (WhatsApp GOWA, Telegram, Instagram DM, Web Chat Widget)
 CREATE TABLE IF NOT EXISTS whatsapp_devices (
   id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id           UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   gowa_device_id    VARCHAR(100) NOT NULL UNIQUE,
+  channel_type      VARCHAR(24) NOT NULL DEFAULT 'WHATSAPP_GOWA'
+                      CHECK (channel_type IN ('WHATSAPP_GOWA', 'TELEGRAM', 'INSTAGRAM', 'WEB_WIDGET')),
+  channel_config    TEXT NOT NULL DEFAULT '',
   phone_number      VARCHAR(32),
   connection_status VARCHAR(24) NOT NULL DEFAULT 'DISCONNECTED'
                       CHECK (connection_status IN ('DISCONNECTED', 'QR_READY', 'CONNECTED')),

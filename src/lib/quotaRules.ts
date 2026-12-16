@@ -1,10 +1,20 @@
 export type PlanCode = 'FREE' | 'PRO' | 'BUSINESS';
 export type SubscriptionStatus = 'ACTIVE' | 'EXPIRED' | 'PAST_DUE';
 export type DeviceConnectionStatus = 'DISCONNECTED' | 'QR_READY' | 'CONNECTED';
+export type ChannelType = 'WHATSAPP_GOWA' | 'TELEGRAM' | 'INSTAGRAM' | 'WEB_WIDGET';
 export type MessageDirection = 'INBOUND' | 'OUTBOUND';
 export type MessageStatus = 'SENT' | 'BLOCKED_QUOTA_EXCEEDED' | 'FAILED';
 export type UserRole = 'USER' | 'ADMIN';
 export type PlanRequestStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+
+export function isValidChannelType(value: unknown): value is ChannelType {
+  return (
+    value === 'WHATSAPP_GOWA' ||
+    value === 'TELEGRAM' ||
+    value === 'INSTAGRAM' ||
+    value === 'WEB_WIDGET'
+  );
+}
 
 export interface KeywordRule {
   id: string;

@@ -6,7 +6,6 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import jwt from 'jsonwebtoken';
 import QRCode from 'qrcode';
 import { GoogleGenAI } from '@google/genai';
-import { createServer as createViteServer } from 'vite';
 import {
   cancelPlanRequest,
   configureFieldEncryptionKey,
@@ -17,6 +16,7 @@ import {
   createSessionRecord,
   createUserWithFreeSubscription,
   deleteDeviceRecord,
+  findChannelWithSecretsBySlug,
   findUserByEmail,
   findUserById,
   findUserDevice,
@@ -52,13 +52,22 @@ import {
 import {
   PLAN_DEFINITIONS,
   canAddDevice,
+  isValidChannelType,
   isValidPlanCode,
   matchKeywordRule,
   sanitizeGowaDeviceId,
   validateDeviceConfigForPlan,
+  type ChannelType,
   type KeywordRule,
   type UserRole,
 } from './src/lib/quotaRules';
+import {
+  extractInstagramEvents,
+  extractTelegramUpdate,
+  isOriginAllowed,
+  verifyInstagramSignature,
+  type ChannelCredentialsConfig,
+} from './src/lib/channelHelpers';
 import {
   computeLockoutRemainingSeconds,
   isValidUuid,
@@ -106,8 +115,13 @@ interface AuthedRequest extends Request {
 // Local GOWA sandbox state when GOWA_BASE_URL is not configured
 const sandboxPairedDevices = new Map<string, { phone: string }>();
 
-// Sliding-window IP rate limiter for authentication endpoints
+interface RawBodyRequest extends Request {
+  rawBody?: Buffer;
+}
+
+// Sliding-window IP rate limiter for authentication endpoints & public widget endpoints
 const ipAuthHits = new Map<string, number[]>();
+const ipWidgetHits = new Map<string, number[]>();
 
 function getClientIp(req: Request): string {
   const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
@@ -140,6 +154,26 @@ function authRateLimitMiddleware(req: Request, res: Response, next: NextFunction
   }
   history.push(now);
   ipAuthHits.set(ipHash, history);
+  next();
+}
+
+function widgetRateLimitMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const ipHash = getIpHash(req);
+  const now = Date.now();
+  const windowMs = 60_000;
+  const maxRequests = 60;
+
+  const history = (ipWidgetHits.get(ipHash) || []).filter((ts) => now - ts < windowMs);
+  if (history.length >= maxRequests) {
+    res.setHeader('Retry-After', '60');
+    res.status(429).json({
+      error: 'Too many chat messages from this browser. Please wait a moment.',
+      code: 'RATE_LIMITED',
+    });
+    return;
+  }
+  history.push(now);
+  ipWidgetHits.set(ipHash, history);
   next();
 }
 
@@ -369,12 +403,285 @@ async function generateAiReply(systemPrompt: string, incomingText: string): Prom
   return `AI Agent (${systemPrompt ? 'Custom Persona' : 'Default'}): Thanks for reaching out regarding "${incomingText.slice(0, 60)}". An automated response was generated within your Pro/Business AI quota.`;
 }
 
+async function executeChannelReply(params: {
+  gowaDeviceId: string;
+  senderPhone: string;
+  messageText: string;
+  idempotencyKey?: string;
+}): Promise<
+  | {
+      allowed: true;
+      deduplicated: boolean;
+      route_used: 'keyword' | 'ai_agent' | 'welcome' | 'none';
+      matched_trigger: string | null;
+      reply_text: string;
+      remaining_quota: number;
+      messages_used_this_cycle: number;
+      monthly_message_limit: number;
+    }
+  | {
+      allowed: false;
+      reason: string;
+      deduplicated: boolean;
+      remaining_quota: number;
+    }
+> {
+  const authResult = await consumeMessageQuota(
+    params.gowaDeviceId,
+    params.senderPhone,
+    params.messageText,
+    params.idempotencyKey
+  );
+  if (!authResult.allowed) {
+    return {
+      allowed: false,
+      reason: authResult.reason || 'BLOCKED',
+      deduplicated: Boolean(authResult.deduplicated),
+      remaining_quota: authResult.remaining_quota ?? 0,
+    };
+  }
+
+  const matched = matchKeywordRule(params.messageText, authResult.keyword_rules || []);
+  let replyText = '';
+  let routeUsed: 'keyword' | 'ai_agent' | 'welcome' | 'none' = 'none';
+
+  if (matched) {
+    replyText = matched.reply;
+    routeUsed = 'keyword';
+  } else if (authResult.ai_enabled) {
+    replyText = await generateAiReply(authResult.system_prompt || '', params.messageText);
+    routeUsed = 'ai_agent';
+  } else if (authResult.welcome_message) {
+    replyText = authResult.welcome_message;
+    routeUsed = 'welcome';
+  }
+
+  return {
+    allowed: true,
+    deduplicated: Boolean(authResult.deduplicated),
+    route_used: routeUsed,
+    matched_trigger: matched?.trigger || null,
+    reply_text: replyText,
+    remaining_quota: authResult.remaining_quota ?? 0,
+    messages_used_this_cycle: authResult.messages_used_this_cycle ?? 0,
+    monthly_message_limit: authResult.monthly_message_limit ?? 0,
+  };
+}
+
+function getWidgetScriptSource(): string {
+  return `(function(){
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  var scriptEl = document.currentScript || document.querySelector('script[data-channel][src*="/widget.js"]');
+  if (!scriptEl) return;
+  var channel = (scriptEl.getAttribute('data-channel') || '').trim();
+  if (!channel) return;
+  var origin = '';
+  try { origin = new URL(scriptEl.src, window.location.href).origin; } catch (e) { origin = window.location.origin; }
+
+  var sessionKey = 'relaywa_widget_sid_' + channel;
+  var sessionId = '';
+  try {
+    sessionId = window.localStorage.getItem(sessionKey) || '';
+    if (!sessionId) {
+      sessionId = 'web-' + Math.random().toString(36).slice(2, 10);
+      window.localStorage.setItem(sessionKey, sessionId);
+    }
+  } catch (e) {
+    sessionId = 'web-' + Math.random().toString(36).slice(2, 10);
+  }
+
+  var root = document.createElement('div');
+  root.style.position = 'fixed';
+  root.style.right = '20px';
+  root.style.bottom = '20px';
+  root.style.zIndex = '2147483000';
+  root.style.fontFamily = 'system-ui, -apple-system, sans-serif';
+
+  var panel = document.createElement('div');
+  panel.style.display = 'none';
+  panel.style.width = '340px';
+  panel.style.maxWidth = 'calc(100vw - 32px)';
+  panel.style.height = '440px';
+  panel.style.maxHeight = 'calc(100vh - 96px)';
+  panel.style.marginBottom = '12px';
+  panel.style.background = '#ffffff';
+  panel.style.border = '1px solid #e2e8f0';
+  panel.style.borderRadius = '14px';
+  panel.style.boxShadow = '0 16px 36px rgba(15, 23, 42, 0.16)';
+  panel.style.flexDirection = 'column';
+  panel.style.overflow = 'hidden';
+
+  var header = document.createElement('div');
+  header.style.background = '#0f172a';
+  header.style.color = '#ffffff';
+  header.style.padding = '12px 16px';
+  header.style.display = 'flex';
+  header.style.alignItems = 'center';
+  header.style.justifyContent = 'space-between';
+
+  var titleSpan = document.createElement('span');
+  titleSpan.style.fontWeight = '600';
+  titleSpan.style.fontSize = '14px';
+  titleSpan.textContent = 'Support Chat';
+
+  var closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.textContent = '×';
+  closeBtn.setAttribute('aria-label', 'Close chat');
+  closeBtn.style.background = 'transparent';
+  closeBtn.style.border = 'none';
+  closeBtn.style.color = '#cbd5e1';
+  closeBtn.style.fontSize = '20px';
+  closeBtn.style.cursor = 'pointer';
+  closeBtn.style.lineHeight = '1';
+
+  header.appendChild(titleSpan);
+  header.appendChild(closeBtn);
+
+  var messagesBox = document.createElement('div');
+  messagesBox.style.flex = '1';
+  messagesBox.style.overflowY = 'auto';
+  messagesBox.style.padding = '14px';
+  messagesBox.style.background = '#f8fafc';
+  messagesBox.style.display = 'flex';
+  messagesBox.style.flexDirection = 'column';
+  messagesBox.style.gap = '8px';
+
+  function appendBubble(text, fromUser) {
+    var row = document.createElement('div');
+    row.style.display = 'flex';
+    row.style.justifyContent = fromUser ? 'flex-end' : 'flex-start';
+    var bubble = document.createElement('div');
+    bubble.textContent = text;
+    bubble.style.maxWidth = '82%';
+    bubble.style.padding = '9px 12px';
+    bubble.style.borderRadius = '10px';
+    bubble.style.fontSize = '13px';
+    bubble.style.lineHeight = '1.45';
+    bubble.style.whiteSpace = 'pre-wrap';
+    bubble.style.background = fromUser ? '#059669' : '#ffffff';
+    bubble.style.color = fromUser ? '#ffffff' : '#0f172a';
+    if (!fromUser) bubble.style.border = '1px solid #e2e8f0';
+    row.appendChild(bubble);
+    messagesBox.appendChild(row);
+    messagesBox.scrollTop = messagesBox.scrollHeight;
+  }
+
+  var form = document.createElement('form');
+  form.style.display = 'flex';
+  form.style.gap = '8px';
+  form.style.padding = '10px';
+  form.style.borderTop = '1px solid #e2e8f0';
+  form.style.background = '#ffffff';
+
+  var input = document.createElement('input');
+  input.type = 'text';
+  input.placeholder = 'Type a message...';
+  input.style.flex = '1';
+  input.style.padding = '8px 10px';
+  input.style.border = '1px solid #cbd5e1';
+  input.style.borderRadius = '8px';
+  input.style.fontSize = '13px';
+  input.style.outline = 'none';
+
+  var sendBtn = document.createElement('button');
+  sendBtn.type = 'submit';
+  sendBtn.textContent = 'Send';
+  sendBtn.style.background = '#059669';
+  sendBtn.style.color = '#ffffff';
+  sendBtn.style.border = 'none';
+  sendBtn.style.borderRadius = '8px';
+  sendBtn.style.padding = '8px 14px';
+  sendBtn.style.fontSize = '13px';
+  sendBtn.style.fontWeight = '600';
+  sendBtn.style.cursor = 'pointer';
+
+  form.appendChild(input);
+  form.appendChild(sendBtn);
+  panel.appendChild(header);
+  panel.appendChild(messagesBox);
+  panel.appendChild(form);
+
+  var launcher = document.createElement('button');
+  launcher.type = 'button';
+  launcher.textContent = 'Chat with us';
+  launcher.style.background = '#059669';
+  launcher.style.color = '#ffffff';
+  launcher.style.border = 'none';
+  launcher.style.borderRadius = '9999px';
+  launcher.style.padding = '11px 18px';
+  launcher.style.fontSize = '13px';
+  launcher.style.fontWeight = '600';
+  launcher.style.cursor = 'pointer';
+  launcher.style.boxShadow = '0 8px 20px rgba(5, 150, 105, 0.35)';
+
+  var initialized = false;
+  function toggle(open) {
+    panel.style.display = open ? 'flex' : 'none';
+    if (open && !initialized) {
+      initialized = true;
+      fetch(origin + '/api/widget/' + encodeURIComponent(channel) + '/info')
+        .then(function(r){ return r.json(); })
+        .then(function(info){
+          if (info && info.title) titleSpan.textContent = String(info.title);
+          appendBubble((info && info.greeting) ? String(info.greeting) : 'Hi! How can we help you?', false);
+        })
+        .catch(function(){
+          appendBubble('Hi! How can we help you?', false);
+        });
+    }
+  }
+
+  launcher.addEventListener('click', function(){ toggle(panel.style.display === 'none'); });
+  closeBtn.addEventListener('click', function(){ toggle(false); });
+
+  form.addEventListener('submit', function(ev){
+    ev.preventDefault();
+    var text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    appendBubble(text, true);
+    sendBtn.disabled = true;
+    fetch(origin + '/api/widget/' + encodeURIComponent(channel) + '/message', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_id: sessionId,
+        client_msg_id: 'w-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+        message_text: text
+      })
+    })
+    .then(function(r){ return r.json(); })
+    .then(function(res){
+      appendBubble((res && res.reply_text) ? String(res.reply_text) : (res && res.error ? String(res.error) : 'Thanks for your message.'), false);
+    })
+    .catch(function(){
+      appendBubble('Unable to reach chat service right now.', false);
+    })
+    .finally(function(){
+      sendBtn.disabled = false;
+    });
+  });
+
+  root.appendChild(panel);
+  root.appendChild(launcher);
+  document.body.appendChild(root);
+})();`;
+}
+
 async function startServer() {
   const dbInfo = await initDatabase();
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '100kb' }));
+  app.use(
+    express.json({
+      limit: '100kb',
+      verify: (req, _res, buf) => {
+        (req as RawBodyRequest).rawBody = buf;
+      },
+    })
+  );
 
   // Global security headers & strict no-store cache control on APIs
   app.use((req, res, next) => {
@@ -1098,40 +1405,77 @@ async function startServer() {
     try {
       const sub = await getSubscriptionByUserId(req.user!.id);
       if (!sub || sub.status !== 'ACTIVE') {
-        return res.status(402).json({ error: 'Active subscription required to register devices.' });
+        return res.status(402).json({ error: 'Active subscription required to register channels.' });
       }
+
+      const rawType = String(req.body?.channel_type || 'WHATSAPP_GOWA').toUpperCase();
+      if (!isValidChannelType(rawType)) {
+        return res.status(400).json({ error: 'Unsupported channel_type.' });
+      }
+      const channelType: ChannelType = rawType;
 
       const currentCount = await countUserDevices(req.user!.id);
       if (!canAddDevice(currentCount, sub.max_devices)) {
         return res.status(402).json({
-          error: `Device limit reached (${currentCount}/${sub.max_devices}). Upgrade your plan to add another WhatsApp number.`,
+          error: `Channel limit reached (${currentCount}/${sub.max_devices}). Upgrade your plan to add another bot channel.`,
           code: 'DEVICE_LIMIT_EXCEEDED',
         });
       }
 
-      const slug = sanitizeGowaDeviceId(String(req.body?.label || 'wa')) || 'wa';
+      const defaultPrefix =
+        channelType === 'TELEGRAM'
+          ? 'tg'
+          : channelType === 'INSTAGRAM'
+            ? 'ig'
+            : channelType === 'WEB_WIDGET'
+              ? 'web'
+              : 'wa';
+
+      const slug = sanitizeGowaDeviceId(String(req.body?.label || defaultPrefix)) || defaultPrefix;
       const gowaDeviceId = `${slug}-${crypto.randomBytes(3).toString('hex')}`;
 
-      if (GOWA_BASE_URL) {
+      if (channelType === 'WHATSAPP_GOWA' && GOWA_BASE_URL) {
         await callGowa('/devices', {
           method: 'POST',
           body: JSON.stringify({ device_id: gowaDeviceId }),
         });
       }
 
-      const device = await createDeviceRecord(req.user!.id, gowaDeviceId);
+      const initialStatus =
+        channelType === 'WHATSAPP_GOWA'
+          ? 'QR_READY'
+          : channelType === 'WEB_WIDGET'
+            ? 'CONNECTED'
+            : 'DISCONNECTED';
+
+      const initialConfig: ChannelCredentialsConfig =
+        channelType === 'WEB_WIDGET'
+          ? {
+              allowed_origins: '*',
+              widget_title: 'RelayWA Support',
+              widget_greeting: 'Hi! Ask a question or try a keyword like pricing.',
+            }
+          : {};
+
+      const device = await createDeviceRecord(
+        req.user!.id,
+        gowaDeviceId,
+        channelType,
+        initialStatus,
+        initialConfig
+      );
       await recordSecurityEvent({
         userId: req.user!.id,
         eventType: 'DEVICE_CREATED',
         ipHash: getIpHash(req),
-        detail: `Provisioned GOWA device ${gowaDeviceId}.`,
+        detail: `Provisioned ${channelType} channel ${gowaDeviceId}.`,
       });
 
       return res.status(201).json({ device });
     } catch (err: unknown) {
       const e = err as Error & { status?: number };
       console.error('Create device error:', e);
-      return res.status(e.status || 502).json({ error: e.message || 'Failed to register device' });
+      return res.status(e.status || 502).json({ error: e.message || 'Failed to register bot channel' });
     }
   });
 
@@ -1291,17 +1635,146 @@ async function startServer() {
         });
       }
 
-      const updated = await updateDeviceConfig(device.id, req.user!.id, {
+      const rawCreds =
+        req.body?.channel_credentials && typeof req.body.channel_credentials === 'object'
+          ? (req.body.channel_credentials as Record<string, unknown>)
+          : undefined;
+
+      const channelCredentials: Partial<ChannelCredentialsConfig> | undefined = rawCreds
+        ? {
+            telegram_bot_token:
+              typeof rawCreds.telegram_bot_token === 'string'
+                ? rawCreds.telegram_bot_token.slice(0, 300)
+                : undefined,
+            telegram_webhook_secret:
+              typeof rawCreds.telegram_webhook_secret === 'string'
+                ? rawCreds.telegram_webhook_secret.slice(0, 300)
+                : undefined,
+            instagram_page_id:
+              typeof rawCreds.instagram_page_id === 'string'
+                ? rawCreds.instagram_page_id.slice(0, 120)
+                : undefined,
+            instagram_access_token:
+              typeof rawCreds.instagram_access_token === 'string'
+                ? rawCreds.instagram_access_token.slice(0, 500)
+                : undefined,
+            instagram_verify_token:
+              typeof rawCreds.instagram_verify_token === 'string'
+                ? rawCreds.instagram_verify_token.slice(0, 150)
+                : undefined,
+            instagram_app_secret:
+              typeof rawCreds.instagram_app_secret === 'string'
+                ? rawCreds.instagram_app_secret.slice(0, 300)
+                : undefined,
+            allowed_origins:
+              typeof rawCreds.allowed_origins === 'string'
+                ? rawCreds.allowed_origins.slice(0, 1000)
+                : undefined,
+            widget_title:
+              typeof rawCreds.widget_title === 'string'
+                ? rawCreds.widget_title.slice(0, 80)
+                : undefined,
+            widget_greeting:
+              typeof rawCreds.widget_greeting === 'string'
+                ? rawCreds.widget_greeting.slice(0, 240)
+                : undefined,
+          }
+        : undefined;
+
+      let updated = await updateDeviceConfig(device.id, req.user!.id, {
         bot_active: botActive,
         welcome_message: welcomeMessage,
         system_prompt: systemPrompt,
         keyword_rules: sanitizedRules,
+        channel_credentials: channelCredentials,
       });
+
+      if (updated) {
+        if (updated.channel_type === 'TELEGRAM' && updated.channel_summary.has_telegram_token) {
+          await updateDeviceConnection(updated.id, 'CONNECTED', 'Telegram Bot');
+          updated = await findUserDevice(updated.id, req.user!.id);
+        } else if (
+          updated.channel_type === 'INSTAGRAM' &&
+          updated.channel_summary.has_instagram_token &&
+          updated.channel_summary.instagram_page_id
+        ) {
+          await updateDeviceConnection(
+            updated.id,
+            'CONNECTED',
+            `IG:${updated.channel_summary.instagram_page_id}`
+          );
+          updated = await findUserDevice(updated.id, req.user!.id);
+        }
+      }
 
       return res.json({ device: updated });
     } catch (err) {
       console.error('Device config update error:', err);
       return res.status(500).json({ error: 'Failed to save bot configuration' });
+    }
+  });
+
+  app.post('/api/devices/:deviceId/telegram-webhook', authMiddleware, async (req: AuthedRequest, res) => {
+    const deviceId = String(req.params.deviceId || '');
+    if (!isValidUuid(deviceId)) {
+      return res.status(400).json({ error: 'Invalid device identifier' });
+    }
+
+    try {
+      const device = await findUserDevice(deviceId, req.user!.id);
+      if (!device || device.channel_type !== 'TELEGRAM') {
+        return res.status(404).json({ error: 'Telegram bot channel not found' });
+      }
+      const found = await findChannelWithSecretsBySlug(device.gowa_device_id);
+      const token = found?.secrets.telegram_bot_token?.trim() || '';
+      if (!token) {
+        return res.status(400).json({ error: 'Save your Telegram Bot Token first before syncing webhook.' });
+      }
+
+      const publicBase = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+      const proto = req.secure || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+      const hostBase = `${proto}://${req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000'}`;
+      const baseUrl = publicBase && publicBase !== 'MY_APP_URL' ? publicBase : hostBase;
+      const webhookUrl = `${baseUrl}/api/webhooks/telegram/${encodeURIComponent(device.gowa_device_id)}`;
+
+      if (!webhookUrl.startsWith('https://') || webhookUrl.includes('localhost') || webhookUrl.includes('127.0.0.1')) {
+        return res.json({
+          ok: true,
+          registered: false,
+          webhook_url: webhookUrl,
+          message:
+            'Telegram setWebhook requires a public HTTPS URL. Copy this webhook URL and click Sync once deployed on HTTPS.',
+        });
+      }
+
+      const tgRes = await fetch(`https://api.telegram.org/bot${token}/setWebhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: webhookUrl,
+          ...(found?.secrets.telegram_webhook_secret
+            ? { secret_token: found.secrets.telegram_webhook_secret }
+            : {}),
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const tgJson = (await tgRes.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+      if (!tgRes.ok || !tgJson.ok) {
+        return res.status(502).json({
+          error: tgJson.description || 'Telegram setWebhook failed',
+          webhook_url: webhookUrl,
+        });
+      }
+
+      return res.json({
+        ok: true,
+        registered: true,
+        webhook_url: webhookUrl,
+        message: 'Telegram webhook registered with Bot API.',
+      });
+    } catch (err) {
+      console.error('Telegram setWebhook error:', err);
+      return res.status(500).json({ error: 'Failed to sync Telegram webhook' });
     }
   });
 
@@ -1387,67 +1860,336 @@ async function startServer() {
         return res.status(404).json({ error: 'Device not found' });
       }
 
-      const authResult = await consumeMessageQuota(
-        device.gowa_device_id,
+      const result = await executeChannelReply({
+        gowaDeviceId: device.gowa_device_id,
         senderPhone,
         messageText,
-        idempotencyKey || undefined
-      );
-      if (!authResult.allowed) {
-        if (authResult.reason === 'NO_MATCHING_RULE') {
+        idempotencyKey: idempotencyKey || undefined,
+      });
+
+      if (!result.allowed) {
+        if (result.reason === 'NO_MATCHING_RULE') {
           return res.json({
             allowed: false,
             reason: 'NO_MATCHING_RULE',
             route_used: 'none',
             matched_trigger: null,
             reply_text: 'No matching keyword rule (AI Agent disabled on Free tier — zero quota consumed).',
-            remaining_quota: authResult.remaining_quota ?? 0,
+            remaining_quota: result.remaining_quota,
           });
         }
-        const status = authResult.reason === 'QUOTA_EXCEEDED' ? 429 : 402;
+        const status = result.reason === 'QUOTA_EXCEEDED' ? 429 : 402;
         const reasonMessage =
-          authResult.reason === 'QUOTA_EXCEEDED'
+          result.reason === 'QUOTA_EXCEEDED'
             ? 'Monthly message quota exceeded. Request a higher plan to resume automated replies.'
-            : authResult.reason === 'BOT_INACTIVE'
-              ? 'Bot automation is turned OFF for this device. Enable Bot ON to process webhooks.'
-              : 'Subscription is not active for this device.';
+            : result.reason === 'BOT_INACTIVE'
+              ? 'Bot automation is turned OFF for this channel. Enable Bot ON to process webhooks.'
+              : 'Subscription is not active for this channel.';
         return res.status(status).json({
           allowed: false,
-          reason: authResult.reason,
+          reason: result.reason,
           error: reasonMessage,
-          code: authResult.reason,
-          remaining_quota: authResult.remaining_quota ?? 0,
+          code: result.reason,
+          remaining_quota: result.remaining_quota,
         });
-      }
-
-      const matched = matchKeywordRule(messageText, authResult.keyword_rules || []);
-      let replyText = '';
-      let routeUsed: 'keyword' | 'ai_agent' | 'welcome' | 'none' = 'none';
-
-      if (matched) {
-        replyText = matched.reply;
-        routeUsed = 'keyword';
-      } else if (authResult.ai_enabled) {
-        replyText = await generateAiReply(authResult.system_prompt || '', messageText);
-        routeUsed = 'ai_agent';
-      } else if (authResult.welcome_message) {
-        replyText = authResult.welcome_message;
-        routeUsed = 'welcome';
       }
 
       return res.json({
         allowed: true,
-        deduplicated: Boolean(authResult.deduplicated),
-        route_used: routeUsed,
-        matched_trigger: matched?.trigger || null,
-        reply_text: replyText || 'No matching keyword rule (AI Agent requires Pro or Business).',
-        remaining_quota: authResult.remaining_quota,
-        messages_used_this_cycle: authResult.messages_used_this_cycle,
-        monthly_message_limit: authResult.monthly_message_limit,
+        deduplicated: result.deduplicated,
+        route_used: result.route_used,
+        matched_trigger: result.matched_trigger,
+        reply_text: result.reply_text || 'No matching keyword rule (AI Agent requires Pro or Business).',
+        remaining_quota: result.remaining_quota,
+        messages_used_this_cycle: result.messages_used_this_cycle,
+        monthly_message_limit: result.monthly_message_limit,
       });
     } catch (err) {
       console.error('Test webhook error:', err);
       return res.status(500).json({ error: 'Failed to simulate n8n webhook' });
+    }
+  });
+
+  // ============================================================================
+  // Omnichannel Webhooks: Telegram, Instagram DM & Embeddable Web Chat Widget
+  // ============================================================================
+
+  app.post('/api/webhooks/telegram/:slug', async (req, res) => {
+    const slug = String(req.params.slug || '').trim();
+    try {
+      const found = await findChannelWithSecretsBySlug(slug);
+      if (!found || found.device.channel_type !== 'TELEGRAM') {
+        return res.status(404).json({ error: 'Telegram channel not found' });
+      }
+
+      const expectedSecret = found.secrets.telegram_webhook_secret?.trim() || '';
+      if (expectedSecret) {
+        const providedSecret = String(req.headers['x-telegram-bot-api-secret-token'] || '');
+        if (!constantTimeEqualStrings(expectedSecret, providedSecret)) {
+          return res.status(401).json({ error: 'Invalid Telegram webhook secret token' });
+        }
+      }
+
+      const update = extractTelegramUpdate(req.body);
+      if (!update) {
+        return res.json({ ok: true, ignored: true });
+      }
+
+      const reply = await executeChannelReply({
+        gowaDeviceId: found.device.gowa_device_id,
+        senderPhone: update.senderLabel,
+        messageText: update.text,
+        idempotencyKey: `tg:${slug}:${update.updateId}`,
+      });
+
+      let dispatched = false;
+      if (reply.allowed && reply.reply_text && found.secrets.telegram_bot_token?.trim()) {
+        try {
+          const tgResp = await fetch(
+            `https://api.telegram.org/bot${found.secrets.telegram_bot_token.trim()}/sendMessage`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                chat_id: update.chatId,
+                text: reply.reply_text,
+              }),
+              signal: AbortSignal.timeout(8000),
+            }
+          );
+          dispatched = tgResp.ok;
+        } catch (err) {
+          console.warn('Telegram outbound dispatch warning:', err);
+        }
+      }
+
+      return res.json({
+        ok: true,
+        allowed: reply.allowed,
+        dispatched,
+        ...(reply.allowed
+          ? {
+              route_used: reply.route_used,
+              reply_text: reply.reply_text,
+              remaining_quota: reply.remaining_quota,
+            }
+          : { reason: reply.reason, remaining_quota: reply.remaining_quota }),
+      });
+    } catch (err) {
+      console.error('Telegram webhook error:', err);
+      return res.status(500).json({ error: 'Failed to process Telegram webhook' });
+    }
+  });
+
+  app.get('/api/webhooks/instagram/:slug', async (req, res) => {
+    const slug = String(req.params.slug || '').trim();
+    try {
+      const found = await findChannelWithSecretsBySlug(slug);
+      if (!found || found.device.channel_type !== 'INSTAGRAM') {
+        return res.status(404).send('Instagram channel not found');
+      }
+
+      const mode = String(req.query['hub.mode'] || '');
+      const verifyToken = String(req.query['hub.verify_token'] || '');
+      const challenge = String(req.query['hub.challenge'] || '');
+      const expectedVerifyToken = found.secrets.instagram_verify_token?.trim() || '';
+
+      if (
+        mode === 'subscribe' &&
+        expectedVerifyToken &&
+        constantTimeEqualStrings(expectedVerifyToken, verifyToken)
+      ) {
+        return res.status(200).send(challenge);
+      }
+      return res.status(403).send('Verification failed');
+    } catch (err) {
+      console.error('Instagram verify error:', err);
+      return res.status(500).send('Verification error');
+    }
+  });
+
+  app.post('/api/webhooks/instagram/:slug', async (req: RawBodyRequest, res) => {
+    const slug = String(req.params.slug || '').trim();
+    try {
+      const found = await findChannelWithSecretsBySlug(slug);
+      if (!found || found.device.channel_type !== 'INSTAGRAM') {
+        return res.status(404).json({ error: 'Instagram channel not found' });
+      }
+
+      const appSecret = found.secrets.instagram_app_secret?.trim() || '';
+      if (appSecret) {
+        const sigHeader = String(req.headers['x-hub-signature-256'] || '');
+        const rawBody = req.rawBody || Buffer.from(JSON.stringify(req.body || {}), 'utf8');
+        if (!verifyInstagramSignature(rawBody, sigHeader, appSecret)) {
+          return res.status(401).json({ error: 'Invalid Instagram webhook signature' });
+        }
+      }
+
+      const events = extractInstagramEvents(req.body);
+      const results: Array<{
+        sender_id: string;
+        allowed: boolean;
+        route_used?: string;
+        reason?: string;
+        dispatched: boolean;
+      }> = [];
+
+      for (const evt of events) {
+        const reply = await executeChannelReply({
+          gowaDeviceId: found.device.gowa_device_id,
+          senderPhone: `ig:${evt.senderId}`,
+          messageText: evt.text,
+          idempotencyKey: `ig:${slug}:${evt.messageId}`,
+        });
+
+        let dispatched = false;
+        if (reply.allowed && reply.reply_text && found.secrets.instagram_access_token?.trim()) {
+          try {
+            const igResp = await fetch('https://graph.facebook.com/v21.0/me/messages', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${found.secrets.instagram_access_token.trim()}`,
+              },
+              body: JSON.stringify({
+                recipient: { id: evt.senderId },
+                message: { text: reply.reply_text },
+              }),
+              signal: AbortSignal.timeout(8000),
+            });
+            dispatched = igResp.ok;
+          } catch (err) {
+            console.warn('Instagram outbound dispatch warning:', err);
+          }
+        }
+
+        results.push({
+          sender_id: evt.senderId,
+          allowed: reply.allowed,
+          route_used: reply.allowed ? reply.route_used : undefined,
+          reason: !reply.allowed ? reply.reason : undefined,
+          dispatched,
+        });
+      }
+
+      return res.json({ ok: true, processed: results.length, results });
+    } catch (err) {
+      console.error('Instagram webhook error:', err);
+      return res.status(500).json({ error: 'Failed to process Instagram webhook' });
+    }
+  });
+
+  app.get('/widget.js', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('application/javascript').send(getWidgetScriptSource());
+  });
+
+  app.options(['/api/widget/:slug/info', '/api/widget/:slug/message'], async (req, res) => {
+    const slug = String(req.params.slug || '').trim();
+    const found = await findChannelWithSecretsBySlug(slug);
+    if (!found || found.device.channel_type !== 'WEB_WIDGET') {
+      return res.status(404).end();
+    }
+    const originHeader = req.headers.origin ? String(req.headers.origin) : undefined;
+    if (!isOriginAllowed(originHeader, found.secrets.allowed_origins || '*')) {
+      return res.status(403).end();
+    }
+    res.setHeader('Access-Control-Allow-Origin', originHeader || '*');
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    return res.status(204).end();
+  });
+
+  app.get('/api/widget/:slug/info', async (req, res) => {
+    const slug = String(req.params.slug || '').trim();
+    try {
+      const found = await findChannelWithSecretsBySlug(slug);
+      if (!found || found.device.channel_type !== 'WEB_WIDGET') {
+        return res.status(404).json({ error: 'Web widget channel not found' });
+      }
+      const originHeader = req.headers.origin ? String(req.headers.origin) : undefined;
+      if (!isOriginAllowed(originHeader, found.secrets.allowed_origins || '*')) {
+        return res.status(403).json({ error: 'Origin not allowlisted for this widget' });
+      }
+      res.setHeader('Access-Control-Allow-Origin', originHeader || '*');
+      res.setHeader('Vary', 'Origin');
+      return res.json({
+        channel: found.device.gowa_device_id,
+        title: found.device.channel_summary.widget_title,
+        greeting: found.device.channel_summary.widget_greeting,
+        bot_active: found.device.bot_active,
+        status: found.device.connection_status,
+      });
+    } catch (err) {
+      console.error('Widget info error:', err);
+      return res.status(500).json({ error: 'Failed to load chat widget configuration' });
+    }
+  });
+
+  app.post('/api/widget/:slug/message', widgetRateLimitMiddleware, async (req, res) => {
+    const slug = String(req.params.slug || '').trim();
+    const sessionId = String(req.body?.session_id || 'visitor').trim().slice(0, 48) || 'visitor';
+    const clientMsgId = String(req.body?.client_msg_id || '').trim().slice(0, 64);
+    const messageText = String(req.body?.message_text || '').trim().slice(0, 1000);
+
+    if (!messageText) {
+      return res.status(400).json({ error: 'Message text is required.' });
+    }
+
+    try {
+      const found = await findChannelWithSecretsBySlug(slug);
+      if (!found || found.device.channel_type !== 'WEB_WIDGET') {
+        return res.status(404).json({ error: 'Web widget channel not found' });
+      }
+
+      const originHeader = req.headers.origin ? String(req.headers.origin) : undefined;
+      if (!isOriginAllowed(originHeader, found.secrets.allowed_origins || '*')) {
+        return res.status(403).json({ error: 'Origin not allowlisted for this widget' });
+      }
+      res.setHeader('Access-Control-Allow-Origin', originHeader || '*');
+      res.setHeader('Vary', 'Origin');
+
+      const result = await executeChannelReply({
+        gowaDeviceId: found.device.gowa_device_id,
+        senderPhone: `web:${sessionId}`,
+        messageText,
+        idempotencyKey: clientMsgId ? `web:${slug}:${sessionId}:${clientMsgId}` : undefined,
+      });
+
+      if (!result.allowed) {
+        if (result.reason === 'NO_MATCHING_RULE') {
+          return res.json({
+            allowed: false,
+            reason: 'NO_MATCHING_RULE',
+            route_used: 'none',
+            reply_text: 'Thanks for reaching out! Try a configured keyword or upgrade to Pro/Business for AI responses.',
+            remaining_quota: result.remaining_quota,
+          });
+        }
+        const statusCode = result.reason === 'QUOTA_EXCEEDED' ? 429 : 402;
+        return res.status(statusCode).json({
+          allowed: false,
+          reason: result.reason,
+          error:
+            result.reason === 'QUOTA_EXCEEDED'
+              ? 'Monthly message quota reached for this workspace.'
+              : 'Chat automation is currently paused for this widget.',
+          remaining_quota: result.remaining_quota,
+        });
+      }
+
+      return res.json({
+        allowed: true,
+        deduplicated: result.deduplicated,
+        route_used: result.route_used,
+        matched_trigger: result.matched_trigger,
+        reply_text: result.reply_text || 'Message received.',
+        remaining_quota: result.remaining_quota,
+      });
+    } catch (err) {
+      console.error('Widget message error:', err);
+      return res.status(500).json({ error: 'Failed to process web chat message' });
     }
   });
 
@@ -1508,6 +2250,7 @@ async function startServer() {
   // ============================================================================
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1515,10 +2258,17 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+    if (fs.existsSync(distPath)) {
+      app.use(express.static(distPath));
+      app.get('*', (req, res) => {
+        if (req.path.startsWith('/api/')) {
+          return res.status(404).json({ error: 'API route not found' });
+        }
+        return res.sendFile(path.join(distPath, 'index.html'));
+      });
+    } else {
+      console.warn(`Static UI directory not found at ${distPath}; run "npm run build" first.`);
+    }
   }
 
   app.listen(PORT, '0.0.0.0', () => {
