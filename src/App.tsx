@@ -5,6 +5,7 @@ import {
   LayoutDashboard,
   LogOut,
   MessageSquare,
+  ShieldCheck,
   Workflow,
 } from 'lucide-react';
 import {
@@ -21,8 +22,9 @@ import { DeviceConnectCard } from './components/DeviceConnectCard';
 import { MessageLogsTable } from './components/MessageLogsTable';
 import { SubscriptionPlansModal } from './components/SubscriptionPlansModal';
 import { AutomationGuideView } from './components/AutomationGuideView';
+import { SecuritySessionsView } from './components/SecuritySessionsView';
 
-type NavSection = 'overview' | 'logs' | 'automation';
+type NavSection = 'overview' | 'logs' | 'automation' | 'security';
 
 export default function App() {
   const [booting, setBooting] = useState(true);
@@ -123,7 +125,9 @@ export default function App() {
       ? 'Overview & Devices'
       : activeNav === 'logs'
         ? 'Message Audit Log'
-        : 'n8n Automation';
+        : activeNav === 'automation'
+          ? 'n8n Automation'
+          : 'Security & Sessions';
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row">
@@ -177,6 +181,19 @@ export default function App() {
             >
               <Workflow className="h-4 w-4" aria-hidden="true" />
               <span>n8n Automation</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveNav('security')}
+              className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeNav === 'security'
+                  ? 'bg-slate-100 text-slate-900'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+              <span>Security &amp; Sessions</span>
             </button>
 
             <button
@@ -257,6 +274,8 @@ export default function App() {
           {activeNav === 'automation' && (
             <AutomationGuideView devices={devices} onRefreshDashboard={refreshDashboard} />
           )}
+
+          {activeNav === 'security' && <SecuritySessionsView />}
         </main>
       </div>
 

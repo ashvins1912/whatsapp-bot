@@ -15,12 +15,33 @@ const INTERNAL_N8N_SECRET = process.env.INTERNAL_N8N_SECRET || crypto.randomByte
 const GOWA_BASE_URL = (process.env.GOWA_BASE_URL || '').replace(/\/+$/, '');
 const GOWA_BASIC_AUTH = process.env.GOWA_BASIC_AUTH || '';
 
+const useSsl =
+  process.env.DATABASE_SSL === 'true' ||
+  (DATABASE_URL && !/localhost|127\.0\.0\.1/i.test(DATABASE_URL));
+
 const pool = new Pool({
   connectionString: DATABASE_URL,
+  ssl: useSsl
+    ? {
+        rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'false',
+        minVersion: 'TLSv1.2',
+      }
+    : false,
+  statement_timeout: 5000,
+  idle_in_transaction_session_timeout: 5000,
+  application_name: 'relaywa_api',
 });
 
 const app = express();
-app.use(express.json({ limit: '1mb' }));
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '100kb' }));
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  next();
+});
 
 function gowaHeaders(extra = {}) {
   const headers = {

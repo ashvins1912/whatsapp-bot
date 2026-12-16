@@ -87,10 +87,37 @@ export interface WebhookTestResult {
   monthly_message_limit?: number;
 }
 
+export interface SecurityOverviewResponse {
+  active_sessions: Array<{
+    id: string;
+    ip_fingerprint: string;
+    user_agent: string;
+    created_at: string;
+    last_seen_at: string;
+    expires_at: string;
+    is_current: boolean;
+  }>;
+  audit_logs: Array<{
+    id: string;
+    event_type: string;
+    ip_hash: string;
+    detail: string;
+    created_at: string;
+  }>;
+  posture: {
+    db_engine: 'postgres' | 'sqlite';
+    db_ssl_active: boolean;
+    field_encryption: string;
+    password_kdf: string;
+    session_model: string;
+    transport_tls: boolean;
+    brute_force_lockout: string;
+  };
+}
+
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
 
-// Keep auth token strictly in JS memory (never in localStorage/sessionStorage);
-// HttpOnly cookie handles reload persistence seamlessly.
+// Short-lived access token kept strictly in JS memory (never localStorage/sessionStorage)
 let memoryToken: string | null = null;
 
 export function setMemoryToken(token: string | null): void {
@@ -108,7 +135,32 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function tryRefreshAccessToken(): Promise<boolean> {
+  try {
+    const res = await fetch(`${API_BASE}/api/auth/refresh`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      setMemoryToken(null);
+      return false;
+    }
+    const data = (await res.json()) as { token?: string };
+    if (data.token) {
+      setMemoryToken(data.token);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function request<T>(path: string, init: RequestInit = {}, allowRetry = true): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'X-Requested-With': 'XMLHttpRequest',
@@ -124,6 +176,19 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers,
     credentials: 'include',
   });
+
+  if (
+    res.status === 401 &&
+    allowRetry &&
+    !path.startsWith('/api/auth/login') &&
+    !path.startsWith('/api/auth/register') &&
+    !path.startsWith('/api/auth/refresh')
+  ) {
+    const refreshed = await tryRefreshAccessToken();
+    if (refreshed) {
+      return request<T>(path, init, false);
+    }
+  }
 
   const text = await res.text();
   let data: Record<string, unknown> = {};
@@ -173,22 +238,37 @@ export const api = {
 
   async logout() {
     try {
-      await request('/api/auth/logout', { method: 'POST' });
+      await request('/api/auth/logout', { method: 'POST' }, false);
     } finally {
       setMemoryToken(null);
     }
   },
 
   async getSession() {
-    return request<{
+    const res = await request<{
       authenticated: boolean;
+      token?: string;
       user: UserProfile | null;
       subscription: SubscriptionInfo | null;
-    }>('/api/auth/session');
+    }>('/api/auth/session', {}, false);
+    if (res.authenticated && res.token) {
+      setMemoryToken(res.token);
+    }
+    return res;
   },
 
   async getMe() {
     return request<{ user: UserProfile; subscription: SubscriptionInfo }>('/api/auth/me');
+  },
+
+  async getSecurityOverview() {
+    return request<SecurityOverviewResponse>('/api/security/overview');
+  },
+
+  async revokeOtherSessions() {
+    return request<{ revoked_count: number }>('/api/security/sessions/revoke-others', {
+      method: 'POST',
+    });
   },
 
   async getUsage() {

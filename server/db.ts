@@ -3,7 +3,6 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import pg from 'pg';
-import bcrypt from 'bcryptjs';
 import {
   PLAN_DEFINITIONS,
   type DeviceConnectionStatus,
@@ -13,6 +12,14 @@ import {
   type PlanCode,
   type SubscriptionStatus,
 } from '../src/lib/quotaRules';
+import { shouldUseDbSsl } from '../src/lib/securityRules';
+import {
+  decryptField,
+  encryptField,
+  getFieldEncryptionKey,
+  hashPasswordScrypt,
+  sha256Hex,
+} from './crypto';
 
 const { Pool } = pg;
 
@@ -21,6 +28,8 @@ export interface UserRecord {
   email: string;
   name: string;
   password_hash: string;
+  failed_login_attempts: number;
+  locked_until: string | null;
   created_at: string;
 }
 
@@ -63,6 +72,28 @@ export interface MessageLogRecord {
   created_at: string;
 }
 
+export interface UserSessionRecord {
+  id: string;
+  user_id: string;
+  token_jti_hash: string;
+  refresh_token_hash: string;
+  ip_hash: string;
+  user_agent_summary: string;
+  expires_at: string;
+  revoked_at: string | null;
+  created_at: string;
+  last_seen_at: string;
+}
+
+export interface SecurityAuditRecord {
+  id: string;
+  user_id: string | null;
+  event_type: string;
+  ip_hash: string;
+  detail: string;
+  created_at: string;
+}
+
 export interface QuotaConsumeResult {
   allowed: boolean;
   reason?: 'DEVICE_NOT_FOUND' | 'BOT_INACTIVE' | 'SUBSCRIPTION_INACTIVE' | 'QUOTA_EXCEEDED';
@@ -81,6 +112,11 @@ export interface QuotaConsumeResult {
 const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
 let pgPool: pg.Pool | null = null;
 let sqliteDb: DatabaseSync | null = null;
+let fieldKey: Buffer = getFieldEncryptionKey(process.env.JWT_SECRET || 'relaywa-ephemeral-dev-key');
+
+export function configureFieldEncryptionKey(secretMaterial: string): void {
+  fieldKey = getFieldEncryptionKey(secretMaterial);
+}
 
 function parseRules(raw: unknown): KeywordRule[] {
   if (Array.isArray(raw)) return raw as KeywordRule[];
@@ -133,22 +169,49 @@ function mapDevice(row: Record<string, unknown>): DeviceRecord {
     phone_number: row.phone_number ? String(row.phone_number) : null,
     connection_status: row.connection_status as DeviceConnectionStatus,
     bot_active: Boolean(row.bot_active),
-    welcome_message: String(row.welcome_message || ''),
-    system_prompt: String(row.system_prompt || ''),
+    welcome_message: decryptField(String(row.welcome_message || ''), fieldKey),
+    system_prompt: decryptField(String(row.system_prompt || ''), fieldKey),
     keyword_rules: parseRules(row.keyword_rules),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
   };
 }
 
-export async function initDatabase(): Promise<'postgres' | 'sqlite'> {
+function buildPgPoolConfig(): pg.PoolConfig {
+  const useSsl = shouldUseDbSsl(DATABASE_URL, process.env.DATABASE_SSL);
+  let ssl: pg.PoolConfig['ssl'] = false;
+
+  if (useSsl) {
+    const caPath = (process.env.DATABASE_CA_CERT_PATH || '').trim();
+    const ca = caPath && fs.existsSync(caPath) ? fs.readFileSync(caPath, 'utf8') : undefined;
+    ssl = {
+      rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'false',
+      minVersion: 'TLSv1.2',
+      ...(ca ? { ca } : {}),
+    };
+  }
+
+  return {
+    connectionString: DATABASE_URL,
+    ssl,
+    max: 20,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 5_000,
+    statement_timeout: 5_000,
+    idle_in_transaction_session_timeout: 5_000,
+    application_name: 'relaywa_api',
+  };
+}
+
+export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; sslActive: boolean }> {
   if (DATABASE_URL) {
-    pgPool = new Pool({ connectionString: DATABASE_URL });
+    const config = buildPgPoolConfig();
+    pgPool = new Pool(config);
     const schemaPath = path.resolve(process.cwd(), 'backend/schema.sql');
     const schemaSql = fs.readFileSync(schemaPath, 'utf8');
     await pgPool.query(schemaSql);
     await seedDemoDataPg(pgPool);
-    return 'postgres';
+    return { engine: 'postgres', sslActive: Boolean(config.ssl) };
   }
 
   const dataDir = path.resolve(process.cwd(), '.data');
@@ -157,6 +220,7 @@ export async function initDatabase(): Promise<'postgres' | 'sqlite'> {
   sqliteDb = new DatabaseSync(dbPath);
   sqliteDb.exec('PRAGMA journal_mode = WAL;');
   sqliteDb.exec('PRAGMA foreign_keys = ON;');
+  sqliteDb.exec('PRAGMA busy_timeout = 5000;');
 
   sqliteDb.exec(`
     CREATE TABLE IF NOT EXISTS users (
@@ -164,6 +228,8 @@ export async function initDatabase(): Promise<'postgres' | 'sqlite'> {
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
       name TEXT NOT NULL,
+      failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+      locked_until TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -204,10 +270,42 @@ export async function initDatabase(): Promise<'postgres' | 'sqlite'> {
       message_preview TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS user_sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_jti_hash TEXT NOT NULL UNIQUE,
+      refresh_token_hash TEXT NOT NULL UNIQUE,
+      ip_hash TEXT NOT NULL,
+      user_agent_summary TEXT NOT NULL DEFAULT '',
+      expires_at TEXT NOT NULL,
+      revoked_at TEXT,
+      created_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS security_audit_logs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+      event_type TEXT NOT NULL,
+      ip_hash TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
   `);
 
+  // Safe migration for pre-existing local SQLite databases
+  const userCols = sqliteDb.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  const colNames = new Set(userCols.map((c) => c.name));
+  if (!colNames.has('failed_login_attempts')) {
+    sqliteDb.exec('ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!colNames.has('locked_until')) {
+    sqliteDb.exec('ALTER TABLE users ADD COLUMN locked_until TEXT;');
+  }
+
   await seedDemoDataSqlite(sqliteDb);
-  return 'sqlite';
+  return { engine: 'sqlite', sslActive: false };
 }
 
 async function seedDemoDataPg(pool: pg.Pool): Promise<void> {
@@ -215,7 +313,7 @@ async function seedDemoDataPg(pool: pg.Pool): Promise<void> {
   if (existing.rows[0].total > 0) return;
 
   const demoEmail = 'demo@relaywa.app';
-  const passwordHash = await bcrypt.hash('RelayDemo2026!', 10);
+  const passwordHash = await hashPasswordScrypt('RelayDemo#2026!');
   const resetAt = new Date(Date.now() + 18 * 24 * 60 * 60 * 1000).toISOString();
 
   const userRes = await pool.query(
@@ -271,17 +369,27 @@ async function seedDemoDataPg(pool: pg.Pool): Promise<void> {
 
 async function seedDemoDataSqlite(db: DatabaseSync): Promise<void> {
   const row = db.prepare('SELECT COUNT(*) AS total FROM users').get() as { total: number };
-  if (row.total > 0) return;
+  if (row.total > 0) {
+    // Ensure demo account password accepts updated strong demo password
+    const demoRow = db
+      .prepare('SELECT id, password_hash FROM users WHERE email = ? LIMIT 1')
+      .get('demo@relaywa.app') as { id: string; password_hash: string } | undefined;
+    if (demoRow && !demoRow.password_hash.startsWith('scrypt:v1:')) {
+      const upgraded = await hashPasswordScrypt('RelayDemo#2026!');
+      db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(upgraded, demoRow.id);
+    }
+    return;
+  }
 
   const now = new Date().toISOString();
   const resetAt = new Date(Date.now() + 18 * 24 * 60 * 60 * 1000).toISOString();
   const userId = crypto.randomUUID();
   const subId = crypto.randomUUID();
   const deviceId = crypto.randomUUID();
-  const passwordHash = await bcrypt.hash('RelayDemo2026!', 10);
+  const passwordHash = await hashPasswordScrypt('RelayDemo#2026!');
 
   db.prepare(
-    `INSERT INTO users (id, email, password_hash, name, created_at) VALUES (?, ?, ?, ?, ?)`
+    `INSERT INTO users (id, email, password_hash, name, failed_login_attempts, locked_until, created_at) VALUES (?, ?, ?, ?, 0, NULL, ?)`
   ).run(userId, 'demo@relaywa.app', passwordHash, 'Maya Lin', now);
 
   db.prepare(
@@ -355,7 +463,7 @@ async function seedDemoDataSqlite(db: DatabaseSync): Promise<void> {
 export async function findUserByEmail(email: string): Promise<UserRecord | null> {
   if (pgPool) {
     const res = await pgPool.query(
-      'SELECT id, email, name, password_hash, created_at FROM users WHERE email = $1 LIMIT 1',
+      'SELECT id, email, name, password_hash, failed_login_attempts, locked_until, created_at FROM users WHERE email = $1 LIMIT 1',
       [email]
     );
     if (res.rowCount === 0) return null;
@@ -365,16 +473,31 @@ export async function findUserByEmail(email: string): Promise<UserRecord | null>
       email: String(r.email),
       name: String(r.name),
       password_hash: String(r.password_hash),
+      failed_login_attempts: Number(r.failed_login_attempts || 0),
+      locked_until: r.locked_until ? new Date(String(r.locked_until)).toISOString() : null,
       created_at: new Date(String(r.created_at)).toISOString(),
     };
   }
   const row = sqliteDb!
-    .prepare('SELECT id, email, name, password_hash, created_at FROM users WHERE email = ? LIMIT 1')
-    .get(email) as UserRecord | undefined;
-  return row || null;
+    .prepare(
+      'SELECT id, email, name, password_hash, failed_login_attempts, locked_until, created_at FROM users WHERE email = ? LIMIT 1'
+    )
+    .get(email) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    email: String(row.email),
+    name: String(row.name),
+    password_hash: String(row.password_hash),
+    failed_login_attempts: Number(row.failed_login_attempts || 0),
+    locked_until: row.locked_until ? String(row.locked_until) : null,
+    created_at: String(row.created_at),
+  };
 }
 
-export async function findUserById(userId: string): Promise<Omit<UserRecord, 'password_hash'> | null> {
+export async function findUserById(
+  userId: string
+): Promise<Omit<UserRecord, 'password_hash' | 'failed_login_attempts' | 'locked_until'> | null> {
   if (pgPool) {
     const res = await pgPool.query(
       'SELECT id, email, name, created_at FROM users WHERE id = $1 LIMIT 1',
@@ -391,15 +514,90 @@ export async function findUserById(userId: string): Promise<Omit<UserRecord, 'pa
   }
   const row = sqliteDb!
     .prepare('SELECT id, email, name, created_at FROM users WHERE id = ? LIMIT 1')
-    .get(userId) as Omit<UserRecord, 'password_hash'> | undefined;
+    .get(userId) as { id: string; email: string; name: string; created_at: string } | undefined;
   return row || null;
+}
+
+export async function recordFailedLoginAttempt(
+  userId: string,
+  maxAttempts = 5,
+  lockMinutes = 15
+): Promise<{ attempts: number; lockedUntil: string | null }> {
+  const lockIso = new Date(Date.now() + lockMinutes * 60 * 1000).toISOString();
+
+  if (pgPool) {
+    const res = await pgPool.query(
+      `UPDATE users
+       SET failed_login_attempts = failed_login_attempts + 1,
+           locked_until = CASE
+             WHEN failed_login_attempts + 1 >= $2 THEN $3::timestamptz
+             ELSE locked_until
+           END
+       WHERE id = $1
+       RETURNING failed_login_attempts, locked_until`,
+      [userId, maxAttempts, lockIso]
+    );
+    const r = res.rows[0];
+    return {
+      attempts: Number(r.failed_login_attempts),
+      lockedUntil: r.locked_until ? new Date(String(r.locked_until)).toISOString() : null,
+    };
+  }
+
+  const db = sqliteDb!;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const cur = db
+      .prepare('SELECT failed_login_attempts FROM users WHERE id = ? LIMIT 1')
+      .get(userId) as { failed_login_attempts: number } | undefined;
+    const nextAttempts = Number(cur?.failed_login_attempts || 0) + 1;
+    const nextLock = nextAttempts >= maxAttempts ? lockIso : null;
+    db.prepare(
+      'UPDATE users SET failed_login_attempts = ?, locked_until = COALESCE(?, locked_until) WHERE id = ?'
+    ).run(nextAttempts, nextLock, userId);
+    db.exec('COMMIT');
+    return { attempts: nextAttempts, lockedUntil: nextLock };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export async function resetLoginAttempts(userId: string, upgradedHash?: string): Promise<void> {
+  if (pgPool) {
+    if (upgradedHash) {
+      await pgPool.query(
+        'UPDATE users SET failed_login_attempts = 0, locked_until = NULL, password_hash = $2 WHERE id = $1',
+        [userId, upgradedHash]
+      );
+    } else {
+      await pgPool.query(
+        'UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = $1',
+        [userId]
+      );
+    }
+    return;
+  }
+
+  if (upgradedHash) {
+    sqliteDb!
+      .prepare('UPDATE users SET failed_login_attempts = 0, locked_until = NULL, password_hash = ? WHERE id = ?')
+      .run(upgradedHash, userId);
+  } else {
+    sqliteDb!
+      .prepare('UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = ?')
+      .run(userId);
+  }
 }
 
 export async function createUserWithFreeSubscription(
   email: string,
   passwordHash: string,
   name: string
-): Promise<{ user: Omit<UserRecord, 'password_hash'>; subscription: SubscriptionRecord }> {
+): Promise<{
+  user: Omit<UserRecord, 'password_hash' | 'failed_login_attempts' | 'locked_until'>;
+  subscription: SubscriptionRecord;
+}> {
   const free = PLAN_DEFINITIONS.FREE;
   const now = new Date().toISOString();
   const resetAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -446,7 +644,7 @@ export async function createUserWithFreeSubscription(
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare(
-      `INSERT INTO users (id, email, password_hash, name, created_at) VALUES (?, ?, ?, ?, ?)`
+      `INSERT INTO users (id, email, password_hash, name, failed_login_attempts, locked_until, created_at) VALUES (?, ?, ?, ?, 0, NULL, ?)`
     ).run(userId, email, passwordHash, name, now);
 
     db.prepare(
@@ -466,6 +664,391 @@ export async function createUserWithFreeSubscription(
     subscription: sub!,
   };
 }
+
+// ============================================================================
+// Revocable Server-Side Sessions & Rotation
+// ============================================================================
+
+export async function createSessionRecord(params: {
+  userId: string;
+  jti: string;
+  refreshToken: string;
+  ipHash: string;
+  userAgentSummary: string;
+  expiresAtIso: string;
+}): Promise<UserSessionRecord> {
+  const now = new Date().toISOString();
+  const jtiHash = sha256Hex(params.jti);
+  const refreshHash = sha256Hex(params.refreshToken);
+
+  if (pgPool) {
+    const res = await pgPool.query(
+      `INSERT INTO user_sessions (user_id, token_jti_hash, refresh_token_hash, ip_hash, user_agent_summary, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING *`,
+      [
+        params.userId,
+        jtiHash,
+        refreshHash,
+        params.ipHash,
+        params.userAgentSummary.slice(0, 120),
+        params.expiresAtIso,
+      ]
+    );
+    const r = res.rows[0];
+    return {
+      id: String(r.id),
+      user_id: String(r.user_id),
+      token_jti_hash: String(r.token_jti_hash),
+      refresh_token_hash: String(r.refresh_token_hash),
+      ip_hash: String(r.ip_hash),
+      user_agent_summary: String(r.user_agent_summary || ''),
+      expires_at: new Date(String(r.expires_at)).toISOString(),
+      revoked_at: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
+      created_at: new Date(String(r.created_at)).toISOString(),
+      last_seen_at: new Date(String(r.last_seen_at)).toISOString(),
+    };
+  }
+
+  const id = crypto.randomUUID();
+  sqliteDb!
+    .prepare(
+      `INSERT INTO user_sessions (id, user_id, token_jti_hash, refresh_token_hash, ip_hash, user_agent_summary, expires_at, revoked_at, created_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+    )
+    .run(
+      id,
+      params.userId,
+      jtiHash,
+      refreshHash,
+      params.ipHash,
+      params.userAgentSummary.slice(0, 120),
+      params.expiresAtIso,
+      now,
+      now
+    );
+
+  return {
+    id,
+    user_id: params.userId,
+    token_jti_hash: jtiHash,
+    refresh_token_hash: refreshHash,
+    ip_hash: params.ipHash,
+    user_agent_summary: params.userAgentSummary.slice(0, 120),
+    expires_at: params.expiresAtIso,
+    revoked_at: null,
+    created_at: now,
+    last_seen_at: now,
+  };
+}
+
+export async function isSessionActiveByJti(jti: string): Promise<boolean> {
+  const jtiHash = sha256Hex(jti);
+  const nowIso = new Date().toISOString();
+
+  if (pgPool) {
+    const res = await pgPool.query(
+      `UPDATE user_sessions
+       SET last_seen_at = NOW()
+       WHERE token_jti_hash = $1
+         AND revoked_at IS NULL
+         AND expires_at > NOW()
+       RETURNING id`,
+      [jtiHash]
+    );
+    return (res.rowCount || 0) > 0;
+  }
+
+  const row = sqliteDb!
+    .prepare(
+      `SELECT id, expires_at, revoked_at FROM user_sessions WHERE token_jti_hash = ? LIMIT 1`
+    )
+    .get(jtiHash) as { id: string; expires_at: string; revoked_at: string | null } | undefined;
+
+  if (!row || row.revoked_at !== null || row.expires_at <= nowIso) {
+    return false;
+  }
+
+  sqliteDb!.prepare('UPDATE user_sessions SET last_seen_at = ? WHERE id = ?').run(nowIso, row.id);
+  return true;
+}
+
+export async function rotateRefreshSession(params: {
+  refreshToken: string;
+  newJti: string;
+  newRefreshToken: string;
+  newExpiresAtIso: string;
+}): Promise<{ status: 'rotated'; userId: string } | { status: 'reuse_detected'; userId: string } | { status: 'invalid' }> {
+  const oldRefreshHash = sha256Hex(params.refreshToken);
+  const newJtiHash = sha256Hex(params.newJti);
+  const newRefreshHash = sha256Hex(params.newRefreshToken);
+  const nowIso = new Date().toISOString();
+
+  if (pgPool) {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      const res = await client.query(
+        'SELECT id, user_id, revoked_at, expires_at FROM user_sessions WHERE refresh_token_hash = $1 FOR UPDATE',
+        [oldRefreshHash]
+      );
+      if (res.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return { status: 'invalid' };
+      }
+      const session = res.rows[0];
+      if (session.revoked_at) {
+        // Refresh token replay/reuse detected: revoke all sessions for this user
+        await client.query(
+          'UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
+          [session.user_id]
+        );
+        await client.query('COMMIT');
+        return { status: 'reuse_detected', userId: String(session.user_id) };
+      }
+      if (new Date(String(session.expires_at)) <= new Date()) {
+        await client.query('ROLLBACK');
+        return { status: 'invalid' };
+      }
+
+      await client.query(
+        `UPDATE user_sessions
+         SET token_jti_hash = $2,
+             refresh_token_hash = $3,
+             expires_at = $4,
+             last_seen_at = NOW()
+         WHERE id = $1`,
+        [session.id, newJtiHash, newRefreshHash, params.newExpiresAtIso]
+      );
+      await client.query('COMMIT');
+      return { status: 'rotated', userId: String(session.user_id) };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  const db = sqliteDb!;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const row = db
+      .prepare(
+        'SELECT id, user_id, revoked_at, expires_at FROM user_sessions WHERE refresh_token_hash = ? LIMIT 1'
+      )
+      .get(oldRefreshHash) as
+      | { id: string; user_id: string; revoked_at: string | null; expires_at: string }
+      | undefined;
+
+    if (!row) {
+      db.exec('ROLLBACK');
+      return { status: 'invalid' };
+    }
+    if (row.revoked_at) {
+      db.prepare('UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(
+        nowIso,
+        row.user_id
+      );
+      db.exec('COMMIT');
+      return { status: 'reuse_detected', userId: row.user_id };
+    }
+    if (row.expires_at <= nowIso) {
+      db.exec('ROLLBACK');
+      return { status: 'invalid' };
+    }
+
+    db.prepare(
+      `UPDATE user_sessions
+       SET token_jti_hash = ?, refresh_token_hash = ?, expires_at = ?, last_seen_at = ?
+       WHERE id = ?`
+    ).run(newJtiHash, newRefreshHash, params.newExpiresAtIso, nowIso, row.id);
+    db.exec('COMMIT');
+    return { status: 'rotated', userId: row.user_id };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export async function revokeSessionByJti(jti: string): Promise<void> {
+  const jtiHash = sha256Hex(jti);
+  const nowIso = new Date().toISOString();
+  if (pgPool) {
+    await pgPool.query('UPDATE user_sessions SET revoked_at = NOW() WHERE token_jti_hash = $1', [
+      jtiHash,
+    ]);
+    return;
+  }
+  sqliteDb!
+    .prepare('UPDATE user_sessions SET revoked_at = ? WHERE token_jti_hash = ?')
+    .run(nowIso, jtiHash);
+}
+
+export async function revokeOtherUserSessions(
+  userId: string,
+  currentJti?: string
+): Promise<number> {
+  const nowIso = new Date().toISOString();
+  const currentHash = currentJti ? sha256Hex(currentJti) : null;
+
+  if (pgPool) {
+    const res = currentHash
+      ? await pgPool.query(
+          `UPDATE user_sessions SET revoked_at = NOW()
+           WHERE user_id = $1 AND revoked_at IS NULL AND token_jti_hash <> $2`,
+          [userId, currentHash]
+        )
+      : await pgPool.query(
+          `UPDATE user_sessions SET revoked_at = NOW()
+           WHERE user_id = $1 AND revoked_at IS NULL`,
+          [userId]
+        );
+    return res.rowCount || 0;
+  }
+
+  const info = currentHash
+    ? sqliteDb!
+        .prepare(
+          `UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL AND token_jti_hash <> ?`
+        )
+        .run(nowIso, userId, currentHash)
+    : sqliteDb!
+        .prepare(`UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`)
+        .run(nowIso, userId);
+
+  return Number(info.changes || 0);
+}
+
+export async function listActiveUserSessions(
+  userId: string,
+  currentJti?: string
+): Promise<
+  Array<{
+    id: string;
+    ip_fingerprint: string;
+    user_agent: string;
+    created_at: string;
+    last_seen_at: string;
+    expires_at: string;
+    is_current: boolean;
+  }>
+> {
+  const currentHash = currentJti ? sha256Hex(currentJti) : null;
+  const nowIso = new Date().toISOString();
+
+  if (pgPool) {
+    const res = await pgPool.query(
+      `SELECT id, token_jti_hash, ip_hash, user_agent_summary, created_at, last_seen_at, expires_at
+       FROM user_sessions
+       WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()
+       ORDER BY last_seen_at DESC`,
+      [userId]
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      ip_fingerprint: String(r.ip_hash).slice(0, 12),
+      user_agent: String(r.user_agent_summary || 'Browser Session'),
+      created_at: new Date(String(r.created_at)).toISOString(),
+      last_seen_at: new Date(String(r.last_seen_at)).toISOString(),
+      expires_at: new Date(String(r.expires_at)).toISOString(),
+      is_current: currentHash !== null && String(r.token_jti_hash) === currentHash,
+    }));
+  }
+
+  const rows = sqliteDb!
+    .prepare(
+      `SELECT id, token_jti_hash, ip_hash, user_agent_summary, created_at, last_seen_at, expires_at
+       FROM user_sessions
+       WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
+       ORDER BY last_seen_at DESC`
+    )
+    .all(userId, nowIso) as Record<string, unknown>[];
+
+  return rows.map((r) => ({
+    id: String(r.id),
+    ip_fingerprint: String(r.ip_hash).slice(0, 12),
+    user_agent: String(r.user_agent_summary || 'Browser Session'),
+    created_at: String(r.created_at),
+    last_seen_at: String(r.last_seen_at),
+    expires_at: String(r.expires_at),
+    is_current: currentHash !== null && String(r.token_jti_hash) === currentHash,
+  }));
+}
+
+export async function recordSecurityEvent(params: {
+  userId: string | null;
+  eventType: string;
+  ipHash: string;
+  detail: string;
+}): Promise<void> {
+  const now = new Date().toISOString();
+  if (pgPool) {
+    await pgPool.query(
+      `INSERT INTO security_audit_logs (user_id, event_type, ip_hash, detail)
+       VALUES ($1, $2, $3, $4)`,
+      [params.userId, params.eventType, params.ipHash, params.detail.slice(0, 240)]
+    );
+    return;
+  }
+  sqliteDb!
+    .prepare(
+      `INSERT INTO security_audit_logs (id, user_id, event_type, ip_hash, detail, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      crypto.randomUUID(),
+      params.userId,
+      params.eventType,
+      params.ipHash,
+      params.detail.slice(0, 240),
+      now
+    );
+}
+
+export async function listSecurityEvents(userId: string, limit = 50): Promise<SecurityAuditRecord[]> {
+  if (pgPool) {
+    const res = await pgPool.query(
+      `SELECT id, user_id, event_type, ip_hash, detail, created_at
+       FROM security_audit_logs
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT $2`,
+      [userId, limit]
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      user_id: r.user_id ? String(r.user_id) : null,
+      event_type: String(r.event_type),
+      ip_hash: String(r.ip_hash),
+      detail: String(r.detail || ''),
+      created_at: new Date(String(r.created_at)).toISOString(),
+    }));
+  }
+
+  const rows = sqliteDb!
+    .prepare(
+      `SELECT id, user_id, event_type, ip_hash, detail, created_at
+       FROM security_audit_logs
+       WHERE user_id = ?
+       ORDER BY created_at DESC
+       LIMIT ?`
+    )
+    .all(userId, limit) as Record<string, unknown>[];
+
+  return rows.map((r) => ({
+    id: String(r.id),
+    user_id: r.user_id ? String(r.user_id) : null,
+    event_type: String(r.event_type),
+    ip_hash: String(r.ip_hash),
+    detail: String(r.detail || ''),
+    created_at: String(r.created_at),
+  }));
+}
+
+// ============================================================================
+// Subscriptions, Devices (with AES-256-GCM encrypted fields), and Atomic Quotas
+// ============================================================================
 
 export async function getSubscriptionByUserId(userId: string): Promise<SubscriptionRecord | null> {
   if (pgPool) {
@@ -633,6 +1216,9 @@ export async function updateDeviceConfig(
   }
 ): Promise<DeviceRecord | null> {
   const now = new Date().toISOString();
+  const encryptedWelcome = encryptField(config.welcome_message, fieldKey);
+  const encryptedPrompt = encryptField(config.system_prompt, fieldKey);
+
   if (pgPool) {
     const res = await pgPool.query(
       `UPDATE whatsapp_devices
@@ -646,8 +1232,8 @@ export async function updateDeviceConfig(
       [
         deviceId,
         config.bot_active,
-        config.welcome_message,
-        config.system_prompt,
+        encryptedWelcome,
+        encryptedPrompt,
         JSON.stringify(config.keyword_rules),
         userId,
       ]
@@ -666,8 +1252,8 @@ export async function updateDeviceConfig(
     )
     .run(
       config.bot_active ? 1 : 0,
-      config.welcome_message,
-      config.system_prompt,
+      encryptedWelcome,
+      encryptedPrompt,
       JSON.stringify(config.keyword_rules),
       now,
       deviceId,
@@ -831,8 +1417,8 @@ export async function consumeMessageQuota(
         device_id: String(t.device_id),
         plan_code: u.plan_code as PlanCode,
         ai_enabled: aiEnabled,
-        welcome_message: aiEnabled ? String(t.welcome_message || '') : '',
-        system_prompt: aiEnabled ? String(t.system_prompt || '') : '',
+        welcome_message: aiEnabled ? decryptField(String(t.welcome_message || ''), fieldKey) : '',
+        system_prompt: aiEnabled ? decryptField(String(t.system_prompt || ''), fieldKey) : '',
         keyword_rules: parseRules(t.keyword_rules),
         messages_used_this_cycle: Number(u.messages_used_this_cycle),
         monthly_message_limit: Number(u.monthly_message_limit),
@@ -951,8 +1537,8 @@ export async function consumeMessageQuota(
       device_id: String(t.device_id),
       plan_code: updatedSub.plan_code as PlanCode,
       ai_enabled: aiEnabled,
-      welcome_message: aiEnabled ? String(t.welcome_message || '') : '',
-      system_prompt: aiEnabled ? String(t.system_prompt || '') : '',
+      welcome_message: aiEnabled ? decryptField(String(t.welcome_message || ''), fieldKey) : '',
+      system_prompt: aiEnabled ? decryptField(String(t.system_prompt || ''), fieldKey) : '',
       keyword_rules: parseRules(t.keyword_rules),
       messages_used_this_cycle: used,
       monthly_message_limit: limit,

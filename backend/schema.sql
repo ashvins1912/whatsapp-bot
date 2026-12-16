@@ -6,11 +6,13 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
 -- 1. Users (Tenants)
 CREATE TABLE IF NOT EXISTS users (
-  id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  email         VARCHAR(255) NOT NULL UNIQUE,
-  password_hash TEXT NOT NULL,
-  name          VARCHAR(120) NOT NULL,
-  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  email                 VARCHAR(255) NOT NULL UNIQUE,
+  password_hash         TEXT NOT NULL,
+  name                  VARCHAR(120) NOT NULL,
+  failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+  locked_until          TIMESTAMPTZ,
+  created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_email ON users (email);
@@ -70,3 +72,33 @@ CREATE INDEX IF NOT EXISTS idx_message_logs_user_created
   ON message_logs (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_message_logs_device_created
   ON message_logs (device_id, created_at DESC);
+
+-- 5. Revocable Server-Side Sessions (Short-lived JWT + Rotating Refresh Tokens)
+CREATE TABLE IF NOT EXISTS user_sessions (
+  id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id            UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_jti_hash     CHAR(64) NOT NULL UNIQUE,
+  refresh_token_hash CHAR(64) NOT NULL UNIQUE,
+  ip_hash            CHAR(64) NOT NULL,
+  user_agent_summary VARCHAR(120) NOT NULL DEFAULT '',
+  expires_at         TIMESTAMPTZ NOT NULL,
+  revoked_at         TIMESTAMPTZ,
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_seen_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user_active
+  ON user_sessions (user_id, revoked_at, expires_at);
+
+-- 6. Security Audit Trail
+CREATE TABLE IF NOT EXISTS security_audit_logs (
+  id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id    UUID REFERENCES users(id) ON DELETE CASCADE,
+  event_type VARCHAR(64) NOT NULL,
+  ip_hash    CHAR(64) NOT NULL,
+  detail     TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_security_audit_user_created
+  ON security_audit_logs (user_id, created_at DESC);

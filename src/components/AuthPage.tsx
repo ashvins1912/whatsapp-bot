@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { ArrowRight, Check, Lock, MessageSquare, ShieldCheck } from 'lucide-react';
 import { ApiError, api, type SubscriptionInfo, type UserProfile } from '../lib/api';
+import { validatePasswordStrength } from '../lib/securityRules';
 
 interface AuthPageProps {
   onSuccess: (user: UserProfile, subscription: SubscriptionInfo) => void;
@@ -14,6 +15,8 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const strength = validatePasswordStrength(password);
+
   function switchMode(next: 'login' | 'register') {
     setMode(next);
     setError(null);
@@ -22,7 +25,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
   function fillDemoCredentials() {
     setMode('login');
     setEmail('demo@relaywa.app');
-    setPassword('RelayDemo2026!');
+    setPassword('RelayDemo#2026!');
     setError(null);
   }
 
@@ -35,12 +38,18 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
       setError('Enter a valid work or personal email address.');
       return;
     }
-    if (password.length < 8) {
+
+    if (mode === 'register') {
+      if (name.trim().length < 2) {
+        setError('Enter your full name to create your workspace.');
+        return;
+      }
+      if (!strength.valid) {
+        setError(`Password requires: ${strength.errors.join(', ')}.`);
+        return;
+      }
+    } else if (password.length < 8) {
       setError('Password must be at least 8 characters.');
-      return;
-    }
-    if (mode === 'register' && name.trim().length < 2) {
-      setError('Enter your full name to create your workspace.');
       return;
     }
 
@@ -100,10 +109,10 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                 <ShieldCheck className="h-5 w-5 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
                   <dt className="text-sm font-semibold text-slate-900">
-                    Atomic SQL Quota Enforcement
+                    AES-256-GCM &amp; Revocable Session Security
                   </dt>
                   <dd className="text-sm text-slate-600">
-                    Single-transaction quota checks prevent webhook bursts from exceeding Free, Pro, or Business limits.
+                    Scrypt password hashing, 15-minute revocable tokens with refresh rotation, and encrypted tenant prompts at rest.
                   </dd>
                 </div>
               </div>
@@ -111,10 +120,10 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                 <Lock className="h-5 w-5 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
                   <dt className="text-sm font-semibold text-slate-900">
-                    One Shared n8n Workflow for All Tenants
+                    TLS Database &amp; Brute-Force Protection
                   </dt>
                   <dd className="text-sm text-slate-600">
-                    Dynamic routing loads each device&apos;s keyword rules and AI prompt in real time.
+                    TLS-enforced PostgreSQL connections, parameterized queries, and automatic account lockout after 5 failed attempts.
                   </dd>
                 </div>
               </div>
@@ -133,7 +142,6 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
         {/* Right auth card */}
         <div className="lg:col-span-6 flex items-center">
           <div className="w-full bg-white border border-slate-200 rounded-xl p-6 sm:p-8">
-            {/* Segmented Mode Tabs */}
             <div
               role="tablist"
               aria-label="Authentication mode"
@@ -233,9 +241,33 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                   autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="At least 8 characters"
+                  placeholder={mode === 'register' ? '10+ chars, upper, lower, number, symbol' : 'Enter your password'}
                   className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                 />
+
+                {mode === 'register' && (
+                  <div className="mt-2 space-y-1.5">
+                    <div className="grid grid-cols-4 gap-1" aria-hidden="true">
+                      {[0, 1, 2, 3].map((step) => (
+                        <div
+                          key={step}
+                          className={`h-1 rounded-full ${
+                            strength.score > step
+                              ? strength.valid
+                                ? 'bg-emerald-600'
+                                : 'bg-amber-500'
+                              : 'bg-slate-200'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      {strength.valid
+                        ? 'Strong password verified.'
+                        : `Requires: ${strength.errors.join(' · ')}`}
+                    </p>
+                  </div>
+                )}
               </div>
 
               <button
