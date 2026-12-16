@@ -1,7 +1,7 @@
 name: Render build checks
 on: [push, pull_request]
 jobs:
-  build:
+  application:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -13,6 +13,15 @@ jobs:
       - run: npm run build:ui
       - run: npm run build:api
       - run: npx tsx --test server/*.test.ts src/lib/*.test.ts
+  containers:
+    runs-on: ubuntu-latest
+    needs: application
+    env:
+      DOCKER_CONFIG: ${{ runner.temp }}/relaywa-docker
+    steps:
+      - uses: actions/checkout@v4
+      - name: Initialize isolated registry configuration
+        run: mkdir -p "$DOCKER_CONFIG"
       - name: Authenticate to Docker Hub when configured
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}

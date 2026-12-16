@@ -1,0 +1,4 @@
+# Release gates
+Do not merge until application and containers jobs both pass on the exact PR head. Container CI uses isolated Docker credentials. If Docker Hub returns 401, replace invalid repository DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets with a valid read-only token, or remove both to use anonymous pulls. 429 may require authenticated access. No failed build is waived.
+
+Before live deployment: validate render.yaml in Render, provision deployment-specific TLS material, verify PostgreSQL initialization, n8n workflow publication, authenticated GOWA webhook compatibility, QR pairing and message delivery. Verify restart persistence and certificate rotation. The current delivery implementation does not guarantee durable retry after quota consumption; do not claim exactly-once delivery. Record image digests and lock dependencies before production acceptance.
