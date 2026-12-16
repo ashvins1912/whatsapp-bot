@@ -37,11 +37,14 @@ services:
         sync: false
       - key: CORS_ALLOWED_ORIGINS
         sync: false
-      - key: GOWA_HOSTPORT
-        fromService:
-          type: pserv
-          name: relaywa-gowa
-          property: hostport
+      - key: GOWA_BASE_URL
+        sync: false
+      - key: GOWA_TLS_REQUIRED
+        value: "true"
+      - key: GOWA_TLS_PINS
+        sync: false
+      - key: GOWA_TLS_CA_PEM
+        sync: false
       - key: GOWA_BASIC_AUTH
         fromService:
           type: pserv
@@ -64,6 +67,24 @@ services:
       - key: APP_BASIC_AUTH
         sync: false
       - key: WHATSAPP_WEBHOOK
+        sync: false
+  - type: pserv
+    name: relaywa-gowa-tls
+    runtime: docker
+    region: singapore
+    plan: starter
+    dockerfilePath: ./services/gowa-tls/Dockerfile
+    envVars:
+      - key: PORT
+        value: "3443"
+      - key: GOWA_UPSTREAM
+        fromService:
+          type: pserv
+          name: relaywa-gowa
+          property: hostport
+      - key: TLS_CERT_PEM
+        sync: false
+      - key: TLS_KEY_PEM
         sync: false
   - type: pserv
     name: relaywa-n8n

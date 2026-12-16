@@ -148,6 +148,12 @@ const JWT_AUDIENCE = 'relaywa-api';
 
 configureFieldEncryptionKey(JWT_SECRET);
 
+if (process.env.GOWA_TLS_REQUIRED === 'true') {
+  if (!GOWA_BASE_URL.startsWith('https://') || !process.env.GOWA_TLS_CA_PEM?.trim() || !process.env.GOWA_TLS_PINS?.trim()) {
+    throw new Error('Pinned GOWA HTTPS requires URL, trust certificate and public key pins');
+  }
+  if (process.env.GOWA_TLS_PINS.split(',').some(p => !/^sha256\/[A-Za-z0-9+/]{43}=$/.test(p.trim()))) throw new Error('Invalid GOWA TLS pin configuration');
+}
 const allowedOrigins = new Set((process.env.CORS_ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean));
 if (process.env.NODE_ENV === 'production' && process.env.RELAYWA_SPLIT_DEPLOYMENT === 'true') {
   for (const key of ['DATABASE_URL','JWT_SECRET','DATA_ENCRYPTION_KEY','INTERNAL_N8N_SECRET','GOWA_BASIC_AUTH','ADMIN_BOOTSTRAP_PASSCODE','CORS_ALLOWED_ORIGINS']) {
