@@ -13,4 +13,20 @@ jobs:
       - run: npm run build:ui
       - run: npm run build:api
       - run: npx tsx --test server/*.test.ts src/lib/*.test.ts
-      - run: docker build -f apps/api/Dockerfile .
+      - name: Authenticate to Docker Hub when configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
+            printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+          fi
+      - name: Build API image with bounded registry retries
+        run: |
+          for delay in 0 15 45; do
+            sleep "$delay"
+            if docker build -f apps/api/Dockerfile .; then exit 0; fi
+          done
+          exit 1
+      - run: docker build -f services/gowa-tls/Dockerfile .
+
