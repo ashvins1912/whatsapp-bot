@@ -105,6 +105,14 @@ services:
         generateValue: true
       - key: N8N_BLOCK_ENV_ACCESS_IN_NODE
         value: "false"
+      - key: EXECUTIONS_DATA_SAVE_ON_SUCCESS
+        value: "none"
+      - key: EXECUTIONS_DATA_SAVE_ON_ERROR
+        value: "none"
+      - key: EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS
+        value: "false"
+      - key: N8N_DIAGNOSTICS_ENABLED
+        value: "false"
       - key: BACKEND_URL
         sync: false
       - key: GOWA_WEBHOOK_SECRET

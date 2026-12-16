@@ -30,3 +30,14 @@ jobs:
           exit 1
       - run: docker build -f services/gowa-tls/Dockerfile .
 
+      - run: docker build -f services/n8n/Dockerfile .
+      - run: docker build -f services/gowa/Dockerfile .
+      - name: Verify certificate renewal preserves pin
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          bash scripts/generate-tls-certificate.sh localhost "$tmp/old"
+          bash scripts/check-tls-expiry.sh "$tmp/old/server.crt" 30
+          bash scripts/renew-tls-certificate.sh localhost "$tmp/old" "$tmp/new"
+          cmp "$tmp/old/server.pin" "$tmp/new/server.pin"

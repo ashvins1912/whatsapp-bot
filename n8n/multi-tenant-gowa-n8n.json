@@ -56,10 +56,10 @@
             },
             {
               "id": "require-inbound-secret",
-              "leftValue": "={{ $json.headers['x-relaywa-webhook-secret'] || '' }}",
-              "rightValue": "={{ $env.GOWA_WEBHOOK_SECRET }}",
+              "leftValue": "={{ Boolean($env.GOWA_WEBHOOK_SECRET && $json.headers['x-relaywa-webhook-secret'] === $env.GOWA_WEBHOOK_SECRET) }}",
+              "rightValue": true,
               "operator": {
-                "type": "string",
+                "type": "boolean",
                 "operation": "equals"
               }
             }
