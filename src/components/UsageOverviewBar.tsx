@@ -58,7 +58,7 @@ export function UsageOverviewBar({ usage, loading, onOpenPlans }: UsageOverviewB
         <div className="flex items-center justify-between gap-3">
           <span className="text-xs font-medium text-slate-500">Current Plan</span>
           <span className="text-xs font-medium text-slate-500 tabular-nums">
-            ${plan.price_monthly}/mo
+            {usage.plan_code === 'FREE' ? 'Free Tier' : 'Admin Approved'}
           </span>
         </div>
         <div className="mt-2 flex items-baseline justify-between gap-3">
@@ -70,12 +70,12 @@ export function UsageOverviewBar({ usage, loading, onOpenPlans }: UsageOverviewB
             onClick={onOpenPlans}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <span>{usage.plan_code === 'BUSINESS' ? 'Manage Plan' : 'Upgrade Plan'}</span>
+            <span>{usage.plan_code === 'BUSINESS' ? 'Manage Plan' : 'Request Upgrade'}</span>
             <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
         <div className="mt-3 text-xs text-slate-500 flex items-center gap-1.5">
-          <span>{usage.status === 'ACTIVE' ? 'Active billing' : usage.status}</span>
+          <span>{usage.status === 'ACTIVE' ? 'Active access' : usage.status}</span>
           <span aria-hidden="true">·</span>
           <span>{usage.ai_enabled ? 'AI Agent enabled' : 'Keyword replies only'}</span>
         </div>

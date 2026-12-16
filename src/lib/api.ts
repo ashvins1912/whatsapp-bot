@@ -4,13 +4,16 @@ import type {
   MessageDirection,
   MessageStatus,
   PlanCode,
+  PlanRequestStatus,
   SubscriptionStatus,
+  UserRole,
 } from './quotaRules';
 
 export interface UserProfile {
   id: string;
   email: string;
   name: string;
+  role: UserRole;
   created_at: string;
 }
 
@@ -108,11 +111,43 @@ export interface SecurityOverviewResponse {
     db_engine: 'postgres' | 'sqlite';
     db_ssl_active: boolean;
     field_encryption: string;
+    key_management?: string;
     password_kdf: string;
     session_model: string;
     transport_tls: boolean;
     brute_force_lockout: string;
   };
+}
+
+export interface PlanRequestItem {
+  id: string;
+  user_id: string;
+  user_email?: string;
+  user_name?: string;
+  current_plan?: PlanCode;
+  messages_used_this_cycle?: number;
+  monthly_message_limit?: number;
+  device_count?: number;
+  requested_plan: 'PRO' | 'BUSINESS';
+  status: PlanRequestStatus;
+  user_note: string;
+  admin_note: string;
+  reviewed_by: string | null;
+  created_at: string;
+  reviewed_at: string | null;
+}
+
+export interface AdminTenantItem {
+  id: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  plan_code: PlanCode;
+  messages_used: number;
+  monthly_limit: number;
+  device_count: number;
+  max_devices: number;
+  created_at: string;
 }
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
@@ -257,6 +292,23 @@ export const api = {
     return res;
   },
 
+  async getAdminStatus() {
+    return request<{ admin_configured: boolean }>('/api/auth/admin-status', {}, false);
+  },
+
+  async claimAdmin(payload: { name: string; email: string; password: string; passcode?: string }) {
+    const res = await request<{
+      token: string;
+      user: UserProfile;
+      subscription: SubscriptionInfo;
+    }>('/api/auth/claim-admin', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    setMemoryToken(res.token);
+    return res;
+  },
+
   async getMe() {
     return request<{ user: UserProfile; subscription: SubscriptionInfo }>('/api/auth/me');
   },
@@ -283,6 +335,47 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ plan_code }),
     });
+  },
+
+  async getPlanRequests() {
+    return request<{ requests: PlanRequestItem[] }>('/api/subscription/requests');
+  },
+
+  async requestPlanUpgrade(payload: { requested_plan: 'PRO' | 'BUSINESS'; user_note: string }) {
+    return request<{ request: PlanRequestItem }>('/api/subscription/request-upgrade', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async cancelPlanRequest(requestId: string) {
+    return request<{ cancelled: boolean }>(`/api/subscription/requests/${encodeURIComponent(requestId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async getAdminOverview() {
+    return request<{ requests: PlanRequestItem[]; tenants: AdminTenantItem[] }>('/api/admin/requests');
+  },
+
+  async approvePlanRequest(requestId: string, admin_note: string) {
+    return request<{ request: PlanRequestItem }>(
+      `/api/admin/requests/${encodeURIComponent(requestId)}/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ admin_note }),
+      }
+    );
+  },
+
+  async rejectPlanRequest(requestId: string, admin_note: string) {
+    return request<{ request: PlanRequestItem }>(
+      `/api/admin/requests/${encodeURIComponent(requestId)}/reject`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ admin_note }),
+      }
+    );
   },
 
   async listDevices() {

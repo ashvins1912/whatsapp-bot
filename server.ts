@@ -8,10 +8,12 @@ import QRCode from 'qrcode';
 import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 import {
+  cancelPlanRequest,
   configureFieldEncryptionKey,
   consumeMessageQuota,
   countUserDevices,
   createDeviceRecord,
+  createPlanRequest,
   createSessionRecord,
   createUserWithFreeSubscription,
   deleteDeviceRecord,
@@ -19,15 +21,20 @@ import {
   findUserById,
   findUserDevice,
   getSubscriptionByUserId,
+  hasAnyAdmin,
   initDatabase,
   isSessionActiveByJti,
   listActiveUserSessions,
+  listAllPlanRequestsForAdmin,
+  listAllTenantsForAdmin,
   listMessageLogs,
   listSecurityEvents,
   listUserDevices,
+  listUserPlanRequests,
   recordFailedLoginAttempt,
   recordSecurityEvent,
   resetLoginAttempts,
+  reviewPlanRequest,
   revokeOtherUserSessions,
   revokeSessionByJti,
   rotateRefreshSession,
@@ -50,6 +57,7 @@ import {
   sanitizeGowaDeviceId,
   validateDeviceConfigForPlan,
   type KeywordRule,
+  type UserRole,
 } from './src/lib/quotaRules';
 import {
   computeLockoutRemainingSeconds,
@@ -89,6 +97,7 @@ interface AuthedRequest extends Request {
   user?: {
     id: string;
     email: string;
+    role: UserRole;
     jti: string;
   };
   authMethod?: 'bearer' | 'cookie';
@@ -306,12 +315,31 @@ async function authMiddleware(req: AuthedRequest, res: Response, next: NextFunct
       return;
     }
 
-    req.user = { id: decoded.sub, email: decoded.email, jti: decoded.jti };
+    const userRecord = await findUserById(decoded.sub);
+    if (!userRecord) {
+      res.status(401).json({ error: 'Session user not found' });
+      return;
+    }
+
+    req.user = {
+      id: userRecord.id,
+      email: userRecord.email,
+      role: userRecord.role,
+      jti: decoded.jti,
+    };
     req.authMethod = authMethod;
     next();
   } catch {
     res.status(401).json({ error: 'Invalid or expired session token' });
   }
+}
+
+function adminMiddleware(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.user || req.user.role !== 'ADMIN') {
+    res.status(403).json({ error: 'Administrator privileges required.' });
+    return;
+  }
+  next();
 }
 
 function internalSecretMiddleware(req: Request, res: Response, next: NextFunction): void {
@@ -377,6 +405,80 @@ async function startServer() {
   // Auth & Revocable Session Routes
   // ============================================================================
 
+  app.get('/api/auth/admin-status', async (_req, res) => {
+    try {
+      const configured = await hasAnyAdmin();
+      return res.json({ admin_configured: configured });
+    } catch (err) {
+      console.error('Admin status error:', err);
+      return res.status(500).json({ error: 'Failed to check admin setup status.' });
+    }
+  });
+
+  app.post('/api/auth/claim-admin', authRateLimitMiddleware, async (req, res) => {
+    try {
+      if (await hasAnyAdmin()) {
+        return res.status(409).json({
+          error: 'An administrator account is already configured for this workspace.',
+          code: 'ADMIN_ALREADY_EXISTS',
+        });
+      }
+
+      const bootstrapPasscode = (process.env.ADMIN_BOOTSTRAP_PASSCODE || '').trim();
+      if (bootstrapPasscode) {
+        const providedPasscode = String(req.body?.passcode || '');
+        if (!constantTimeEqualStrings(bootstrapPasscode, providedPasscode)) {
+          return res.status(403).json({ error: 'Invalid admin bootstrap passcode.' });
+        }
+      }
+
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      const password = String(req.body?.password || '');
+      const name = String(req.body?.name || '').trim();
+
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 255) {
+        return res.status(400).json({ error: 'Please enter a valid administrator email address.' });
+      }
+
+      const strength = validatePasswordStrength(password);
+      if (!strength.valid) {
+        return res.status(400).json({
+          error: `Password requirements not met: ${strength.errors.join(', ')}.`,
+        });
+      }
+
+      if (!name || name.length < 2 || name.length > 120) {
+        return res.status(400).json({ error: 'Please enter your full name (2-120 characters).' });
+      }
+
+      const existing = await findUserByEmail(email);
+      if (existing) {
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      }
+
+      const passwordHash = await hashPasswordScrypt(password);
+      const { user, subscription } = await createUserWithFreeSubscription(
+        email,
+        passwordHash,
+        name,
+        'ADMIN'
+      );
+      const token = await issueNewSession(req, res, user);
+
+      await recordSecurityEvent({
+        userId: user.id,
+        eventType: 'ADMIN_CLAIMED',
+        ipHash: getIpHash(req),
+        detail: 'First-run administrator account provisioned and bootstrap endpoint locked.',
+      });
+
+      return res.status(201).json({ token, user, subscription });
+    } catch (err) {
+      console.error('Claim admin error:', err);
+      return res.status(500).json({ error: 'Failed to provision administrator account.' });
+    }
+  });
+
   app.post('/api/auth/register', authRateLimitMiddleware, async (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
@@ -403,7 +505,12 @@ async function startServer() {
         return res.status(409).json({ error: 'An account with this email already exists.' });
       }
       const passwordHash = await hashPasswordScrypt(password);
-      const { user, subscription } = await createUserWithFreeSubscription(email, passwordHash, name);
+      const { user, subscription } = await createUserWithFreeSubscription(
+        email,
+        passwordHash,
+        name,
+        'USER'
+      );
       const token = await issueNewSession(req, res, user);
 
       await recordSecurityEvent({
@@ -486,6 +593,7 @@ async function startServer() {
           id: user.id,
           email: user.email,
           name: user.name,
+          role: user.role,
           created_at: user.created_at,
         },
         subscription,
@@ -696,6 +804,9 @@ async function startServer() {
           db_engine: dbInfo.engine,
           db_ssl_active: dbInfo.sslActive,
           field_encryption: 'AES-256-GCM (enc:v1)',
+          key_management: process.env.DATA_ENCRYPTION_KEY
+            ? 'Dedicated Env Key Active'
+            : 'Ephemeral Session Key (set DATA_ENCRYPTION_KEY)',
           password_kdf: 'scrypt (N=16384, r=8, p=1)',
           session_model: '15m HS256 JWT (jti-verified) + Rotating HttpOnly Refresh',
           transport_tls: isSecure,
@@ -764,8 +875,15 @@ async function startServer() {
       return res.status(400).json({ error: 'Invalid plan_code. Choose FREE, PRO, or BUSINESS.' });
     }
 
+    if (planCodeRaw !== 'FREE') {
+      return res.status(403).json({
+        error: 'Pro and Business plans are granted for free after Administrator approval. Please submit an access request.',
+        code: 'ADMIN_APPROVAL_REQUIRED',
+      });
+    }
+
     try {
-      const plan = PLAN_DEFINITIONS[planCodeRaw];
+      const plan = PLAN_DEFINITIONS.FREE;
       const deviceCount = await countUserDevices(req.user!.id);
       if (deviceCount > plan.max_devices) {
         return res.status(409).json({
@@ -773,26 +891,192 @@ async function startServer() {
         });
       }
 
-      const subscription = await updateSubscriptionPlan(req.user!.id, planCodeRaw);
+      const subscription = await updateSubscriptionPlan(req.user!.id, 'FREE');
       await recordSecurityEvent({
         userId: req.user!.id,
-        eventType: 'PLAN_UPGRADED',
+        eventType: 'PLAN_DOWNGRADED_FREE',
         ipHash: getIpHash(req),
-        detail: `Subscription updated to ${plan.plan_code} (${plan.monthly_message_limit} replies/mo).`,
+        detail: `Subscription switched to FREE (${plan.monthly_message_limit} replies/mo).`,
       });
 
       return res.json({
         subscription,
         checkout: {
-          provider: 'simulated_checkout',
+          provider: 'self_service_free',
           status: 'completed',
-          plan_code: plan.plan_code,
-          amount_usd: plan.price_monthly,
+          plan_code: 'FREE',
+          amount_usd: 0,
         },
       });
     } catch (err) {
-      console.error('Upgrade error:', err);
+      console.error('Switch to FREE error:', err);
       return res.status(500).json({ error: 'Failed to update subscription plan' });
+    }
+  });
+
+  // ============================================================================
+  // Free-Access Plan Approval Requests (User & Admin RBAC)
+  // ============================================================================
+
+  app.get('/api/subscription/requests', authMiddleware, async (req: AuthedRequest, res) => {
+    try {
+      const requests = await listUserPlanRequests(req.user!.id);
+      return res.json({ requests });
+    } catch (err) {
+      console.error('List plan requests error:', err);
+      return res.status(500).json({ error: 'Failed to load plan requests' });
+    }
+  });
+
+  app.post('/api/subscription/request-upgrade', authMiddleware, async (req: AuthedRequest, res) => {
+    const requestedPlan = String(req.body?.requested_plan || '').toUpperCase();
+    const userNote = String(req.body?.user_note || '').trim();
+
+    if (requestedPlan !== 'PRO' && requestedPlan !== 'BUSINESS') {
+      return res.status(400).json({ error: 'requested_plan must be PRO or BUSINESS.' });
+    }
+
+    if (userNote.length < 3 || userNote.length > 500) {
+      return res.status(400).json({
+        error: 'Please enter a short note describing your WhatsApp bot use case (3-500 characters).',
+      });
+    }
+
+    try {
+      const currentSub = await getSubscriptionByUserId(req.user!.id);
+      if (currentSub?.plan_code === requestedPlan) {
+        return res.status(409).json({ error: `Your workspace is already on the ${requestedPlan} plan.` });
+      }
+
+      const planRequest = await createPlanRequest(req.user!.id, requestedPlan, userNote);
+      await recordSecurityEvent({
+        userId: req.user!.id,
+        eventType: 'PLAN_REQUEST_SUBMITTED',
+        ipHash: getIpHash(req),
+        detail: `Submitted free-access request for ${requestedPlan} plan.`,
+      });
+
+      return res.status(201).json({ request: planRequest });
+    } catch (err: unknown) {
+      if (err instanceof Error && err.message === 'PENDING_REQUEST_EXISTS') {
+        return res.status(409).json({
+          error: 'You already have a pending access request awaiting Administrator review.',
+          code: 'PENDING_REQUEST_EXISTS',
+        });
+      }
+      console.error('Submit plan request error:', err);
+      return res.status(500).json({ error: 'Failed to submit plan access request' });
+    }
+  });
+
+  app.delete('/api/subscription/requests/:requestId', authMiddleware, async (req: AuthedRequest, res) => {
+    const requestId = String(req.params.requestId || '');
+    if (!isValidUuid(requestId)) {
+      return res.status(400).json({ error: 'Invalid request identifier' });
+    }
+
+    try {
+      const cancelled = await cancelPlanRequest(requestId, req.user!.id);
+      if (!cancelled) {
+        return res.status(404).json({ error: 'Pending request not found' });
+      }
+      return res.json({ cancelled: true });
+    } catch (err) {
+      console.error('Cancel plan request error:', err);
+      return res.status(500).json({ error: 'Failed to cancel plan request' });
+    }
+  });
+
+  app.get('/api/admin/requests', authMiddleware, adminMiddleware, async (_req: AuthedRequest, res) => {
+    try {
+      const [requests, tenants] = await Promise.all([
+        listAllPlanRequestsForAdmin(),
+        listAllTenantsForAdmin(),
+      ]);
+      return res.json({ requests, tenants });
+    } catch (err) {
+      console.error('Admin overview error:', err);
+      return res.status(500).json({ error: 'Failed to load admin approvals queue' });
+    }
+  });
+
+  app.post('/api/admin/requests/:requestId/approve', authMiddleware, adminMiddleware, async (req: AuthedRequest, res) => {
+    const requestId = String(req.params.requestId || '');
+    if (!isValidUuid(requestId)) {
+      return res.status(400).json({ error: 'Invalid request identifier' });
+    }
+    const adminNote = String(req.body?.admin_note || 'Approved for free access').trim().slice(0, 500);
+
+    try {
+      const updated = await reviewPlanRequest({
+        requestId,
+        adminUserId: req.user!.id,
+        decision: 'APPROVED',
+        adminNote,
+      });
+      if (!updated) {
+        return res.status(404).json({ error: 'Pending access request not found or already reviewed.' });
+      }
+
+      await Promise.all([
+        recordSecurityEvent({
+          userId: req.user!.id,
+          eventType: 'ADMIN_APPROVED_PLAN',
+          ipHash: getIpHash(req),
+          detail: `Approved ${updated.requested_plan} access request (${updated.id}).`,
+        }),
+        recordSecurityEvent({
+          userId: updated.user_id,
+          eventType: 'PLAN_APPROVED_BY_ADMIN',
+          ipHash: getIpHash(req),
+          detail: `Administrator granted free ${updated.requested_plan} plan access.`,
+        }),
+      ]);
+
+      return res.json({ request: updated });
+    } catch (err) {
+      console.error('Admin approve request error:', err);
+      return res.status(500).json({ error: 'Failed to approve access request' });
+    }
+  });
+
+  app.post('/api/admin/requests/:requestId/reject', authMiddleware, adminMiddleware, async (req: AuthedRequest, res) => {
+    const requestId = String(req.params.requestId || '');
+    if (!isValidUuid(requestId)) {
+      return res.status(400).json({ error: 'Invalid request identifier' });
+    }
+    const adminNote = String(req.body?.admin_note || 'Request declined by administrator').trim().slice(0, 500);
+
+    try {
+      const updated = await reviewPlanRequest({
+        requestId,
+        adminUserId: req.user!.id,
+        decision: 'REJECTED',
+        adminNote,
+      });
+      if (!updated) {
+        return res.status(404).json({ error: 'Pending access request not found or already reviewed.' });
+      }
+
+      await Promise.all([
+        recordSecurityEvent({
+          userId: req.user!.id,
+          eventType: 'ADMIN_REJECTED_PLAN',
+          ipHash: getIpHash(req),
+          detail: `Declined ${updated.requested_plan} access request (${updated.id}).`,
+        }),
+        recordSecurityEvent({
+          userId: updated.user_id,
+          eventType: 'PLAN_REJECTED_BY_ADMIN',
+          ipHash: getIpHash(req),
+          detail: `Administrator declined ${updated.requested_plan} request: ${adminNote}`,
+        }),
+      ]);
+
+      return res.json({ request: updated });
+    } catch (err) {
+      console.error('Admin reject request error:', err);
+      return res.status(500).json({ error: 'Failed to reject access request' });
     }
   });
 
@@ -1089,6 +1373,9 @@ async function startServer() {
 
     const senderPhone = String(req.body?.sender_phone || '+14155550133').trim().slice(0, 32);
     const messageText = String(req.body?.message_text || '').trim().slice(0, 1000);
+    const idempotencyKey = String(
+      req.headers['x-idempotency-key'] || req.body?.idempotency_key || req.body?.message_id || ''
+    ).trim();
 
     if (!messageText) {
       return res.status(400).json({ error: 'Incoming message text is required.' });
@@ -1100,12 +1387,27 @@ async function startServer() {
         return res.status(404).json({ error: 'Device not found' });
       }
 
-      const authResult = await consumeMessageQuota(device.gowa_device_id, senderPhone, messageText);
+      const authResult = await consumeMessageQuota(
+        device.gowa_device_id,
+        senderPhone,
+        messageText,
+        idempotencyKey || undefined
+      );
       if (!authResult.allowed) {
+        if (authResult.reason === 'NO_MATCHING_RULE') {
+          return res.json({
+            allowed: false,
+            reason: 'NO_MATCHING_RULE',
+            route_used: 'none',
+            matched_trigger: null,
+            reply_text: 'No matching keyword rule (AI Agent disabled on Free tier — zero quota consumed).',
+            remaining_quota: authResult.remaining_quota ?? 0,
+          });
+        }
         const status = authResult.reason === 'QUOTA_EXCEEDED' ? 429 : 402;
         const reasonMessage =
           authResult.reason === 'QUOTA_EXCEEDED'
-            ? 'Monthly message quota exceeded. Upgrade your plan to resume automated replies.'
+            ? 'Monthly message quota exceeded. Request a higher plan to resume automated replies.'
             : authResult.reason === 'BOT_INACTIVE'
               ? 'Bot automation is turned OFF for this device. Enable Bot ON to process webhooks.'
               : 'Subscription is not active for this device.';
@@ -1135,6 +1437,7 @@ async function startServer() {
 
       return res.json({
         allowed: true,
+        deduplicated: Boolean(authResult.deduplicated),
         route_used: routeUsed,
         matched_trigger: matched?.trigger || null,
         reply_text: replyText || 'No matching keyword rule (AI Agent requires Pro or Business).',
@@ -1156,25 +1459,35 @@ async function startServer() {
     const gowaDeviceId = String(req.body?.gowa_device_id || '').trim().slice(0, 100);
     const senderPhone = String(req.body?.sender_phone || '').trim().slice(0, 40);
     const messageText = String(req.body?.message_text || '').trim().slice(0, 1000);
+    const idempotencyKey = String(
+      req.headers['x-idempotency-key'] || req.body?.message_id || req.body?.idempotency_key || ''
+    ).trim();
 
     if (!gowaDeviceId || !senderPhone) {
       return res.status(400).json({ error: 'gowa_device_id and sender_phone are required' });
     }
 
     try {
-      const result = await consumeMessageQuota(gowaDeviceId, senderPhone, messageText);
+      const result = await consumeMessageQuota(
+        gowaDeviceId,
+        senderPhone,
+        messageText,
+        idempotencyKey || undefined
+      );
 
       if (!result.allowed) {
         const statusCode = result.reason === 'QUOTA_EXCEEDED' ? 429 : 200;
         return res.status(statusCode).json({
           allowed: false,
           reason: result.reason,
+          deduplicated: Boolean(result.deduplicated),
           remaining_quota: result.remaining_quota ?? 0,
         });
       }
 
       return res.json({
         allowed: true,
+        deduplicated: Boolean(result.deduplicated),
         plan_code: result.plan_code,
         ai_enabled: result.ai_enabled,
         welcome_message: result.welcome_message,

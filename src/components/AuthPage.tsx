@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { ArrowRight, Check, Lock, MessageSquare, ShieldCheck } from 'lucide-react';
 import { ApiError, api, type SubscriptionInfo, type UserProfile } from '../lib/api';
 import { validatePasswordStrength } from '../lib/securityRules';
@@ -8,16 +8,31 @@ interface AuthPageProps {
 }
 
 export function AuthPage({ onSuccess }: AuthPageProps) {
-  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [mode, setMode] = useState<'login' | 'register' | 'claim-admin'>('login');
+  const [adminConfigured, setAdminConfigured] = useState(true);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [passcode, setPasscode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const strength = validatePasswordStrength(password);
 
-  function switchMode(next: 'login' | 'register') {
+  useEffect(() => {
+    let active = true;
+    api
+      .getAdminStatus()
+      .then((res) => {
+        if (active) setAdminConfigured(res.admin_configured);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  function switchMode(next: 'login' | 'register' | 'claim-admin') {
     setMode(next);
     setError(null);
   }
@@ -39,7 +54,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
       return;
     }
 
-    if (mode === 'register') {
+    if (mode === 'register' || mode === 'claim-admin') {
       if (name.trim().length < 2) {
         setError('Enter your full name to create your workspace.');
         return;
@@ -56,9 +71,16 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
     setSubmitting(true);
     try {
       const result =
-        mode === 'register'
-          ? await api.register({ name: name.trim(), email: trimmedEmail, password })
-          : await api.login({ email: trimmedEmail, password });
+        mode === 'claim-admin'
+          ? await api.claimAdmin({
+              name: name.trim(),
+              email: trimmedEmail,
+              password,
+              passcode: passcode.trim() || undefined,
+            })
+          : mode === 'register'
+            ? await api.register({ name: name.trim(), email: trimmedEmail, password })
+            : await api.login({ email: trimmedEmail, password });
       onSuccess(result.user, result.subscription);
     } catch (err) {
       if (err instanceof ApiError) {
@@ -131,11 +153,11 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
           </div>
 
           <div className="mt-8 pt-6 border-t border-slate-200 text-xs text-slate-500 flex flex-wrap items-center gap-2">
-            <span>Free tier starts at 100 replies/mo</span>
+            <span>Free tier: 100 replies/mo</span>
             <span aria-hidden="true">·</span>
-            <span>Pro $29/mo (2,500 replies)</span>
+            <span>Pro: 2,500 replies (Admin-approved free)</span>
             <span aria-hidden="true">·</span>
-            <span>Business $99/mo (15,000 replies)</span>
+            <span>Business: 15,000 replies (Admin-approved free)</span>
           </div>
         </div>
 
@@ -177,12 +199,18 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
 
             <div className="mt-6">
               <h2 className="font-display text-xl font-semibold text-slate-900">
-                {mode === 'login' ? 'Sign in to your workspace' : 'Start with a free WhatsApp bot'}
+                {mode === 'login'
+                  ? 'Sign in to your workspace'
+                  : mode === 'claim-admin'
+                    ? 'Claim initial administrator access'
+                    : 'Start with a free WhatsApp bot'}
               </h2>
               <p className="mt-1 text-sm text-slate-600">
                 {mode === 'login'
                   ? 'Manage connected WhatsApp numbers, bot rules, and monthly usage.'
-                  : 'New accounts automatically receive the Free tier (1 device, 100 replies/month).'}
+                  : mode === 'claim-admin'
+                    ? 'One-time setup to appoint the workspace administrator who approves Pro and Business tier requests.'
+                    : 'New accounts automatically receive the Free tier (1 device, 100 replies/month).'}
               </p>
             </div>
 
@@ -196,7 +224,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
             )}
 
             <form onSubmit={handleSubmit} noValidate className="mt-6 space-y-4">
-              {mode === 'register' && (
+              {(mode === 'register' || mode === 'claim-admin') && (
                 <div>
                   <label htmlFor="auth-name" className="block text-sm font-medium text-slate-700">
                     Full Name
@@ -241,11 +269,11 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                   autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={mode === 'register' ? '10+ chars, upper, lower, number, symbol' : 'Enter your password'}
+                  placeholder={mode !== 'login' ? '10+ chars, upper, lower, number, symbol' : 'Enter your password'}
                   className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                 />
 
-                {mode === 'register' && (
+                {mode !== 'login' && (
                   <div className="mt-2 space-y-1.5">
                     <div className="grid grid-cols-4 gap-1" aria-hidden="true">
                       {[0, 1, 2, 3].map((step) => (
@@ -270,6 +298,22 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                 )}
               </div>
 
+              {mode === 'claim-admin' && (
+                <div>
+                  <label htmlFor="auth-passcode" className="block text-sm font-medium text-slate-700">
+                    Bootstrap Passcode (optional)
+                  </label>
+                  <input
+                    id="auth-passcode"
+                    type="password"
+                    value={passcode}
+                    onChange={(e) => setPasscode(e.target.value)}
+                    placeholder="Only required if ADMIN_BOOTSTRAP_PASSCODE is set"
+                    className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+                  />
+                </div>
+              )}
+
               <button
                 type="submit"
                 disabled={submitting}
@@ -279,26 +323,53 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                   {submitting
                     ? mode === 'login'
                       ? 'Signing in...'
-                      : 'Creating workspace...'
+                      : mode === 'claim-admin'
+                        ? 'Provisioning admin...'
+                        : 'Creating workspace...'
                     : mode === 'login'
                       ? 'Sign In'
-                      : 'Create Free Account'}
+                      : mode === 'claim-admin'
+                        ? 'Create Administrator Account'
+                        : 'Create Free Account'}
                 </span>
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </button>
             </form>
 
             {mode === 'login' && (
-              <div className="mt-5 pt-5 border-t border-slate-200 flex items-center justify-between gap-4">
+              <div className="mt-5 pt-5 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
                 <span className="text-xs text-slate-500">
                   Want to inspect a pre-populated workspace?
                 </span>
+                <div className="flex items-center gap-4">
+                  {!adminConfigured && (
+                    <button
+                      type="button"
+                      onClick={() => switchMode('claim-admin')}
+                      className="text-xs font-semibold text-slate-700 hover:text-slate-900 underline underline-offset-2 whitespace-nowrap cursor-pointer"
+                    >
+                      First-Time Admin Setup
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={fillDemoCredentials}
+                    className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Fill Demo Account
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {mode === 'claim-admin' && (
+              <div className="mt-4 text-center">
                 <button
                   type="button"
-                  onClick={fillDemoCredentials}
-                  className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={() => switchMode('login')}
+                  className="text-xs font-medium text-slate-600 hover:text-slate-900 underline underline-offset-2 cursor-pointer"
                 >
-                  Fill Demo Account
+                  Back to Sign In
                 </button>
               </div>
             )}

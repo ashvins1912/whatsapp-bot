@@ -19,6 +19,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
 
   const [workflowJson, setWorkflowJson] = useState<string>('');
   const [copied, setCopied] = useState(false);
+  const [copiedCurl, setCopiedCurl] = useState(false);
 
   useEffect(() => {
     if (!selectedDeviceId && devices.length > 0) {
@@ -85,6 +86,25 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
     URL.revokeObjectURL(url);
   }
 
+  async function handleCopyCurl() {
+    const dev = devices.find((d) => d.id === selectedDeviceId);
+    const gowaId = dev?.gowa_device_id || 'your-gowa-device-id';
+    const cmd = [
+      `curl -X POST "${window.location.origin}/api/internal/n8n/authorize-and-reply" \\`,
+      `  -H "Content-Type: application/json" \\`,
+      `  -H "x-internal-secret: $INTERNAL_N8N_SECRET" \\`,
+      `  -H "x-idempotency-key: msg-$(date +%s)" \\`,
+      `  -d '${JSON.stringify({
+        gowa_device_id: gowaId,
+        sender_phone: senderPhone.trim() || '+14155550133',
+        message_text: messageText.trim() || 'pricing',
+      })}'`,
+    ].join('\n');
+    await navigator.clipboard.writeText(cmd);
+    setCopiedCurl(true);
+    window.setTimeout(() => setCopiedCurl(false), 2000);
+  }
+
   return (
     <div className="space-y-6">
       {/* Live n8n Webhook Simulator */}
@@ -98,9 +118,23 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
               Trigger an inbound GOWA webhook event to verify atomic quota consumption, keyword matching, and AI gating.
             </p>
           </div>
-          <span className="font-mono text-xs text-slate-500">
-            POST /api/internal/n8n/authorize-and-reply
-          </span>
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="font-mono text-xs text-slate-500 hidden md:inline">
+              POST /api/internal/n8n/authorize-and-reply
+            </span>
+            <button
+              type="button"
+              onClick={handleCopyCurl}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+            >
+              {copiedCurl ? (
+                <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>{copiedCurl ? 'Copied cURL' : 'Copy cURL'}</span>
+            </button>
+          </div>
         </div>
 
         <form onSubmit={handleTestWebhook} className="mt-5 grid grid-cols-1 md:grid-cols-12 gap-4 items-end">

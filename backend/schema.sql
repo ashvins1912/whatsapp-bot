@@ -4,12 +4,14 @@
 
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
--- 1. Users (Tenants)
+-- 1. Users (Tenants & Admins)
 CREATE TABLE IF NOT EXISTS users (
   id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   email                 VARCHAR(255) NOT NULL UNIQUE,
   password_hash         TEXT NOT NULL,
   name                  VARCHAR(120) NOT NULL,
+  role                  VARCHAR(16) NOT NULL DEFAULT 'USER'
+                          CHECK (role IN ('USER', 'ADMIN')),
   failed_login_attempts INTEGER NOT NULL DEFAULT 0,
   locked_until          TIMESTAMPTZ,
   created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -102,3 +104,30 @@ CREATE TABLE IF NOT EXISTS security_audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_security_audit_user_created
   ON security_audit_logs (user_id, created_at DESC);
+
+-- 7. Admin-Approved Plan Access Requests (Free Upgrades without Payment Gateway)
+CREATE TABLE IF NOT EXISTS plan_requests (
+  id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id        UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  requested_plan VARCHAR(20) NOT NULL CHECK (requested_plan IN ('PRO', 'BUSINESS')),
+  status         VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+                   CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
+  user_note      TEXT NOT NULL DEFAULT '',
+  admin_note     TEXT NOT NULL DEFAULT '',
+  reviewed_by    UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  reviewed_at    TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_plan_requests_status_created
+  ON plan_requests (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_plan_requests_user_created
+  ON plan_requests (user_id, created_at DESC);
+
+-- 8. Webhook Idempotency (Anti-Replay & Duplicate Retry Protection)
+CREATE TABLE IF NOT EXISTS webhook_idempotency (
+  idempotency_key VARCHAR(128) PRIMARY KEY,
+  gowa_device_id  VARCHAR(100) NOT NULL,
+  response_json   JSONB NOT NULL,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

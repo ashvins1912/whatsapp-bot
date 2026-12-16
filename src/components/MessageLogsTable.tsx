@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
-import { CheckCircle2, Search, ShieldAlert, XCircle } from 'lucide-react';
+import { CheckCircle2, Download, Search, ShieldAlert, XCircle } from 'lucide-react';
 import type { MessageLogEntry } from '../lib/api';
+import { buildLogsCsv } from '../lib/botTemplates';
 
 interface MessageLogsTableProps {
   logs: MessageLogEntry[];
@@ -71,6 +72,25 @@ export function MessageLogsTable({ logs, loading }: MessageLogsTableProps) {
               className="pl-9 pr-3 py-1.5 text-sm rounded-lg border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none w-52"
             />
           </div>
+
+          <button
+            type="button"
+            disabled={filteredLogs.length === 0}
+            onClick={() => {
+              const csv = buildLogsCsv(filteredLogs);
+              const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = 'relaywa-audit-logs.csv';
+              a.click();
+              URL.revokeObjectURL(url);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Export CSV</span>
+          </button>
         </div>
       </div>
 

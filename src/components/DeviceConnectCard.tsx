@@ -7,12 +7,18 @@ import {
   RefreshCw,
   Settings2,
   Smartphone,
+  Sparkles,
   Trash2,
   WifiOff,
   X,
 } from 'lucide-react';
 import { ApiError, api, type WhatsAppDevice } from '../lib/api';
 import { canAddDevice, type KeywordRule, type PlanCode } from '../lib/quotaRules';
+import {
+  BOT_PRESET_TEMPLATES,
+  simulateBotDryRun,
+  type BotPresetTemplate,
+} from '../lib/botTemplates';
 
 interface DeviceConnectCardProps {
   devices: WhatsAppDevice[];
@@ -57,6 +63,7 @@ export function DeviceConnectCard({
   const [savingConfig, setSavingConfig] = useState(false);
   const [configError, setConfigError] = useState<string | null>(null);
   const [configSuccess, setConfigSuccess] = useState<string | null>(null);
+  const [dryRunMessage, setDryRunMessage] = useState('Can you send pricing?');
 
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
@@ -191,6 +198,24 @@ export function DeviceConnectCard({
 
   function handleRemoveKeywordRule(ruleId: string) {
     setKeywordRules((prev) => prev.filter((r) => r.id !== ruleId));
+  }
+
+  function handleApplyPreset(preset: BotPresetTemplate) {
+    setKeywordRules(
+      preset.keyword_rules.map((r, idx) => ({
+        ...r,
+        id: `${preset.id}-${idx}-${Date.now()}`,
+      }))
+    );
+    if (aiEnabled) {
+      setWelcomeMessage(preset.welcome_message);
+      setSystemPrompt(preset.system_prompt);
+    }
+    setConfigError(null);
+    setConfigSuccess(`Loaded "${preset.name}" template. Review and save to activate.`);
+    if (preset.keyword_rules[0]) {
+      setDryRunMessage(preset.keyword_rules[0].trigger);
+    }
   }
 
   async function handleSaveConfig(e: FormEvent) {
@@ -593,6 +618,32 @@ export function DeviceConnectCard({
                 </button>
               </div>
 
+              {/* 1-Click Bot Rule Presets */}
+              <div className="pb-5 border-b border-slate-200">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                    <Sparkles className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                    <span>Quick-Start Bot Presets</span>
+                  </div>
+                  <span className="text-xs text-slate-500">1-click setup</span>
+                </div>
+                <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {BOT_PRESET_TEMPLATES.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => handleApplyPreset(preset)}
+                      className="text-left rounded-lg border border-slate-200 bg-slate-50 p-2.5 hover:border-emerald-600 hover:bg-emerald-50/40 transition-colors cursor-pointer"
+                    >
+                      <div className="text-xs font-semibold text-slate-900">{preset.name}</div>
+                      <div className="mt-0.5 text-[11px] text-slate-600 leading-snug">
+                        {preset.keyword_rules.length} keyword rules
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               {/* Keyword Auto-Reply Rules */}
               <div>
                 <div className="flex items-center justify-between">
@@ -743,6 +794,61 @@ export function DeviceConnectCard({
                   }
                   className="mt-2 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed focus:border-emerald-600 focus:outline-none"
                 />
+              </div>
+
+              {/* Interactive Dry-Run Previewer (Zero Quota Consumed) */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="dry-run-input" className="text-xs font-semibold text-slate-900">
+                    Dry-Run Rule Previewer (Zero Quota Used)
+                  </label>
+                  <span className="font-mono text-[11px] text-slate-500">
+                    Client-side test
+                  </span>
+                </div>
+                <input
+                  id="dry-run-input"
+                  type="text"
+                  value={dryRunMessage}
+                  onChange={(e) => setDryRunMessage(e.target.value)}
+                  placeholder="Type a sample customer WhatsApp message..."
+                  className="block w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                />
+                {(() => {
+                  const preview = simulateBotDryRun(
+                    dryRunMessage,
+                    keywordRules,
+                    aiEnabled,
+                    systemPrompt,
+                    welcomeMessage
+                  );
+                  return (
+                    <div className="rounded-lg border border-slate-200 bg-white p-3 text-xs space-y-1">
+                      <div className="flex items-center justify-between text-slate-500">
+                        <span>
+                          Route:{' '}
+                          <strong className="font-mono text-slate-900">
+                            {preview.route === 'keyword'
+                              ? `Keyword ("${preview.matchedTrigger}")`
+                              : preview.route === 'ai_agent'
+                                ? 'AI Agent'
+                                : preview.route === 'welcome'
+                                  ? 'Welcome Fallback'
+                                  : 'No Match (Skipped)'}
+                          </strong>
+                        </span>
+                        <span
+                          className={`font-semibold ${
+                            preview.wouldSend ? 'text-emerald-700' : 'text-slate-500'
+                          }`}
+                        >
+                          {preview.wouldSend ? 'Would reply (1 quota)' : '0 quota consumed'}
+                        </span>
+                      </div>
+                      <p className="text-slate-800">{preview.replyText}</p>
+                    </div>
+                  );
+                })()}
               </div>
 
               <div className="pt-4 border-t border-slate-200 flex items-center justify-end gap-3">

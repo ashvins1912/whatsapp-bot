@@ -78,7 +78,7 @@ async function callGowa(path, options = {}) {
   return json;
 }
 
-function authMiddleware(req, res, next) {
+async function authMiddleware(req, res, next) {
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (!token) {
@@ -86,11 +86,22 @@ function authMiddleware(req, res, next) {
   }
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
-    req.user = { id: decoded.sub, email: decoded.email };
+    const userRes = await pool.query('SELECT id, email, role FROM users WHERE id = $1 LIMIT 1', [decoded.sub]);
+    if (userRes.rowCount === 0) {
+      return res.status(401).json({ error: 'User not found' });
+    }
+    req.user = { id: userRes.rows[0].id, email: userRes.rows[0].email, role: userRes.rows[0].role };
     return next();
   } catch {
     return res.status(401).json({ error: 'Invalid or expired token' });
   }
+}
+
+function adminMiddleware(req, res, next) {
+  if (!req.user || req.user.role !== 'ADMIN') {
+    return res.status(403).json({ error: 'Administrator privileges required' });
+  }
+  return next();
 }
 
 function internalSecretMiddleware(req, res, next) {
@@ -250,9 +261,14 @@ app.post('/api/subscription/upgrade', authMiddleware, async (req, res) => {
   if (!plan) {
     return res.status(400).json({ error: 'Invalid plan_code. Must be FREE, PRO, or BUSINESS.' });
   }
+  if (planCode !== 'FREE') {
+    return res.status(403).json({
+      error: 'Pro and Business plans require Administrator approval. Submit a free access request.',
+      code: 'ADMIN_APPROVAL_REQUIRED',
+    });
+  }
 
   try {
-    // Check if downgrading below current active devices count
     const countRes = await pool.query(
       'SELECT COUNT(*)::int AS device_count FROM whatsapp_devices WHERE user_id = $1',
       [req.user.id]
@@ -265,29 +281,100 @@ app.post('/api/subscription/upgrade', authMiddleware, async (req, res) => {
 
     const updated = await pool.query(
       `UPDATE subscriptions
-       SET plan_code = $2,
-           status = 'ACTIVE',
-           max_devices = $3,
-           monthly_message_limit = $4,
-           ai_enabled = $5,
-           updated_at = NOW()
+       SET plan_code = 'FREE', status = 'ACTIVE', max_devices = $2,
+           monthly_message_limit = $3, ai_enabled = $4, updated_at = NOW()
        WHERE user_id = $1
        RETURNING *`,
-      [req.user.id, plan.plan_code, plan.max_devices, plan.monthly_message_limit, plan.ai_enabled]
+      [req.user.id, plan.max_devices, plan.monthly_message_limit, plan.ai_enabled]
     );
 
-    return res.json({
-      subscription: updated.rows[0],
-      checkout: {
-        provider: 'simulated_checkout',
-        status: 'completed',
-        plan_code: plan.plan_code,
-        amount_usd: plan.price_monthly,
-      },
-    });
+    return res.json({ subscription: updated.rows[0] });
   } catch (err) {
-    console.error('Upgrade error:', err);
+    console.error('Switch to FREE error:', err);
     return res.status(500).json({ error: 'Failed to update subscription plan' });
+  }
+});
+
+app.post('/api/subscription/request-upgrade', authMiddleware, async (req, res) => {
+  const requestedPlan = String(req.body?.requested_plan || '').toUpperCase();
+  const userNote = String(req.body?.user_note || '').trim().slice(0, 500);
+  if (requestedPlan !== 'PRO' && requestedPlan !== 'BUSINESS') {
+    return res.status(400).json({ error: 'requested_plan must be PRO or BUSINESS' });
+  }
+  if (userNote.length < 3) {
+    return res.status(400).json({ error: 'Please include a short note describing your use case.' });
+  }
+
+  try {
+    const pending = await pool.query(
+      "SELECT id FROM plan_requests WHERE user_id = $1 AND status = 'PENDING' LIMIT 1",
+      [req.user.id]
+    );
+    if (pending.rowCount > 0) {
+      return res.status(409).json({ error: 'A pending access request already exists' });
+    }
+    const inserted = await pool.query(
+      `INSERT INTO plan_requests (user_id, requested_plan, status, user_note)
+       VALUES ($1, $2, 'PENDING', $3)
+       RETURNING *`,
+      [req.user.id, requestedPlan, userNote]
+    );
+    return res.status(201).json({ request: inserted.rows[0] });
+  } catch (err) {
+    console.error('Request upgrade error:', err);
+    return res.status(500).json({ error: 'Failed to submit plan access request' });
+  }
+});
+
+app.get('/api/admin/requests', authMiddleware, adminMiddleware, async (_req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT pr.*, u.email AS user_email, u.name AS user_name
+       FROM plan_requests pr
+       JOIN users u ON u.id = pr.user_id
+       ORDER BY CASE WHEN pr.status = 'PENDING' THEN 0 ELSE 1 END, pr.created_at DESC
+       LIMIT 100`
+    );
+    return res.json({ requests: result.rows });
+  } catch (err) {
+    console.error('Admin list requests error:', err);
+    return res.status(500).json({ error: 'Failed to list plan requests' });
+  }
+});
+
+app.post('/api/admin/requests/:requestId/approve', authMiddleware, adminMiddleware, async (req, res) => {
+  const adminNote = String(req.body?.admin_note || 'Approved for free access').trim().slice(0, 500);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const reqRes = await client.query(
+      "SELECT * FROM plan_requests WHERE id = $1 AND status = 'PENDING' FOR UPDATE",
+      [req.params.requestId]
+    );
+    if (reqRes.rowCount === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Pending request not found' });
+    }
+    const pr = reqRes.rows[0];
+    const plan = PLAN_CATALOG[pr.requested_plan];
+    const updReq = await client.query(
+      `UPDATE plan_requests SET status = 'APPROVED', admin_note = $2, reviewed_by = $3, reviewed_at = NOW()
+       WHERE id = $1 RETURNING *`,
+      [pr.id, adminNote, req.user.id]
+    );
+    await client.query(
+      `UPDATE subscriptions SET plan_code = $2, status = 'ACTIVE', max_devices = $3,
+       monthly_message_limit = $4, ai_enabled = $5, updated_at = NOW() WHERE user_id = $1`,
+      [pr.user_id, plan.plan_code, plan.max_devices, plan.monthly_message_limit, plan.ai_enabled]
+    );
+    await client.query('COMMIT');
+    return res.json({ request: updReq.rows[0] });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('Admin approve error:', err);
+    return res.status(500).json({ error: 'Failed to approve request' });
+  } finally {
+    client.release();
   }
 });
 

@@ -5,12 +5,15 @@ import { DatabaseSync } from 'node:sqlite';
 import pg from 'pg';
 import {
   PLAN_DEFINITIONS,
+  matchKeywordRule,
   type DeviceConnectionStatus,
   type KeywordRule,
   type MessageDirection,
   type MessageStatus,
   type PlanCode,
+  type PlanRequestStatus,
   type SubscriptionStatus,
+  type UserRole,
 } from '../src/lib/quotaRules';
 import { shouldUseDbSsl } from '../src/lib/securityRules';
 import {
@@ -27,6 +30,7 @@ export interface UserRecord {
   id: string;
   email: string;
   name: string;
+  role: UserRole;
   password_hash: string;
   failed_login_attempts: number;
   locked_until: string | null;
@@ -94,9 +98,33 @@ export interface SecurityAuditRecord {
   created_at: string;
 }
 
+export interface PlanRequestRecord {
+  id: string;
+  user_id: string;
+  user_email?: string;
+  user_name?: string;
+  current_plan?: PlanCode;
+  messages_used_this_cycle?: number;
+  monthly_message_limit?: number;
+  device_count?: number;
+  requested_plan: 'PRO' | 'BUSINESS';
+  status: PlanRequestStatus;
+  user_note: string;
+  admin_note: string;
+  reviewed_by: string | null;
+  created_at: string;
+  reviewed_at: string | null;
+}
+
 export interface QuotaConsumeResult {
   allowed: boolean;
-  reason?: 'DEVICE_NOT_FOUND' | 'BOT_INACTIVE' | 'SUBSCRIPTION_INACTIVE' | 'QUOTA_EXCEEDED';
+  reason?:
+    | 'DEVICE_NOT_FOUND'
+    | 'BOT_INACTIVE'
+    | 'SUBSCRIPTION_INACTIVE'
+    | 'QUOTA_EXCEEDED'
+    | 'NO_MATCHING_RULE';
+  deduplicated?: boolean;
   user_id?: string;
   device_id?: string;
   plan_code?: PlanCode;
@@ -104,6 +132,7 @@ export interface QuotaConsumeResult {
   welcome_message?: string;
   system_prompt?: string;
   keyword_rules?: KeywordRule[];
+  matched_rule?: KeywordRule | null;
   remaining_quota?: number;
   monthly_message_limit?: number;
   messages_used_this_cycle?: number;
@@ -228,6 +257,7 @@ export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; s
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
       name TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'USER',
       failed_login_attempts INTEGER NOT NULL DEFAULT 0,
       locked_until TEXT,
       created_at TEXT NOT NULL
@@ -292,11 +322,33 @@ export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; s
       detail TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS plan_requests (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      requested_plan TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      user_note TEXT NOT NULL DEFAULT '',
+      admin_note TEXT NOT NULL DEFAULT '',
+      reviewed_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      reviewed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS webhook_idempotency (
+      idempotency_key TEXT PRIMARY KEY,
+      gowa_device_id TEXT NOT NULL,
+      response_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
   `);
 
   // Safe migration for pre-existing local SQLite databases
   const userCols = sqliteDb.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
   const colNames = new Set(userCols.map((c) => c.name));
+  if (!colNames.has('role')) {
+    sqliteDb.exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'USER';");
+  }
   if (!colNames.has('failed_login_attempts')) {
     sqliteDb.exec('ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0;');
   }
@@ -463,7 +515,7 @@ async function seedDemoDataSqlite(db: DatabaseSync): Promise<void> {
 export async function findUserByEmail(email: string): Promise<UserRecord | null> {
   if (pgPool) {
     const res = await pgPool.query(
-      'SELECT id, email, name, password_hash, failed_login_attempts, locked_until, created_at FROM users WHERE email = $1 LIMIT 1',
+      'SELECT id, email, name, role, password_hash, failed_login_attempts, locked_until, created_at FROM users WHERE email = $1 LIMIT 1',
       [email]
     );
     if (res.rowCount === 0) return null;
@@ -472,6 +524,7 @@ export async function findUserByEmail(email: string): Promise<UserRecord | null>
       id: String(r.id),
       email: String(r.email),
       name: String(r.name),
+      role: (r.role === 'ADMIN' ? 'ADMIN' : 'USER') as UserRole,
       password_hash: String(r.password_hash),
       failed_login_attempts: Number(r.failed_login_attempts || 0),
       locked_until: r.locked_until ? new Date(String(r.locked_until)).toISOString() : null,
@@ -480,7 +533,7 @@ export async function findUserByEmail(email: string): Promise<UserRecord | null>
   }
   const row = sqliteDb!
     .prepare(
-      'SELECT id, email, name, password_hash, failed_login_attempts, locked_until, created_at FROM users WHERE email = ? LIMIT 1'
+      'SELECT id, email, name, role, password_hash, failed_login_attempts, locked_until, created_at FROM users WHERE email = ? LIMIT 1'
     )
     .get(email) as Record<string, unknown> | undefined;
   if (!row) return null;
@@ -488,6 +541,7 @@ export async function findUserByEmail(email: string): Promise<UserRecord | null>
     id: String(row.id),
     email: String(row.email),
     name: String(row.name),
+    role: (row.role === 'ADMIN' ? 'ADMIN' : 'USER') as UserRole,
     password_hash: String(row.password_hash),
     failed_login_attempts: Number(row.failed_login_attempts || 0),
     locked_until: row.locked_until ? String(row.locked_until) : null,
@@ -500,7 +554,7 @@ export async function findUserById(
 ): Promise<Omit<UserRecord, 'password_hash' | 'failed_login_attempts' | 'locked_until'> | null> {
   if (pgPool) {
     const res = await pgPool.query(
-      'SELECT id, email, name, created_at FROM users WHERE id = $1 LIMIT 1',
+      'SELECT id, email, name, role, created_at FROM users WHERE id = $1 LIMIT 1',
       [userId]
     );
     if (res.rowCount === 0) return null;
@@ -509,13 +563,21 @@ export async function findUserById(
       id: String(r.id),
       email: String(r.email),
       name: String(r.name),
+      role: (r.role === 'ADMIN' ? 'ADMIN' : 'USER') as UserRole,
       created_at: new Date(String(r.created_at)).toISOString(),
     };
   }
   const row = sqliteDb!
-    .prepare('SELECT id, email, name, created_at FROM users WHERE id = ? LIMIT 1')
-    .get(userId) as { id: string; email: string; name: string; created_at: string } | undefined;
-  return row || null;
+    .prepare('SELECT id, email, name, role, created_at FROM users WHERE id = ? LIMIT 1')
+    .get(userId) as { id: string; email: string; name: string; role: string; created_at: string } | undefined;
+  if (!row) return null;
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name,
+    role: row.role === 'ADMIN' ? 'ADMIN' : 'USER',
+    created_at: row.created_at,
+  };
 }
 
 export async function recordFailedLoginAttempt(
@@ -593,12 +655,13 @@ export async function resetLoginAttempts(userId: string, upgradedHash?: string):
 export async function createUserWithFreeSubscription(
   email: string,
   passwordHash: string,
-  name: string
+  name: string,
+  role: UserRole = 'USER'
 ): Promise<{
   user: Omit<UserRecord, 'password_hash' | 'failed_login_attempts' | 'locked_until'>;
   subscription: SubscriptionRecord;
 }> {
-  const free = PLAN_DEFINITIONS.FREE;
+  const initialPlan = role === 'ADMIN' ? PLAN_DEFINITIONS.BUSINESS : PLAN_DEFINITIONS.FREE;
   const now = new Date().toISOString();
   const resetAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
 
@@ -607,17 +670,24 @@ export async function createUserWithFreeSubscription(
     try {
       await client.query('BEGIN');
       const userRes = await client.query(
-        `INSERT INTO users (email, password_hash, name)
-         VALUES ($1, $2, $3)
-         RETURNING id, email, name, created_at`,
-        [email, passwordHash, name]
+        `INSERT INTO users (email, password_hash, name, role)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id, email, name, role, created_at`,
+        [email, passwordHash, name, role]
       );
       const u = userRes.rows[0];
       const subRes = await client.query(
         `INSERT INTO subscriptions (user_id, plan_code, status, max_devices, monthly_message_limit, messages_used_this_cycle, cycle_reset_at, ai_enabled)
-         VALUES ($1, 'FREE', 'ACTIVE', $2, $3, 0, $4, false)
+         VALUES ($1, $2, 'ACTIVE', $3, $4, 0, $5, $6)
          RETURNING *`,
-        [u.id, free.max_devices, free.monthly_message_limit, resetAt]
+        [
+          u.id,
+          initialPlan.plan_code,
+          initialPlan.max_devices,
+          initialPlan.monthly_message_limit,
+          resetAt,
+          initialPlan.ai_enabled,
+        ]
       );
       await client.query('COMMIT');
       return {
@@ -625,6 +695,7 @@ export async function createUserWithFreeSubscription(
           id: String(u.id),
           email: String(u.email),
           name: String(u.name),
+          role: (u.role === 'ADMIN' ? 'ADMIN' : 'USER') as UserRole,
           created_at: new Date(String(u.created_at)).toISOString(),
         },
         subscription: mapPgSubscription(subRes.rows[0]),
@@ -644,13 +715,22 @@ export async function createUserWithFreeSubscription(
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare(
-      `INSERT INTO users (id, email, password_hash, name, failed_login_attempts, locked_until, created_at) VALUES (?, ?, ?, ?, 0, NULL, ?)`
-    ).run(userId, email, passwordHash, name, now);
+      `INSERT INTO users (id, email, password_hash, name, role, failed_login_attempts, locked_until, created_at) VALUES (?, ?, ?, ?, ?, 0, NULL, ?)`
+    ).run(userId, email, passwordHash, name, role, now);
 
     db.prepare(
       `INSERT INTO subscriptions (id, user_id, plan_code, status, max_devices, monthly_message_limit, messages_used_this_cycle, cycle_reset_at, ai_enabled, updated_at)
-       VALUES (?, ?, 'FREE', 'ACTIVE', ?, ?, 0, ?, 0, ?)`
-    ).run(subId, userId, free.max_devices, free.monthly_message_limit, resetAt, now);
+       VALUES (?, ?, ?, 'ACTIVE', ?, ?, 0, ?, ?, ?)`
+    ).run(
+      subId,
+      userId,
+      initialPlan.plan_code,
+      initialPlan.max_devices,
+      initialPlan.monthly_message_limit,
+      resetAt,
+      initialPlan.ai_enabled ? 1 : 0,
+      now
+    );
 
     db.exec('COMMIT');
   } catch (err) {
@@ -660,9 +740,367 @@ export async function createUserWithFreeSubscription(
 
   const sub = await getSubscriptionByUserId(userId);
   return {
-    user: { id: userId, email, name, created_at: now },
+    user: { id: userId, email, name, role, created_at: now },
     subscription: sub!,
   };
+}
+
+export async function hasAnyAdmin(): Promise<boolean> {
+  if (pgPool) {
+    const res = await pgPool.query("SELECT 1 FROM users WHERE role = 'ADMIN' LIMIT 1");
+    return (res.rowCount || 0) > 0;
+  }
+  const row = sqliteDb!.prepare("SELECT 1 AS found FROM users WHERE role = 'ADMIN' LIMIT 1").get();
+  return Boolean(row);
+}
+
+export async function createPlanRequest(
+  userId: string,
+  requestedPlan: 'PRO' | 'BUSINESS',
+  userNote: string
+): Promise<PlanRequestRecord> {
+  const now = new Date().toISOString();
+  if (pgPool) {
+    const existing = await pgPool.query(
+      "SELECT id FROM plan_requests WHERE user_id = $1 AND status = 'PENDING' LIMIT 1",
+      [userId]
+    );
+    if ((existing.rowCount || 0) > 0) {
+      throw new Error('PENDING_REQUEST_EXISTS');
+    }
+    const res = await pgPool.query(
+      `INSERT INTO plan_requests (user_id, requested_plan, status, user_note)
+       VALUES ($1, $2, 'PENDING', $3)
+       RETURNING *`,
+      [userId, requestedPlan, userNote.slice(0, 500)]
+    );
+    const r = res.rows[0];
+    return {
+      id: String(r.id),
+      user_id: String(r.user_id),
+      requested_plan: r.requested_plan as 'PRO' | 'BUSINESS',
+      status: r.status as PlanRequestStatus,
+      user_note: String(r.user_note || ''),
+      admin_note: String(r.admin_note || ''),
+      reviewed_by: r.reviewed_by ? String(r.reviewed_by) : null,
+      created_at: new Date(String(r.created_at)).toISOString(),
+      reviewed_at: r.reviewed_at ? new Date(String(r.reviewed_at)).toISOString() : null,
+    };
+  }
+
+  const existing = sqliteDb!
+    .prepare("SELECT id FROM plan_requests WHERE user_id = ? AND status = 'PENDING' LIMIT 1")
+    .get(userId);
+  if (existing) {
+    throw new Error('PENDING_REQUEST_EXISTS');
+  }
+
+  const id = crypto.randomUUID();
+  sqliteDb!
+    .prepare(
+      `INSERT INTO plan_requests (id, user_id, requested_plan, status, user_note, admin_note, reviewed_by, created_at, reviewed_at)
+       VALUES (?, ?, ?, 'PENDING', ?, '', NULL, ?, NULL)`
+    )
+    .run(id, userId, requestedPlan, userNote.slice(0, 500), now);
+
+  return {
+    id,
+    user_id: userId,
+    requested_plan: requestedPlan,
+    status: 'PENDING',
+    user_note: userNote.slice(0, 500),
+    admin_note: '',
+    reviewed_by: null,
+    created_at: now,
+    reviewed_at: null,
+  };
+}
+
+export async function listUserPlanRequests(userId: string): Promise<PlanRequestRecord[]> {
+  if (pgPool) {
+    const res = await pgPool.query(
+      'SELECT * FROM plan_requests WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20',
+      [userId]
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      user_id: String(r.user_id),
+      requested_plan: r.requested_plan as 'PRO' | 'BUSINESS',
+      status: r.status as PlanRequestStatus,
+      user_note: String(r.user_note || ''),
+      admin_note: String(r.admin_note || ''),
+      reviewed_by: r.reviewed_by ? String(r.reviewed_by) : null,
+      created_at: new Date(String(r.created_at)).toISOString(),
+      reviewed_at: r.reviewed_at ? new Date(String(r.reviewed_at)).toISOString() : null,
+    }));
+  }
+
+  const rows = sqliteDb!
+    .prepare('SELECT * FROM plan_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 20')
+    .all(userId) as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: String(r.id),
+    user_id: String(r.user_id),
+    requested_plan: r.requested_plan as 'PRO' | 'BUSINESS',
+    status: r.status as PlanRequestStatus,
+    user_note: String(r.user_note || ''),
+    admin_note: String(r.admin_note || ''),
+    reviewed_by: r.reviewed_by ? String(r.reviewed_by) : null,
+    created_at: String(r.created_at),
+    reviewed_at: r.reviewed_at ? String(r.reviewed_at) : null,
+  }));
+}
+
+export async function cancelPlanRequest(requestId: string, userId: string): Promise<boolean> {
+  if (pgPool) {
+    const res = await pgPool.query(
+      "DELETE FROM plan_requests WHERE id = $1 AND user_id = $2 AND status = 'PENDING'",
+      [requestId, userId]
+    );
+    return (res.rowCount || 0) > 0;
+  }
+  const info = sqliteDb!
+    .prepare("DELETE FROM plan_requests WHERE id = ? AND user_id = ? AND status = 'PENDING'")
+    .run(requestId, userId);
+  return Number(info.changes || 0) > 0;
+}
+
+export async function listAllPlanRequestsForAdmin(): Promise<PlanRequestRecord[]> {
+  if (pgPool) {
+    const res = await pgPool.query(
+      `SELECT pr.*, u.email AS user_email, u.name AS user_name,
+              s.plan_code AS current_plan, s.messages_used_this_cycle, s.monthly_message_limit,
+              (SELECT COUNT(*)::int FROM whatsapp_devices d WHERE d.user_id = u.id) AS device_count
+       FROM plan_requests pr
+       JOIN users u ON u.id = pr.user_id
+       LEFT JOIN subscriptions s ON s.user_id = u.id
+       ORDER BY CASE WHEN pr.status = 'PENDING' THEN 0 ELSE 1 END, pr.created_at DESC
+       LIMIT 100`
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      user_id: String(r.user_id),
+      user_email: String(r.user_email),
+      user_name: String(r.user_name),
+      current_plan: (r.current_plan || 'FREE') as PlanCode,
+      messages_used_this_cycle: Number(r.messages_used_this_cycle || 0),
+      monthly_message_limit: Number(r.monthly_message_limit || 100),
+      device_count: Number(r.device_count || 0),
+      requested_plan: r.requested_plan as 'PRO' | 'BUSINESS',
+      status: r.status as PlanRequestStatus,
+      user_note: String(r.user_note || ''),
+      admin_note: String(r.admin_note || ''),
+      reviewed_by: r.reviewed_by ? String(r.reviewed_by) : null,
+      created_at: new Date(String(r.created_at)).toISOString(),
+      reviewed_at: r.reviewed_at ? new Date(String(r.reviewed_at)).toISOString() : null,
+    }));
+  }
+
+  const rows = sqliteDb!
+    .prepare(
+      `SELECT pr.*, u.email AS user_email, u.name AS user_name,
+              s.plan_code AS current_plan, s.messages_used_this_cycle, s.monthly_message_limit,
+              (SELECT COUNT(*) FROM whatsapp_devices d WHERE d.user_id = u.id) AS device_count
+       FROM plan_requests pr
+       JOIN users u ON u.id = pr.user_id
+       LEFT JOIN subscriptions s ON s.user_id = u.id
+       ORDER BY CASE WHEN pr.status = 'PENDING' THEN 0 ELSE 1 END, pr.created_at DESC
+       LIMIT 100`
+    )
+    .all() as Record<string, unknown>[];
+
+  return rows.map((r) => ({
+    id: String(r.id),
+    user_id: String(r.user_id),
+    user_email: String(r.user_email),
+    user_name: String(r.user_name),
+    current_plan: (r.current_plan || 'FREE') as PlanCode,
+    messages_used_this_cycle: Number(r.messages_used_this_cycle || 0),
+    monthly_message_limit: Number(r.monthly_message_limit || 100),
+    device_count: Number(r.device_count || 0),
+    requested_plan: r.requested_plan as 'PRO' | 'BUSINESS',
+    status: r.status as PlanRequestStatus,
+    user_note: String(r.user_note || ''),
+    admin_note: String(r.admin_note || ''),
+    reviewed_by: r.reviewed_by ? String(r.reviewed_by) : null,
+    created_at: String(r.created_at),
+    reviewed_at: r.reviewed_at ? String(r.reviewed_at) : null,
+  }));
+}
+
+export async function reviewPlanRequest(params: {
+  requestId: string;
+  adminUserId: string;
+  decision: 'APPROVED' | 'REJECTED';
+  adminNote: string;
+}): Promise<PlanRequestRecord | null> {
+  const now = new Date().toISOString();
+
+  if (pgPool) {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      const reqRes = await client.query(
+        "SELECT * FROM plan_requests WHERE id = $1 AND status = 'PENDING' FOR UPDATE",
+        [params.requestId]
+      );
+      if (reqRes.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      const pr = reqRes.rows[0];
+      const updRes = await client.query(
+        `UPDATE plan_requests
+         SET status = $2, admin_note = $3, reviewed_by = $4, reviewed_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [params.requestId, params.decision, params.adminNote.slice(0, 500), params.adminUserId]
+      );
+
+      if (params.decision === 'APPROVED') {
+        const plan = PLAN_DEFINITIONS[pr.requested_plan as 'PRO' | 'BUSINESS'];
+        await client.query(
+          `UPDATE subscriptions
+           SET plan_code = $2, status = 'ACTIVE', max_devices = $3,
+               monthly_message_limit = $4, ai_enabled = $5, updated_at = NOW()
+           WHERE user_id = $1`,
+          [pr.user_id, plan.plan_code, plan.max_devices, plan.monthly_message_limit, plan.ai_enabled]
+        );
+      }
+
+      await client.query('COMMIT');
+      const r = updRes.rows[0];
+      return {
+        id: String(r.id),
+        user_id: String(r.user_id),
+        requested_plan: r.requested_plan as 'PRO' | 'BUSINESS',
+        status: r.status as PlanRequestStatus,
+        user_note: String(r.user_note || ''),
+        admin_note: String(r.admin_note || ''),
+        reviewed_by: r.reviewed_by ? String(r.reviewed_by) : null,
+        created_at: new Date(String(r.created_at)).toISOString(),
+        reviewed_at: r.reviewed_at ? new Date(String(r.reviewed_at)).toISOString() : null,
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  const db = sqliteDb!;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const pr = db
+      .prepare("SELECT * FROM plan_requests WHERE id = ? AND status = 'PENDING' LIMIT 1")
+      .get(params.requestId) as Record<string, unknown> | undefined;
+    if (!pr) {
+      db.exec('ROLLBACK');
+      return null;
+    }
+
+    db.prepare(
+      `UPDATE plan_requests SET status = ?, admin_note = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?`
+    ).run(params.decision, params.adminNote.slice(0, 500), params.adminUserId, now, params.requestId);
+
+    if (params.decision === 'APPROVED') {
+      const plan = PLAN_DEFINITIONS[pr.requested_plan as 'PRO' | 'BUSINESS'];
+      db.prepare(
+        `UPDATE subscriptions
+         SET plan_code = ?, status = 'ACTIVE', max_devices = ?,
+             monthly_message_limit = ?, ai_enabled = ?, updated_at = ?
+         WHERE user_id = ?`
+      ).run(
+        plan.plan_code,
+        plan.max_devices,
+        plan.monthly_message_limit,
+        plan.ai_enabled ? 1 : 0,
+        now,
+        String(pr.user_id)
+      );
+    }
+
+    db.exec('COMMIT');
+    return {
+      id: String(pr.id),
+      user_id: String(pr.user_id),
+      requested_plan: pr.requested_plan as 'PRO' | 'BUSINESS',
+      status: params.decision,
+      user_note: String(pr.user_note || ''),
+      admin_note: params.adminNote.slice(0, 500),
+      reviewed_by: params.adminUserId,
+      created_at: String(pr.created_at),
+      reviewed_at: now,
+    };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export async function listAllTenantsForAdmin(): Promise<
+  Array<{
+    id: string;
+    name: string;
+    email: string;
+    role: UserRole;
+    plan_code: PlanCode;
+    messages_used: number;
+    monthly_limit: number;
+    device_count: number;
+    max_devices: number;
+    created_at: string;
+  }>
+> {
+  if (pgPool) {
+    const res = await pgPool.query(
+      `SELECT u.id, u.name, u.email, u.role, u.created_at,
+              s.plan_code, s.messages_used_this_cycle, s.monthly_message_limit, s.max_devices,
+              (SELECT COUNT(*)::int FROM whatsapp_devices d WHERE d.user_id = u.id) AS device_count
+       FROM users u
+       LEFT JOIN subscriptions s ON s.user_id = u.id
+       ORDER BY u.created_at DESC
+       LIMIT 100`
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      email: String(r.email),
+      role: (r.role === 'ADMIN' ? 'ADMIN' : 'USER') as UserRole,
+      plan_code: (r.plan_code || 'FREE') as PlanCode,
+      messages_used: Number(r.messages_used_this_cycle || 0),
+      monthly_limit: Number(r.monthly_message_limit || 100),
+      device_count: Number(r.device_count || 0),
+      max_devices: Number(r.max_devices || 1),
+      created_at: new Date(String(r.created_at)).toISOString(),
+    }));
+  }
+
+  const rows = sqliteDb!
+    .prepare(
+      `SELECT u.id, u.name, u.email, u.role, u.created_at,
+              s.plan_code, s.messages_used_this_cycle, s.monthly_message_limit, s.max_devices,
+              (SELECT COUNT(*) FROM whatsapp_devices d WHERE d.user_id = u.id) AS device_count
+       FROM users u
+       LEFT JOIN subscriptions s ON s.user_id = u.id
+       ORDER BY u.created_at DESC
+       LIMIT 100`
+    )
+    .all() as Record<string, unknown>[];
+
+  return rows.map((r) => ({
+    id: String(r.id),
+    name: String(r.name),
+    email: String(r.email),
+    role: (r.role === 'ADMIN' ? 'ADMIN' : 'USER') as UserRole,
+    plan_code: (r.plan_code || 'FREE') as PlanCode,
+    messages_used: Number(r.messages_used_this_cycle || 0),
+    monthly_limit: Number(r.monthly_message_limit || 100),
+    device_count: Number(r.device_count || 0),
+    max_devices: Number(r.max_devices || 1),
+    created_at: String(r.created_at),
+  }));
 }
 
 // ============================================================================
@@ -1327,12 +1765,27 @@ export async function listMessageLogs(userId: string, limit = 100): Promise<Mess
 export async function consumeMessageQuota(
   gowaDeviceId: string,
   senderPhone: string,
-  messagePreview = ''
+  messagePreview = '',
+  idempotencyKey?: string
 ): Promise<QuotaConsumeResult> {
+  const cleanIdem = idempotencyKey ? idempotencyKey.trim().slice(0, 128) : '';
+
   if (pgPool) {
     const client = await pgPool.connect();
     try {
       await client.query('BEGIN');
+
+      if (cleanIdem) {
+        const cached = await client.query(
+          'SELECT response_json FROM webhook_idempotency WHERE idempotency_key = $1 LIMIT 1',
+          [cleanIdem]
+        );
+        if ((cached.rowCount || 0) > 0) {
+          await client.query('COMMIT');
+          return { ...(cached.rows[0].response_json as QuotaConsumeResult), deduplicated: true };
+        }
+      }
+
       const lookupRes = await client.query(
         `SELECT
            d.id AS device_id, d.user_id, d.bot_active, d.welcome_message, d.system_prompt, d.keyword_rules,
@@ -1354,6 +1807,24 @@ export async function consumeMessageQuota(
       if (!t.bot_active) {
         await client.query('ROLLBACK');
         return { allowed: false, reason: 'BOT_INACTIVE', user_id: String(t.user_id), device_id: String(t.device_id) };
+      }
+
+      const rules = parseRules(t.keyword_rules);
+      const matchedRule = matchKeywordRule(messagePreview, rules);
+      const decWelcome = decryptField(String(t.welcome_message || ''), fieldKey);
+      const decPrompt = decryptField(String(t.system_prompt || ''), fieldKey);
+      const subAiEnabled = Boolean(t.ai_enabled);
+
+      // Avoid burning Free tier quota when no keyword rule matches and AI/welcome is disabled
+      if (!matchedRule && !subAiEnabled && !decWelcome.trim()) {
+        await client.query('ROLLBACK');
+        return {
+          allowed: false,
+          reason: 'NO_MATCHING_RULE',
+          user_id: String(t.user_id),
+          device_id: String(t.device_id),
+          remaining_quota: Math.max(0, Number(t.monthly_message_limit) - Number(t.messages_used_this_cycle)),
+        };
       }
 
       if (t.subscription_status !== 'ACTIVE') {
@@ -1408,22 +1879,34 @@ export async function consumeMessageQuota(
          VALUES ($1, $2, $3, 'OUTBOUND', 'SENT', $4)`,
         [t.user_id, t.device_id, senderPhone, messagePreview.slice(0, 240)]
       );
-      await client.query('COMMIT');
 
       const aiEnabled = Boolean(u.ai_enabled);
-      return {
+      const finalResult: QuotaConsumeResult = {
         allowed: true,
         user_id: String(t.user_id),
         device_id: String(t.device_id),
         plan_code: u.plan_code as PlanCode,
         ai_enabled: aiEnabled,
-        welcome_message: aiEnabled ? decryptField(String(t.welcome_message || ''), fieldKey) : '',
-        system_prompt: aiEnabled ? decryptField(String(t.system_prompt || ''), fieldKey) : '',
-        keyword_rules: parseRules(t.keyword_rules),
+        welcome_message: aiEnabled ? decWelcome : '',
+        system_prompt: aiEnabled ? decPrompt : '',
+        keyword_rules: rules,
+        matched_rule: matchedRule,
         messages_used_this_cycle: Number(u.messages_used_this_cycle),
         monthly_message_limit: Number(u.monthly_message_limit),
         remaining_quota: Math.max(0, Number(u.monthly_message_limit) - Number(u.messages_used_this_cycle)),
       };
+
+      if (cleanIdem) {
+        await client.query(
+          `INSERT INTO webhook_idempotency (idempotency_key, gowa_device_id, response_json)
+           VALUES ($1, $2, $3::jsonb)
+           ON CONFLICT (idempotency_key) DO NOTHING`,
+          [cleanIdem, gowaDeviceId, JSON.stringify(finalResult)]
+        );
+      }
+
+      await client.query('COMMIT');
+      return finalResult;
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
       throw err;
@@ -1436,6 +1919,16 @@ export async function consumeMessageQuota(
   const now = new Date().toISOString();
   db.exec('BEGIN IMMEDIATE');
   try {
+    if (cleanIdem) {
+      const cached = db
+        .prepare('SELECT response_json FROM webhook_idempotency WHERE idempotency_key = ? LIMIT 1')
+        .get(cleanIdem) as { response_json: string } | undefined;
+      if (cached) {
+        db.exec('COMMIT');
+        return { ...(JSON.parse(cached.response_json) as QuotaConsumeResult), deduplicated: true };
+      }
+    }
+
     const t = db
       .prepare(
         `SELECT
@@ -1461,6 +1954,23 @@ export async function consumeMessageQuota(
         reason: 'BOT_INACTIVE',
         user_id: String(t.user_id),
         device_id: String(t.device_id),
+      };
+    }
+
+    const rules = parseRules(t.keyword_rules);
+    const matchedRule = matchKeywordRule(messagePreview, rules);
+    const decWelcome = decryptField(String(t.welcome_message || ''), fieldKey);
+    const decPrompt = decryptField(String(t.system_prompt || ''), fieldKey);
+    const subAiEnabled = Boolean(t.ai_enabled);
+
+    if (!matchedRule && !subAiEnabled && !decWelcome.trim()) {
+      db.exec('ROLLBACK');
+      return {
+        allowed: false,
+        reason: 'NO_MATCHING_RULE',
+        user_id: String(t.user_id),
+        device_id: String(t.device_id),
+        remaining_quota: Math.max(0, Number(t.monthly_message_limit) - Number(t.messages_used_this_cycle)),
       };
     }
 
@@ -1525,25 +2035,34 @@ export async function consumeMessageQuota(
        VALUES (?, ?, ?, ?, 'OUTBOUND', 'SENT', ?, ?)`
     ).run(crypto.randomUUID(), String(t.user_id), String(t.device_id), senderPhone, messagePreview.slice(0, 240), now);
 
-    db.exec('COMMIT');
-
     const aiEnabled = Boolean(updatedSub.ai_enabled);
     const limit = Number(updatedSub.monthly_message_limit);
     const used = Number(updatedSub.messages_used_this_cycle);
 
-    return {
+    const finalResult: QuotaConsumeResult = {
       allowed: true,
       user_id: String(t.user_id),
       device_id: String(t.device_id),
       plan_code: updatedSub.plan_code as PlanCode,
       ai_enabled: aiEnabled,
-      welcome_message: aiEnabled ? decryptField(String(t.welcome_message || ''), fieldKey) : '',
-      system_prompt: aiEnabled ? decryptField(String(t.system_prompt || ''), fieldKey) : '',
-      keyword_rules: parseRules(t.keyword_rules),
+      welcome_message: aiEnabled ? decWelcome : '',
+      system_prompt: aiEnabled ? decPrompt : '',
+      keyword_rules: rules,
+      matched_rule: matchedRule,
       messages_used_this_cycle: used,
       monthly_message_limit: limit,
       remaining_quota: Math.max(0, limit - used),
     };
+
+    if (cleanIdem) {
+      db.prepare(
+        `INSERT OR IGNORE INTO webhook_idempotency (idempotency_key, gowa_device_id, response_json, created_at)
+         VALUES (?, ?, ?, ?)`
+      ).run(cleanIdem, gowaDeviceId, JSON.stringify(finalResult), now);
+    }
+
+    db.exec('COMMIT');
+    return finalResult;
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;

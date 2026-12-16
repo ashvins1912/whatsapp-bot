@@ -3,6 +3,8 @@ export type SubscriptionStatus = 'ACTIVE' | 'EXPIRED' | 'PAST_DUE';
 export type DeviceConnectionStatus = 'DISCONNECTED' | 'QR_READY' | 'CONNECTED';
 export type MessageDirection = 'INBOUND' | 'OUTBOUND';
 export type MessageStatus = 'SENT' | 'BLOCKED_QUOTA_EXCEEDED' | 'FAILED';
+export type UserRole = 'USER' | 'ADMIN';
+export type PlanRequestStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
 
 export interface KeywordRule {
   id: string;

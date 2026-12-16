@@ -1,14 +1,21 @@
-import { useState } from 'react';
-import { Check, X } from 'lucide-react';
-import { ApiError, api, type SubscriptionInfo } from '../lib/api';
+import { useState, type FormEvent } from 'react';
+import { Check, Clock, ShieldCheck, X } from 'lucide-react';
+import {
+  ApiError,
+  api,
+  type PlanRequestItem,
+  type SubscriptionInfo,
+} from '../lib/api';
 import { PLAN_DEFINITIONS, type PlanCode } from '../lib/quotaRules';
 
 interface SubscriptionPlansModalProps {
   open: boolean;
   currentPlan: PlanCode;
   connectedDevices: number;
+  requests: PlanRequestItem[];
   onClose: () => void;
   onUpgraded: (subscription: SubscriptionInfo) => void;
+  onRequestsChanged: () => Promise<void>;
 }
 
 const ORDERED_PLANS: PlanCode[] = ['FREE', 'PRO', 'BUSINESS'];
@@ -17,30 +24,93 @@ export function SubscriptionPlansModal({
   open,
   currentPlan,
   connectedDevices,
+  requests,
   onClose,
   onUpgraded,
+  onRequestsChanged,
 }: SubscriptionPlansModalProps) {
   const [loadingPlan, setLoadingPlan] = useState<PlanCode | null>(null);
+  const [requestTarget, setRequestTarget] = useState<'PRO' | 'BUSINESS' | null>(null);
+  const [userNote, setUserNote] = useState('');
+  const [submittingRequest, setSubmittingRequest] = useState(false);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   if (!open) return null;
 
-  async function handleSelectPlan(planCode: PlanCode) {
-    if (planCode === currentPlan) return;
+  const pendingRequest = requests.find((r) => r.status === 'PENDING') || null;
+  const latestReviewed = requests.find((r) => r.status !== 'PENDING') || null;
+
+  async function handleSwitchFree() {
+    if (currentPlan === 'FREE') return;
     setError(null);
-    setLoadingPlan(planCode);
+    setSuccessMsg(null);
+    setLoadingPlan('FREE');
     try {
-      const res = await api.upgradePlan(planCode);
+      const res = await api.upgradePlan('FREE');
       onUpgraded(res.subscription);
       onClose();
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
       } else {
-        setError('Unable to update plan. Please try again.');
+        setError('Unable to switch plan. Please try again.');
       }
     } finally {
       setLoadingPlan(null);
+    }
+  }
+
+  async function handleSubmitAccessRequest(e: FormEvent) {
+    e.preventDefault();
+    if (!requestTarget) return;
+    const note = userNote.trim();
+    if (note.length < 3) {
+      setError('Please describe your bot use case (at least 3 characters) for the administrator.');
+      return;
+    }
+    setError(null);
+    setSuccessMsg(null);
+    setSubmittingRequest(true);
+    try {
+      await api.requestPlanUpgrade({
+        requested_plan: requestTarget,
+        user_note: note,
+      });
+      setUserNote('');
+      setRequestTarget(null);
+      setSuccessMsg(
+        `Access request for ${PLAN_DEFINITIONS[requestTarget].name} submitted. An administrator will review it shortly.`
+      );
+      await onRequestsChanged();
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setError(err.message);
+      } else {
+        setError('Failed to submit plan access request.');
+      }
+    } finally {
+      setSubmittingRequest(false);
+    }
+  }
+
+  async function handleCancelRequest(requestId: string) {
+    setError(null);
+    setSuccessMsg(null);
+    setCancellingId(requestId);
+    try {
+      await api.cancelPlanRequest(requestId);
+      setSuccessMsg('Pending access request cancelled.');
+      await onRequestsChanged();
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setError(err.message);
+      } else {
+        setError('Unable to cancel pending request.');
+      }
+    } finally {
+      setCancellingId(null);
     }
   }
 
@@ -55,10 +125,10 @@ export function SubscriptionPlansModal({
         <div className="flex items-start justify-between gap-4">
           <div>
             <h2 id="plans-modal-title" className="font-display text-xl sm:text-2xl font-bold text-slate-900">
-              Subscription Plans &amp; Quota Limits
+              Plans &amp; Admin-Approved Free Access
             </h2>
             <p className="mt-1 text-sm text-slate-600">
-              Plan changes take effect immediately and update your n8n quota limits and device slots.
+              Free tier activates immediately. Pro and Business tiers are provisioned at $0 once approved by your workspace administrator.
             </p>
           </div>
           <button
@@ -77,12 +147,103 @@ export function SubscriptionPlansModal({
           </div>
         )}
 
+        {successMsg && (
+          <div role="status" className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+            {successMsg}
+          </div>
+        )}
+
+        {pendingRequest && (
+          <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Clock className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="text-xs text-amber-900">
+                <div className="font-semibold">
+                  Pending Administrator Approval for {pendingRequest.requested_plan}
+                </div>
+                <div className="mt-0.5 text-amber-800">
+                  Note: &ldquo;{pendingRequest.user_note}&rdquo;
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={cancellingId === pendingRequest.id}
+              onClick={() => handleCancelRequest(pendingRequest.id)}
+              className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-60 whitespace-nowrap cursor-pointer self-start sm:self-auto"
+            >
+              {cancellingId === pendingRequest.id ? 'Cancelling...' : 'Cancel Request'}
+            </button>
+          </div>
+        )}
+
+        {!pendingRequest && latestReviewed && latestReviewed.status === 'REJECTED' && (
+          <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700">
+            <span className="font-semibold text-slate-900">
+              Previous {latestReviewed.requested_plan} request declined:
+            </span>{' '}
+            {latestReviewed.admin_note || 'No review note provided.'}
+          </div>
+        )}
+
+        {requestTarget && !pendingRequest && (
+          <form
+            onSubmit={handleSubmitAccessRequest}
+            className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                <ShieldCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                <span>Request Free {PLAN_DEFINITIONS[requestTarget].name} Access</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRequestTarget(null)}
+                className="text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+            <div>
+              <label htmlFor="plan-request-note" className="block text-xs font-medium text-slate-700">
+                Describe your WhatsApp automation use case for the administrator
+              </label>
+              <input
+                id="plan-request-note"
+                type="text"
+                autoFocus
+                value={userNote}
+                onChange={(e) => setUserNote(e.target.value)}
+                placeholder="e.g. Customer support bot with AI FAQ fallback and 2 WhatsApp numbers"
+                className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRequestTarget(null)}
+                className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submittingRequest}
+                className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 cursor-pointer"
+              >
+                {submittingRequest ? 'Submitting...' : 'Submit Free Access Request'}
+              </button>
+            </div>
+          </form>
+        )}
+
         <div className="mt-6 grid grid-cols-1 md:grid-cols-3 gap-4">
           {ORDERED_PLANS.map((code) => {
             const plan = PLAN_DEFINITIONS[code];
             const isCurrent = code === currentPlan;
             const isRecommended = code === 'PRO';
-            const blockedDowngrade = connectedDevices > plan.max_devices;
+            const blockedDowngrade = code === 'FREE' && connectedDevices > plan.max_devices;
+            const isPendingForThisPlan = pendingRequest?.requested_plan === code;
 
             return (
               <div
@@ -102,11 +263,13 @@ export function SubscriptionPlansModal({
                   </div>
                   <p className="mt-1 text-xs text-slate-600">{plan.audience}</p>
 
-                  <div className="mt-4 flex items-baseline gap-1">
+                  <div className="mt-4 flex items-baseline gap-1.5">
                     <span className="font-mono text-3xl font-bold text-slate-900 tabular-nums">
-                      ${plan.price_monthly}
+                      $0
                     </span>
-                    <span className="text-xs text-slate-500">/ month</span>
+                    <span className="text-xs text-slate-500">
+                      {code === 'FREE' ? '/ Instant' : '/ Admin Approved'}
+                    </span>
                   </div>
 
                   <div className="mt-4 pt-4 border-t border-slate-200 space-y-2 text-xs text-slate-700">
@@ -135,26 +298,53 @@ export function SubscriptionPlansModal({
                 </div>
 
                 <div className="mt-6">
-                  <button
-                    type="button"
-                    disabled={isCurrent || loadingPlan !== null || blockedDowngrade}
-                    onClick={() => handleSelectPlan(code)}
-                    className={`w-full rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed ${
-                      isCurrent
-                        ? 'bg-slate-100 text-slate-500 border border-slate-200'
-                        : isRecommended
-                          ? 'bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60'
+                  {code === 'FREE' ? (
+                    <button
+                      type="button"
+                      disabled={isCurrent || loadingPlan !== null || blockedDowngrade}
+                      onClick={handleSwitchFree}
+                      className={`w-full rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed ${
+                        isCurrent
+                          ? 'bg-slate-100 text-slate-500 border border-slate-200'
                           : 'bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60'
-                    }`}
-                  >
-                    {loadingPlan === code
-                      ? 'Updating Plan...'
-                      : isCurrent
+                      }`}
+                    >
+                      {loadingPlan === 'FREE'
+                        ? 'Switching...'
+                        : isCurrent
+                          ? 'Current Plan'
+                          : blockedDowngrade
+                            ? `Requires <= ${plan.max_devices} device`
+                            : 'Switch to Free'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isCurrent || Boolean(pendingRequest)}
+                      onClick={() => {
+                        setError(null);
+                        setSuccessMsg(null);
+                        setRequestTarget(code);
+                      }}
+                      className={`w-full rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed ${
+                        isCurrent
+                          ? 'bg-slate-100 text-slate-500 border border-slate-200'
+                          : isPendingForThisPlan
+                            ? 'bg-amber-100 text-amber-900 border border-amber-200'
+                            : isRecommended
+                              ? 'bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60'
+                              : 'bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60'
+                      }`}
+                    >
+                      {isCurrent
                         ? 'Current Plan'
-                        : blockedDowngrade
-                          ? `Requires <= ${plan.max_devices} device`
-                          : `Select ${plan.name}`}
-                  </button>
+                        : isPendingForThisPlan
+                          ? 'Pending Review'
+                          : pendingRequest
+                            ? 'Request Already Pending'
+                            : `Request ${plan.name} Access`}
+                    </button>
+                  )}
                 </div>
               </div>
             );
