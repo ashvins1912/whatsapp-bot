@@ -301,7 +301,7 @@ export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; s
     await pgPool.query(schemaSql);
     await pgPool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS supabase_uid TEXT UNIQUE;');
     await pgPool.query('CREATE INDEX IF NOT EXISTS idx_users_supabase_uid ON users (supabase_uid);');
-    await seedDemoDataPg(pgPool);
+    if (process.env.NODE_ENV !== 'production') await seedDemoDataPg(pgPool);
     return { engine: 'postgres', sslActive: Boolean(config.ssl) };
   }
 

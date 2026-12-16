@@ -148,17 +148,18 @@ const JWT_AUDIENCE = 'relaywa-api';
 
 configureFieldEncryptionKey(JWT_SECRET);
 
+const allowedOrigins = new Set((process.env.CORS_ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean));
+if (process.env.NODE_ENV === 'production' && process.env.RELAYWA_SPLIT_DEPLOYMENT === 'true') {
+  for (const key of ['DATABASE_URL','JWT_SECRET','DATA_ENCRYPTION_KEY','INTERNAL_N8N_SECRET','GOWA_BASIC_AUTH','ADMIN_BOOTSTRAP_PASSCODE','CORS_ALLOWED_ORIGINS']) {
+    if (!process.env[key]?.trim()) throw new Error('Missing required configuration: ' + key);
+  }
+  if (!GOWA_BASE_URL) throw new Error('Missing GOWA URL');
+}
 if (GOWA_BASE_URL) {
-  try {
-    const parsedGowa = new URL(GOWA_BASE_URL);
-    if (
-      parsedGowa.protocol !== 'https:' &&
-      !(process.env.NODE_ENV !== 'production' && parsedGowa.protocol === 'http:')
-    ) {
-      throw new Error('GOWA_BASE_URL must use HTTPS in production');
-    }
-  } catch (err) {
-    console.error('Invalid GOWA_BASE_URL:', err);
+  const url = new URL(GOWA_BASE_URL);
+  const privateHost = process.env.GOWA_PRIVATE_HOST;
+  if (url.username || url.password || (url.protocol !== 'https:' && !(url.protocol === 'http:' && (process.env.NODE_ENV !== 'production' || url.hostname === privateHost || url.host === process.env.GOWA_HOSTPORT || url.hostname === 'gowa')))) {
+    throw new Error('Invalid GOWA transport configuration');
   }
 }
 
@@ -360,7 +361,7 @@ async function authMiddleware(req: AuthedRequest, res: Response, next: NextFunct
         originMatchesHost = false;
       }
     }
-    if (requestedWith !== 'XMLHttpRequest' && !originMatchesHost) {
+    if (requestedWith !== 'XMLHttpRequest' || (origin && !originMatchesHost && !allowedOrigins.has(origin))) {
       res.status(403).json({ error: 'CSRF validation failed' });
       return;
     }
@@ -1197,6 +1198,20 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+  app.use((req, res, next) => {
+    const origin = req.get('Origin');
+    const trusted = origin && (allowedOrigins.has(origin) || origin === req.protocol + '://' + req.get('host'));
+    if (trusted) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, X-Currency');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.vary('Origin');
+      if (req.method === 'OPTIONS') return res.sendStatus(204);
+    }
+    if (origin && !trusted && ['POST','PUT','PATCH','DELETE'].includes(req.method) && !req.path.startsWith('/api/widget/') && !req.path.startsWith('/api/webhooks/')) return res.sendStatus(403);
+    next();
+  });
   app.use(
     express.json({
       limit: '1mb',
@@ -3269,8 +3284,8 @@ async function startServer() {
       req.headers['x-idempotency-key'] || req.body?.message_id || req.body?.idempotency_key || ''
     ).trim();
 
-    if (!gowaDeviceId || !senderPhone) {
-      return res.status(400).json({ error: 'gowa_device_id and sender_phone are required' });
+    if (!gowaDeviceId || !senderPhone || !idempotencyKey) {
+      return res.status(400).json({ error: 'gowa_device_id, sender_phone and message id are required' });
     }
 
     try {
@@ -3343,7 +3358,7 @@ async function startServer() {
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (process.env.RELAYWA_SPLIT_DEPLOYMENT !== 'true') {
     const distPath = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));

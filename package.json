@@ -9,7 +9,9 @@
     "start": "NODE_ENV=production node dist-server/server.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "build:ui": "vite build",
+    "build:api": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

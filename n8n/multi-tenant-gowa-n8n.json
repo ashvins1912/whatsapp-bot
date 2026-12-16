@@ -4,7 +4,7 @@
     {
       "parameters": {
         "httpMethod": "POST",
-        "path": "gowa-multi",
+        "path": "gowa-inbound",
         "responseMode": "onReceived",
         "options": {}
       },
@@ -12,7 +12,10 @@
       "name": "Webhook Trigger (GOWA Multi)",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
-      "position": [220, 300],
+      "position": [
+        220,
+        300
+      ],
       "webhookId": "gowa-multi"
     },
     {
@@ -41,6 +44,15 @@
                 "type": "string",
                 "operation": "notContains"
               }
+            },
+            {
+              "id": "require-message-id",
+              "leftValue": "={{ String($json.body.message_id || $json.body.message?.id || '') }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              }
             }
           ],
           "combinator": "and"
@@ -51,7 +63,10 @@
       "name": "Loop & Group Filter",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
-      "position": [460, 300]
+      "position": [
+        460,
+        300
+      ]
     },
     {
       "parameters": {
@@ -67,6 +82,10 @@
             {
               "name": "Content-Type",
               "value": "application/json"
+            },
+            {
+              "name": "x-idempotency-key",
+              "value": "={{ ($json.headers['x-device-id'] || $json.body.device_id || '') + ':' + ($json.body.message_id || $json.body.message?.id || '') }}"
             }
           ]
         },
@@ -85,7 +104,10 @@
       "name": "Authorize & Consume Quota",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [700, 280]
+      "position": [
+        700,
+        280
+      ]
     },
     {
       "parameters": {
@@ -104,6 +126,15 @@
                 "type": "boolean",
                 "operation": "equals"
               }
+            },
+            {
+              "id": "not-duplicate",
+              "leftValue": "={{ $json.deduplicated ?? false }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
             }
           ],
           "combinator": "and"
@@ -114,7 +145,10 @@
       "name": "Quota Gate",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
-      "position": [940, 280]
+      "position": [
+        940,
+        280
+      ]
     },
     {
       "parameters": {
@@ -124,7 +158,10 @@
       "name": "Match Tenant Keyword Rules",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1180, 200]
+      "position": [
+        1180,
+        200
+      ]
     },
     {
       "parameters": {
@@ -132,12 +169,19 @@
           "values": [
             {
               "conditions": {
-                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
                 "conditions": [
                   {
                     "leftValue": "={{ $json.route }}",
                     "rightValue": "keyword",
-                    "operator": { "type": "string", "operation": "equals" }
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
                   }
                 ],
                 "combinator": "and"
@@ -147,12 +191,19 @@
             },
             {
               "conditions": {
-                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
                 "conditions": [
                   {
                     "leftValue": "={{ $json.route }}",
                     "rightValue": "ai",
-                    "operator": { "type": "string", "operation": "equals" }
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
                   }
                 ],
                 "combinator": "and"
@@ -168,7 +219,10 @@
       "name": "Routing Switch (Keyword vs AI)",
       "type": "n8n-nodes-base.switch",
       "typeVersion": 3,
-      "position": [1420, 200]
+      "position": [
+        1420,
+        200
+      ]
     },
     {
       "parameters": {
@@ -195,7 +249,10 @@
       "name": "Tenant AI Agent (OpenAI)",
       "type": "@n8n/n8n-nodes-langchain.openAi",
       "typeVersion": 1.6,
-      "position": [1660, 320]
+      "position": [
+        1660,
+        320
+      ]
     },
     {
       "parameters": {
@@ -227,7 +284,10 @@
       "name": "Format AI Reply Payload",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
-      "position": [1900, 320]
+      "position": [
+        1900,
+        320
+      ]
     },
     {
       "parameters": {
@@ -257,7 +317,10 @@
       "name": "Send Reply via Tenant Device",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [2160, 200]
+      "position": [
+        2160,
+        200
+      ]
     }
   ],
   "connections": {

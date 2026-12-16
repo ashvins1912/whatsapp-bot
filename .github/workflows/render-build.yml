@@ -1,0 +1,16 @@
+name: Render build checks
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run build:ui
+      - run: npm run build:api
+      - run: npx tsx --test server/*.test.ts src/lib/*.test.ts
+      - run: docker build -f apps/api/Dockerfile .
