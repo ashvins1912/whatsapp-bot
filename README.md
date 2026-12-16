@@ -13,7 +13,7 @@ Every workspace tenant pairs their own WhatsApp account inside the web dashboard
 ![RelayWA Workspace Dashboard](docs/images/dashboard-overview.png)
 
 ### Key Features
-- **Multi-Tenant GOWA Device Proxy:** Register devices (`POST /api/devices/create`), stream QR codes every 3 seconds (`GET /api/devices/:deviceId/qr`), toggle automation per number, and disconnect cleanly while keeping `GOWA_BASIC_AUTH` strictly on the backend.
+- **Multi-Tenant GOWA Device Proxy:** Register devices (`POST /api/devices/create`), hold QR codes steady for at least 2 minutes with silent 3-second status checks (`GET /api/devices/:deviceId/qr` + `/status`), support 8-digit phone pairing codes, toggle automation per number, and disconnect cleanly while keeping `GOWA_BASIC_AUTH` strictly on the backend.
 - **Atomic Quota Enforcement (`consumeMessageQuota`):** Single-transaction SQL `UPDATE ... WHERE messages_used_this_cycle < monthly_message_limit` guarantees concurrent webhook bursts never bypass tenant quotas, automatically rolls 30-day cycles, and skips charging Free-tier unmatched messages (`NO_MATCHING_RULE`).
 - **Webhook Idempotency:** Deduplicates retries via `webhook_idempotency` (`x-idempotency-key` / `message_id` header/payload).
 - **Admin-Approved Free Access Workflow:** Users start on `FREE` and request `PRO` or `BUSINESS` access for free without payment checkout; workspace administrators review, approve, or decline requests from the **Admin Approvals** console.

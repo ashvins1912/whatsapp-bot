@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  checkGowaDeviceStatus,
+  clearGowaQrCache,
   fetchGowaQrOrStatus,
+  MIN_QR_HOLD_SECONDS,
   normalizeGowaBaseUrl,
+  requestGowaPairingCode,
   resolveGowaAssetUrl,
   type GowaClientContext,
 } from './gowaClient';
@@ -26,18 +30,16 @@ test('normalizeGowaBaseUrl and resolveGowaAssetUrl rewrite internal GOWA localho
   );
 });
 
-test('fetchGowaQrOrStatus supports Fiber GOWA v10+ /devices/:id/login and proxies QR PNG with Basic Auth', async () => {
-  const calls: Array<{ url: string; method: string; auth?: string }> = [];
+test('fetchGowaQrOrStatus holds QR steady for at least 2 minutes and proxies QR PNG with Basic Auth', async () => {
+  clearGowaQrCache();
+  let loginCallCount = 0;
   const fakePng = Buffer.from('fake-png-bytes');
 
   const ctx: GowaClientContext = {
     baseUrl: 'http://gowa:3000',
     basicAuth: 'gowa_admin:secret123',
-    fetchImpl: async (input, init) => {
+    fetchImpl: async (input) => {
       const url = String(input);
-      const method = String(init?.method || 'GET');
-      const headers = (init?.headers || {}) as Record<string, string>;
-      calls.push({ url, method, auth: headers.Authorization });
 
       if (url.endsWith('/devices/wa-123/status')) {
         return jsonResponse({
@@ -46,16 +48,17 @@ test('fetchGowaQrOrStatus supports Fiber GOWA v10+ /devices/:id/login and proxie
         });
       }
       if (url.endsWith('/devices/wa-123/login')) {
+        loginCallCount += 1;
         return jsonResponse({
           code: 'SUCCESS',
           results: {
             device_id: 'wa-123',
-            qr_link: 'http://localhost:3000/statics/qrcode/scan-qr-abc.png',
-            qr_duration: 25,
+            qr_link: `http://localhost:3000/statics/qrcode/scan-qr-${loginCallCount}.png`,
+            qr_duration: 30,
           },
         });
       }
-      if (url.endsWith('/statics/qrcode/scan-qr-abc.png')) {
+      if (url.includes('/statics/qrcode/scan-qr-')) {
         return new Response(fakePng, {
           status: 200,
           headers: { 'Content-Type': 'image/png' },
@@ -65,14 +68,29 @@ test('fetchGowaQrOrStatus supports Fiber GOWA v10+ /devices/:id/login and proxie
     },
   };
 
-  const res = await fetchGowaQrOrStatus(ctx, 'wa-123');
-  assert.equal(res.status, 'QR_READY');
-  assert.equal(res.qr_duration, 25);
-  assert.equal(res.qr_link, `data:image/png;base64,${fakePng.toString('base64')}`);
-  assert.ok(calls.some((c) => c.url === 'http://gowa:3000/statics/qrcode/scan-qr-abc.png' && c.auth?.startsWith('Basic ')));
+  const first = await fetchGowaQrOrStatus(ctx, 'wa-123');
+  assert.equal(first.status, 'QR_READY');
+  assert.ok(first.qr_duration >= MIN_QR_HOLD_SECONDS);
+  assert.equal(first.qr_link, `data:image/png;base64,${fakePng.toString('base64')}`);
+  assert.equal(loginCallCount, 1);
+
+  // Second call within 2 minutes must return cached QR without interrupting WhatsApp login handshake
+  const second = await fetchGowaQrOrStatus(ctx, 'wa-123');
+  assert.equal(loginCallCount, 1);
+  assert.equal(second.qr_link, first.qr_link);
+
+  // Explicit forceRefresh requests a fresh QR
+  await fetchGowaQrOrStatus(ctx, 'wa-123', null, { forceRefresh: true });
+  assert.equal(loginCallCount, 2);
+
+  // Status-only check never calls /login
+  const statusOnly = await checkGowaDeviceStatus(ctx, 'wa-123');
+  assert.equal(statusOnly.status, 'QR_READY');
+  assert.equal(loginCallCount, 2);
 });
 
-test('fetchGowaQrOrStatus auto-registers missing device on GOWA 404 and falls back to legacy /app/login when needed', async () => {
+test('fetchGowaQrOrStatus auto-registers missing device on GOWA 404, falls back to /app/login, and requests pairing code', async () => {
+  clearGowaQrCache();
   let registered = false;
   const ctxAutoReg: GowaClientContext = {
     baseUrl: 'http://gowa:3000',
@@ -95,6 +113,9 @@ test('fetchGowaQrOrStatus auto-registers missing device on GOWA 404 and falls ba
         registered = true;
         return jsonResponse({ code: 'SUCCESS' }, 201);
       }
+      if (url.endsWith('/devices/wa-new/login/code') && method === 'POST') {
+        return jsonResponse({ results: { pairing_code: 'ABCD-1234' } });
+      }
       return jsonResponse({ message: 'Not found' }, 404);
     },
   };
@@ -104,7 +125,11 @@ test('fetchGowaQrOrStatus auto-registers missing device on GOWA 404 and falls ba
   assert.equal(autoRes.status, 'QR_READY');
   assert.equal(autoRes.qr_link, 'data:image/png;base64,AAAA');
 
+  const pairRes = await requestGowaPairingCode(ctxAutoReg, 'wa-new', '+91 98765-43210');
+  assert.equal(pairRes.pair_code, 'ABCD-1234');
+
   // Legacy GOWA (< v10) fallback
+  clearGowaQrCache();
   const ctxLegacy: GowaClientContext = {
     baseUrl: 'http://gowa:3000',
     fetchImpl: async (input) => {

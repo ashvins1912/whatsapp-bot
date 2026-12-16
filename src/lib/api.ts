@@ -444,8 +444,29 @@ export const api = {
     });
   },
 
-  async getDeviceQr(deviceId: string) {
-    return request<QrStatusResponse>(`/api/devices/${encodeURIComponent(deviceId)}/qr`);
+  async getDeviceQr(deviceId: string, forceRefresh = false) {
+    const query = forceRefresh ? '?refresh=1' : '';
+    return request<QrStatusResponse>(`/api/devices/${encodeURIComponent(deviceId)}/qr${query}`);
+  },
+
+  async getDeviceStatus(deviceId: string) {
+    return request<{
+      device_id: string;
+      gowa_device_id: string;
+      status: 'CONNECTED' | 'QR_READY' | 'DISCONNECTED';
+      phone_number: string | null;
+      gowa_mode: 'live' | 'sandbox';
+    }>(`/api/devices/${encodeURIComponent(deviceId)}/status`);
+  },
+
+  async requestPairingCode(deviceId: string, phone: string) {
+    return request<{ device_id: string; pair_code: string; gowa_mode: 'live' | 'sandbox' }>(
+      `/api/devices/${encodeURIComponent(deviceId)}/login-code`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ phone }),
+      }
+    );
   },
 
   async simulatePairDevice(deviceId: string) {

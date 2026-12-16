@@ -11,6 +11,29 @@ export interface GowaQrOrStatusResult {
   qr_duration: number;
 }
 
+export interface GowaDeviceStatusResult {
+  status: 'CONNECTED' | 'QR_READY' | 'DISCONNECTED';
+  phone_number: string | null;
+}
+
+export const MIN_QR_HOLD_SECONDS = 120; // Hold active QR steady for at least 2 minutes
+
+const qrSessionCache = new Map<
+  string,
+  {
+    result: GowaQrOrStatusResult;
+    expiresAt: number;
+  }
+>();
+
+export function clearGowaQrCache(gowaDeviceId?: string): void {
+  if (gowaDeviceId) {
+    qrSessionCache.delete(gowaDeviceId);
+  } else {
+    qrSessionCache.clear();
+  }
+}
+
 export class GowaHttpError extends Error {
   status: number;
   code?: string;
@@ -195,7 +218,6 @@ export async function ensureGowaDeviceRegistered(
   } catch (err) {
     if (err instanceof GowaHttpError) {
       const lower = err.message.toLowerCase();
-      // Ignore already-exists conflicts or legacy GOWA (< v10) without /devices endpoint
       if (
         err.status === 409 ||
         err.status === 404 ||
@@ -209,32 +231,73 @@ export async function ensureGowaDeviceRegistered(
   }
 }
 
-export async function fetchGowaQrOrStatus(
+export async function checkGowaDeviceStatus(
   ctx: GowaClientContext,
   gowaDeviceId: string,
   currentPhone: string | null = null
-): Promise<GowaQrOrStatusResult> {
+): Promise<GowaDeviceStatusResult> {
   const encodedId = encodeURIComponent(gowaDeviceId);
 
-  // 1. Check Fiber GOWA v10+ device status endpoint first so already-linked sessions do not error on /login
   try {
     const statusResp = await requestGowaJson(ctx, `/devices/${encodedId}/status`, { method: 'GET' });
     const parsed = extractGowaDeviceStatus(statusResp, currentPhone);
     if (parsed.connected) {
-      return {
-        status: 'CONNECTED',
-        phone_number: parsed.phone,
-        qr_link: null,
-        qr_duration: 0,
-      };
+      qrSessionCache.delete(gowaDeviceId);
+      return { status: 'CONNECTED', phone_number: parsed.phone };
     }
+    return { status: 'QR_READY', phone_number: parsed.phone };
   } catch (err) {
     if (!(err instanceof GowaHttpError) || ![400, 404, 405, 501].includes(err.status)) {
       throw err;
     }
   }
 
-  // 2. Request QR login via GOWA v10+ (/devices/:device_id/login) with auto-register & legacy fallback (/app/login)
+  // Fallback for GOWA builds exposing GET /devices/:device_id or GET /app/devices
+  try {
+    const devResp = await requestGowaJson(ctx, `/devices/${encodedId}`, { method: 'GET' });
+    const parsed = extractGowaDeviceStatus(devResp, currentPhone);
+    if (parsed.connected) {
+      qrSessionCache.delete(gowaDeviceId);
+      return { status: 'CONNECTED', phone_number: parsed.phone };
+    }
+    return { status: 'QR_READY', phone_number: parsed.phone };
+  } catch {
+    return { status: 'QR_READY', phone_number: currentPhone };
+  }
+}
+
+export async function fetchGowaQrOrStatus(
+  ctx: GowaClientContext,
+  gowaDeviceId: string,
+  currentPhone: string | null = null,
+  options: { forceRefresh?: boolean; minHoldSeconds?: number } = {}
+): Promise<GowaQrOrStatusResult> {
+  const encodedId = encodeURIComponent(gowaDeviceId);
+  const holdSeconds = Math.max(MIN_QR_HOLD_SECONDS, options.minHoldSeconds || MIN_QR_HOLD_SECONDS);
+
+  // 1. Always check device connection status first without regenerating QR
+  const statusRes = await checkGowaDeviceStatus(ctx, gowaDeviceId, currentPhone);
+  if (statusRes.status === 'CONNECTED') {
+    qrSessionCache.delete(gowaDeviceId);
+    return {
+      status: 'CONNECTED',
+      phone_number: statusRes.phone_number,
+      qr_link: null,
+      qr_duration: 0,
+    };
+  }
+
+  // 2. Keep active QR steady for at least 2 minutes so frequent modal mounts/polls never cancel handshake
+  const cached = qrSessionCache.get(gowaDeviceId);
+  if (!options.forceRefresh && cached && Date.now() < cached.expiresAt) {
+    const remainingSec = Math.max(1, Math.ceil((cached.expiresAt - Date.now()) / 1000));
+    return {
+      ...cached.result,
+      qr_duration: remainingSec,
+    };
+  }
+
+  // 3. Request QR login via GOWA v10+ (/devices/:device_id/login) with auto-register & legacy fallback (/app/login)
   let loginResp: Record<string, unknown> | null = null;
   let lastError: unknown = null;
 
@@ -253,31 +316,24 @@ export async function fetchGowaQrOrStatus(
         msgLower.includes('already connected') ||
         msgLower.includes('session already')
       ) {
-        const recheck = await requestGowaJson(ctx, `/devices/${encodedId}`, { method: 'GET' }).catch(
-          () => ({})
-        );
-        const parsed = extractGowaDeviceStatus(recheck, currentPhone);
+        const recheck = await checkGowaDeviceStatus(ctx, gowaDeviceId, currentPhone);
+        qrSessionCache.delete(gowaDeviceId);
         return {
           status: 'CONNECTED',
-          phone_number: parsed.phone,
+          phone_number: recheck.phone_number,
           qr_link: null,
           qr_duration: 0,
         };
       }
 
       if (err.status === 404 || err.status === 405 || err.status === 501) {
-        // Attempt registering the device slot on GOWA v10+ in case GOWA restarted/reset, then retry /devices/:id/login
         await ensureGowaDeviceRegistered(ctx, gowaDeviceId).catch(() => {});
         try {
           loginResp = await tryLoginV10();
           lastError = null;
         } catch (retryErr) {
           lastError = retryErr;
-          if (
-            retryErr instanceof GowaHttpError &&
-            [404, 405, 501].includes(retryErr.status)
-          ) {
-            // Fallback for older Fiber GOWA (< v10) which uses GET /app/login + X-Device-Id
+          if (retryErr instanceof GowaHttpError && [404, 405, 501].includes(retryErr.status)) {
             loginResp = await requestGowaJson(ctx, '/app/login', {
               method: 'GET',
               headers: { 'X-Device-Id': gowaDeviceId },
@@ -300,6 +356,7 @@ export async function fetchGowaQrOrStatus(
 
   const statusCheck = extractGowaDeviceStatus(loginResp, currentPhone);
   if (statusCheck.connected) {
+    qrSessionCache.delete(gowaDeviceId);
     return {
       status: 'CONNECTED',
       phone_number: statusCheck.phone,
@@ -310,19 +367,86 @@ export async function fetchGowaQrOrStatus(
 
   const rawQr = String(results.qr_link || results.qr_code || results.qr || '').trim();
   const qrDataUrl = rawQr ? await fetchGowaQrImageAsDataUrl(ctx, rawQr) : null;
+  const effectiveDuration = Math.max(holdSeconds, Number(results.qr_duration || holdSeconds));
 
-  return {
+  const out: GowaQrOrStatusResult = {
     status: 'QR_READY',
     phone_number: statusCheck.phone,
     qr_link: qrDataUrl,
-    qr_duration: Number(results.qr_duration || 30),
+    qr_duration: effectiveDuration,
   };
+
+  if (qrDataUrl) {
+    qrSessionCache.set(gowaDeviceId, {
+      result: out,
+      expiresAt: Date.now() + effectiveDuration * 1000,
+    });
+  }
+
+  return out;
+}
+
+export async function requestGowaPairingCode(
+  ctx: GowaClientContext,
+  gowaDeviceId: string,
+  phone: string
+): Promise<{ pair_code: string }> {
+  const cleanPhone = phone.replace(/[^\d]/g, '');
+  if (cleanPhone.length < 8 || cleanPhone.length > 16) {
+    throw new GowaHttpError('Enter a valid phone number with country code (digits only, e.g. 919876543210).', 400);
+  }
+
+  const encodedId = encodeURIComponent(gowaDeviceId);
+  await ensureGowaDeviceRegistered(ctx, gowaDeviceId).catch(() => {});
+
+  let resp: Record<string, unknown> | null = null;
+  try {
+    resp = await requestGowaJson(ctx, `/devices/${encodedId}/login/code`, {
+      method: 'POST',
+      body: JSON.stringify({ phone: cleanPhone }),
+    });
+  } catch (err) {
+    if (err instanceof GowaHttpError && [400, 404, 405, 422].includes(err.status)) {
+      try {
+        resp = await requestGowaJson(
+          ctx,
+          `/devices/${encodedId}/login/code?phone=${encodeURIComponent(cleanPhone)}`,
+          { method: 'POST' }
+        );
+      } catch {
+        resp = await requestGowaJson(
+          ctx,
+          `/app/login-with-code?phone=${encodeURIComponent(cleanPhone)}`,
+          {
+            method: 'GET',
+            headers: { 'X-Device-Id': gowaDeviceId },
+          }
+        );
+      }
+    } else {
+      throw err;
+    }
+  }
+
+  const results = (resp?.results && typeof resp.results === 'object' ? resp.results : resp) as Record<
+    string,
+    unknown
+  >;
+  const code = String(
+    results?.pair_code || results?.pairing_code || results?.code || ''
+  ).trim();
+
+  if (!code) {
+    throw new GowaHttpError('GOWA did not return a pairing code for this number.', 502);
+  }
+  return { pair_code: code };
 }
 
 export async function logoutAndDeleteGowaDevice(
   ctx: GowaClientContext,
   gowaDeviceId: string
 ): Promise<void> {
+  qrSessionCache.delete(gowaDeviceId);
   const encodedId = encodeURIComponent(gowaDeviceId);
   await requestGowaJson(ctx, `/devices/${encodedId}/logout`, { method: 'POST' }).catch(() =>
     requestGowaJson(ctx, '/app/logout', {

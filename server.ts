@@ -63,10 +63,13 @@ import {
 } from './server/crypto';
 import { getSupabaseServerConfig, verifySupabaseAccessToken } from './server/supabaseAuth';
 import {
+  checkGowaDeviceStatus,
   ensureGowaDeviceRegistered,
   fetchGowaQrOrStatus,
   logoutAndDeleteGowaDevice,
+  MIN_QR_HOLD_SECONDS,
   normalizeGowaBaseUrl,
+  requestGowaPairingCode,
   sendGowaTextMessage,
   type GowaClientContext,
 } from './server/gowaClient';
@@ -2131,10 +2134,12 @@ async function startServer() {
       }
 
       if (GOWA_BASE_URL) {
+        const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
         const gowaState = await fetchGowaQrOrStatus(
           getGowaContext(),
           device.gowa_device_id,
-          device.phone_number
+          device.phone_number,
+          { forceRefresh, minHoldSeconds: MIN_QR_HOLD_SECONDS }
         );
 
         await updateDeviceConnection(device.id, gowaState.status, gowaState.phone_number);
@@ -2181,13 +2186,97 @@ async function startServer() {
         status: 'QR_READY',
         phone_number: null,
         qr_link: qrDataUrl,
-        qr_duration: 30,
+        qr_duration: MIN_QR_HOLD_SECONDS,
         gowa_mode: 'sandbox',
       });
     } catch (err: unknown) {
       const e = err as Error & { status?: number };
       console.error('QR proxy error:', e);
       return res.status(e.status || 502).json({ error: e.message || 'Failed to fetch QR code' });
+    }
+  });
+
+  // Read-only connection status check (never resets active QR login handshake)
+  app.get('/api/devices/:deviceId/status', authMiddleware, async (req: AuthedRequest, res) => {
+    const deviceId = String(req.params.deviceId || '');
+    if (!isValidUuid(deviceId)) {
+      return res.status(400).json({ error: 'Invalid device identifier' });
+    }
+
+    try {
+      const device = await findUserDevice(deviceId, req.user!.id);
+      if (!device) {
+        return res.status(404).json({ error: 'Device not found' });
+      }
+
+      if (GOWA_BASE_URL) {
+        const gowaState = await checkGowaDeviceStatus(
+          getGowaContext(),
+          device.gowa_device_id,
+          device.phone_number
+        );
+        await updateDeviceConnection(device.id, gowaState.status, gowaState.phone_number);
+        return res.json({
+          device_id: device.id,
+          gowa_device_id: device.gowa_device_id,
+          status: gowaState.status,
+          phone_number: gowaState.phone_number,
+          gowa_mode: 'live',
+        });
+      }
+
+      const sandboxPaired = sandboxPairedDevices.get(device.gowa_device_id);
+      const isConnected = Boolean(sandboxPaired || device.connection_status === 'CONNECTED');
+      const phone = sandboxPaired?.phone || device.phone_number || (isConnected ? '+14155550192' : null);
+      return res.json({
+        device_id: device.id,
+        gowa_device_id: device.gowa_device_id,
+        status: isConnected ? 'CONNECTED' : 'QR_READY',
+        phone_number: phone,
+        gowa_mode: 'sandbox',
+      });
+    } catch (err: unknown) {
+      const e = err as Error & { status?: number };
+      return res.status(e.status || 502).json({ error: e.message || 'Failed to check device status' });
+    }
+  });
+
+  // Alternative 8-digit phone pairing code login for WhatsApp
+  app.post('/api/devices/:deviceId/login-code', authMiddleware, async (req: AuthedRequest, res) => {
+    const deviceId = String(req.params.deviceId || '');
+    if (!isValidUuid(deviceId)) {
+      return res.status(400).json({ error: 'Invalid device identifier' });
+    }
+
+    const phone = String(req.body?.phone || '').trim();
+    if (!phone) {
+      return res.status(400).json({ error: 'Phone number with country code is required' });
+    }
+
+    try {
+      const device = await findUserDevice(deviceId, req.user!.id);
+      if (!device) {
+        return res.status(404).json({ error: 'Device not found' });
+      }
+
+      if (GOWA_BASE_URL) {
+        const result = await requestGowaPairingCode(getGowaContext(), device.gowa_device_id, phone);
+        return res.json({
+          device_id: device.id,
+          pair_code: result.pair_code,
+          gowa_mode: 'live',
+        });
+      }
+
+      return res.json({
+        device_id: device.id,
+        pair_code: 'DEMO-4829',
+        gowa_mode: 'sandbox',
+      });
+    } catch (err: unknown) {
+      const e = err as Error & { status?: number };
+      console.error('Pairing code error:', e);
+      return res.status(e.status || 502).json({ error: e.message || 'Failed to generate pairing code' });
     }
   });
 
