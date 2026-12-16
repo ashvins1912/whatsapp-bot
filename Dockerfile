@@ -8,7 +8,7 @@ WORKDIR /app
 
 # Install all dependencies needed for Vite + esbuild compilation
 COPY package.json package-lock.json* bun.lock* ./
-RUN npm ci
+RUN if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
 
 # Copy application source and compile React static UI + Node API service
 COPY . .
@@ -24,7 +24,7 @@ ENV NODE_ENV=production
 ENV PORT=3000
 
 COPY package.json package-lock.json* ./
-RUN npm ci --omit=dev && npm cache clean --force
+RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev --no-audit --no-fund; fi && npm cache clean --force
 
 # Copy built React static UI, compiled Node API bundle, SQL schema, and n8n workflow
 COPY --from=builder /app/dist ./dist
