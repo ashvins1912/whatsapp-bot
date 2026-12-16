@@ -125,8 +125,11 @@ RelayWA communicates with Fiber GoWA exclusively from the backend (`server.ts` +
 ### 4C. Pair WhatsApp Inside RelayWA
 1. Open the RelayWA dashboard (`http://localhost:3000`) and go to **Overview & Channels**.
 2. Click **Add Channel → WhatsApp**, enter a label, and click **Pair QR**.
-3. Scan the QR code using **WhatsApp → Linked Devices** on your phone.
-4. Confirm `GET /api/health` returns `"gowa_mode": "live"`. If GOWA returns `404` because a device container was recreated, RelayWA automatically re-registers the `device_id` (`POST /devices`) and retries `/devices/:device_id/login`.
+3. Scan the QR code using **WhatsApp → Linked Devices** on your phone. RelayWA holds the same QR code steady for **at least 2 minutes (120 seconds)** while polling read-only connection status (`/api/devices/:deviceId/status`) every 3 seconds so active scans are never interrupted.
+4. If WhatsApp mobile shows **"Couldn't link device"**:
+   - Switch to the **Link with Phone Number** tab inside the modal to pair with an 8-digit code (`POST /api/devices/:deviceId/login-code`), **or**
+   - Ensure `APP_OS=Chrome` is set on the `gowa` container and your host clock is NTP-synced, then clear any half-paired session if needed (`docker compose stop gowa && docker volume rm <project>_gowa_storage && docker compose up -d gowa`).
+5. Confirm `GET /api/health` returns `"gowa_mode": "live"`. If GOWA returns `404` because a device container was recreated, RelayWA automatically re-registers the `device_id` (`POST /devices`) and retries `/devices/:device_id/login`.
 
 ---
 
