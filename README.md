@@ -19,16 +19,21 @@ Meta Cloud API; operate only authorized accounts and verify provider compatibili
 
 ## Quick start — local Docker Compose
 
-1. Install Docker Engine with Compose v2. Clone this repository and check out the reviewed branch/release.
-2. Copy `.env.example` to `.env` only on a fresh setup. Generate independent secrets using `openssl rand -hex 32`. Set `POSTGRES_PASSWORD`, `JWT_SECRET`, `DATA_ENCRYPTION_KEY`, `INTERNAL_N8N_SECRET`, `WHATSAPP_WEBHOOK_SECRET`, `GOWA_BASIC_AUTH` (username:password), and `N8N_ENCRYPTION_KEY`. Preserve existing database credentials, data encryption key, pairing volume and original n8n encryption key when upgrading.
-3. Set `APP_URL=http://localhost:3000`, `DATABASE_SSL=false` for isolated local Compose, and `TENANT_RLS_ENABLED=true`, `TENANT_RLS_AUTO_PROVISION=true`. Local application owner provisions a restricted tenant role; existing inconsistent cross-tenant foreign keys cause startup to fail rather than delete data.
-4. Run:
+1. Install Docker Engine/Desktop with Compose v2 and Python 3. From a fresh checkout:
 
     ```bash
+    git clone https://github.com/ashvins1912/whatsapp-bot.git
+    cd whatsapp-bot
+    git switch feature/render-microservices-monorepo
+    python3 scripts/setup-local.py
     docker compose up -d --build
     docker compose ps
     curl -fsS http://localhost:3000/api/health
     ```
+
+2. On an existing installation, keep the original `.env`, database, GOWA pairing and n8n volumes. Use `git pull --ff-only` and `docker compose up -d --build`. The setup helper never replaces an existing environment, generates independent secrets on a fresh installation and leaves speech models disabled. If your existing volumes have lost their original environment, recover the original credentials before starting them.
+3. Local Compose always connects to the bundled PostgreSQL on its private bridge with TLS disabled; external/Render databases use `DATABASE_URL` and configured TLS verification. Compose encodes special characters in the database credentials.
+4. Check n8n readiness at `http://localhost:5678/healthz/readiness` and the [local runbook](docs/local-startup.md) if a service is unhealthy.
 
 5. Open **http://localhost:3000**, register, create a WhatsApp channel, scan QR with the authorized phone, verify CONNECTED, activate the bot, and save a known reply rule such as `pricing`. Send one message from a separate authorized handset.
 6. Run the read-only diagnostic with your actual gateway device slug:

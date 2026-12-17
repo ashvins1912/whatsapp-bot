@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
-import { createCustomerFollowup, deleteCustomerFollowup, findChannelWithSecretsBySlug, findCustomerFollowupById, findUserDevice, getPaymentProfile, listCustomerFollowups, listFollowupRules, recordOutboundFollowupDispatch, updateCustomerFollowupStatus, upsertFollowupRule, upsertPaymentProfile } from '../db';
+import { createCustomerFollowup, deleteCustomerFollowup, findChannelWithSecretsBySlug, findCustomerFollowupById, findUserDevice, getPaymentProfile, listCustomerFollowups, listFollowupRules, reserveOutboundFollowupQuota, recordOutboundFollowupResult, updateCustomerFollowupStatus, upsertFollowupRule, upsertPaymentProfile } from '../db';
 import { constantTimeEqualStrings } from '../crypto';
 import { sendGowaTextMessage } from '../gowaClient';
 import { isValidUuid } from '../../src/lib/securityRules';
@@ -8,10 +8,10 @@ import { formatPaymentInstructionsText, isSafeHttpUrl, isValidFollowupStatus, is
 
 import { GOWA_BASE_URL, type AuthedRequest, getGowaContext, authMiddleware } from '../runtime';
 
-export function registerCommerceRoutes(app: express.Express) {
-  async function dispatchFollowupTaskMessage(params: {
+export async function dispatchFollowupTaskMessage(params: {
     userId: string;
     taskId: string;
+    idempotencyKey?: string;
   }): Promise<{
     task: Awaited<ReturnType<typeof findCustomerFollowupById>>;
     rendered_message: string;
@@ -57,11 +57,11 @@ export function registerCommerceRoutes(app: express.Express) {
       paymentInstructions,
     });
 
-    const quotaRes = await recordOutboundFollowupDispatch({
+    if (!device || device.connection_status !== 'CONNECTED') throw new Error('DEVICE_NOT_CONNECTED');
+    const quotaRes = await reserveOutboundFollowupQuota({
       userId: params.userId,
       deviceId: task.device_id,
-      recipientContact: task.customer_contact,
-      messagePreview: `[${task.trigger_type}] #${task.order_id}: ${rendered}`,
+
     });
 
     if (!quotaRes.ok) {
@@ -78,7 +78,7 @@ export function registerCommerceRoutes(app: express.Express) {
             getGowaContext(),
             device.gowa_device_id,
             task.customer_contact,
-            rendered
+            rendered, params.idempotencyKey
           );
           dispatched = true;
         } catch {
@@ -106,10 +106,13 @@ export function registerCommerceRoutes(app: express.Express) {
       }
     }
 
-    const updatedTask = await updateCustomerFollowupStatus(params.userId, task.id, {
+    await recordOutboundFollowupResult({
+      userId: params.userId, deviceId: task.device_id, recipientContact: task.customer_contact, sent: dispatched
+    });
+    const updatedTask = dispatched ? await updateCustomerFollowupStatus(params.userId, task.id, {
       status: 'SENT',
       last_message_sent: rendered,
-    });
+    }) : task;
 
     return {
       task: updatedTask,
@@ -120,6 +123,7 @@ export function registerCommerceRoutes(app: express.Express) {
     };
   }
 
+export function registerCommerceRoutes(app: express.Express) {
   app.get('/api/payments/profile', authMiddleware, async (req: AuthedRequest, res) => {
     try {
       const profile = await getPaymentProfile(req.user!.id);
@@ -382,7 +386,7 @@ export function registerCommerceRoutes(app: express.Express) {
           userId: found.device.user_id,
           taskId: task.id,
         });
-        return res.status(201).json({ ok: true, auto_sent: true, ...dispatchedRes });
+        return res.status(201).json({ ok: true, auto_sent: dispatchedRes.dispatched, ...dispatchedRes });
       }
 
       return res.status(201).json({ ok: true, auto_sent: false, task });

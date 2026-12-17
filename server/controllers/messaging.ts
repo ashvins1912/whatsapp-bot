@@ -8,7 +8,7 @@ import { validAudioPath } from '../voiceReply.mjs';
 import { verifyGowaWebhook, normalizeGowaWebhook, dispatchToN8n } from '../gowaWebhook.mjs';
 import { composeAffectiveScenarioReply, type BotResponseLanguage, type BusinessMode } from '../../src/lib/affectiveEngine';
 import { matchKeywordIntelligent } from '../../src/lib/intelligentMatcher';
-import { INTERNAL_N8N_SECRET, GOWA_BASE_URL, GOWA_WEBHOOK_SECRET, N8N_INBOUND_URL, type AuthedRequest, type RawBodyRequest, authMiddleware, adminMiddleware, internalSecretMiddleware, resolveRequestCurrency } from '../runtime';
+import { INTERNAL_N8N_SECRET, GOWA_BASE_URL, GOWA_WEBHOOK_SECRET, N8N_INBOUND_URL, OWNER_COMMANDS_ENABLED, type AuthedRequest, type RawBodyRequest, authMiddleware, adminMiddleware, internalSecretMiddleware, resolveRequestCurrency } from '../runtime';
 
 export function registerMessagingRoutes(app: express.Express) {
   app.get('/api/admin/delivery-review', authMiddleware, adminMiddleware, async (_req, res) => {
@@ -32,9 +32,9 @@ export function registerMessagingRoutes(app: express.Express) {
   app.post('/api/webhooks/gowa/inbound', async (req: RawBodyRequest, res) => {
     if (!GOWA_WEBHOOK_SECRET || !N8N_INBOUND_URL) return res.status(503).json({error:'Inbound integration unavailable'});
     if (!verifyGowaWebhook(req.rawBody, req.headers, GOWA_WEBHOOK_SECRET)) return res.status(401).json({error:'Invalid GOWA signature'});
-    const event = normalizeGowaWebhook(req.body,true);
+    const event = normalizeGowaWebhook(req.body,true,OWNER_COMMANDS_ENABLED);
     if (event.kind === 'ignored') return res.json({ignored:true});
-    if (event.kind !== 'message') return res.status(400).json({error:'Invalid GOWA message'});
+    if (event.kind !== 'message' && event.kind !== 'owner') return res.status(400).json({error:'Invalid GOWA message'});
     try {
       const result=await dispatchToN8n(N8N_INBOUND_URL, INTERNAL_N8N_SECRET, event.body, trackedFetch("n8n_dispatch"));
       return res.status(result.queued?202:200).json(result);

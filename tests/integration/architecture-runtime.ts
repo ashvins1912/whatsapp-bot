@@ -22,7 +22,7 @@ const env={...process.env, NODE_ENV:'production',DATABASE_URL:database,DATABASE_
   JWT_SECRET:'fixture-jwt-not-production-123456789',DATA_ENCRYPTION_KEY:key,INTERNAL_N8N_SECRET:secret,
   ADMIN_BOOTSTRAP_PASSCODE:'fixture-admin-only', CORS_ALLOWED_ORIGINS:'https://fixture.invalid',
   WHATSAPP_WEBHOOK_SECRET:signing, GOWA_BASIC_AUTH:'fixture:fixture', GOWA_PRIVATE_HOST:'127.0.0.1',
-  GOWA_TLS_REQUIRED:'false',GOWA_TLS_PINS:'',VOICE_ENABLED:'false',VOICE_MIC_ORIGIN:'https://voice.example.invalid',GEMINI_API_KEY:'',
+  GOWA_TLS_REQUIRED:'false',GOWA_TLS_PINS:'',VOICE_ENABLED:'false',OWNER_COMMANDS_ENABLED:'true',VOICE_MIC_ORIGIN:'https://voice.example.invalid',GEMINI_API_KEY:'',
   TENANT_RLS_ENABLED:'true',TENANT_RLS_AUTO_PROVISION:'true',INBOUND_QUEUE_ENABLED:'true',
   RELAYWA_SPLIT_DEPLOYMENT:'true',METRICS_TOKEN:'fixture-metrics-token', OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:''};
 const delay=(ms:number)=>new Promise(r=>setTimeout(r,ms));
@@ -50,8 +50,8 @@ const auth=(token:string)=>({authorization:'Bearer '+token});
 async function register(name:string){
  const r=await post('/api/auth/register',{name,email:name+'@example.invalid',password:'FixtureOnly!123'});assert.equal(r.status,201);return await r.json() as any;
 }
-function signed(messageId:string,phone='15550000002',fields:Record<string,unknown>={}){
- const event={event:'message',device_id:'architecture-a',payload:{id:messageId,chat_id:phone+'@s.whatsapp.net',from:phone+'@s.whatsapp.net',is_from_me:false,body:'PRCIE',...fields}};
+function signed(messageId:string,phone='15550000002',fields:Record<string,unknown>={},deviceJid?:string){
+ const event={event:'message',device_id:'architecture-a',device_jid:deviceJid,payload:{id:messageId,chat_id:phone+'@s.whatsapp.net',from:phone+'@s.whatsapp.net',is_from_me:false,body:'PRCIE',...fields}};
  const raw=JSON.stringify(event),ts=String(Math.floor(Date.now()/1000));
  return fetch(origin+'/api/webhooks/gowa/inbound',{method:'POST',headers:{'content-type':'application/json','x-webhook-timestamp':ts,
   'x-hub-signature-256':'sha256='+createHmac('sha256',signing).update(raw).digest('hex'),
@@ -70,7 +70,8 @@ try{
  const nw=await listen(createServer(async(req,res)=>{
   assert.equal(req.url,'/webhook/gowa-inbound');
   let b='';for await(const c of req)b+=c;
-  const reply=await post('/api/internal/n8n/process-and-send',JSON.parse(b),{'x-internal-secret':String(req.headers['x-internal-secret']),traceparent:String(req.headers.traceparent)});
+  const data=JSON.parse(b);
+  const reply=await post(data.owner_command?'/api/internal/n8n/owner-command':'/api/internal/n8n/process-and-send',data,{'x-internal-secret':String(req.headers['x-internal-secret']),traceparent:String(req.headers.traceparent)});
   res.writeHead(reply.status,{'content-type':'application/json'});res.end(await reply.text());
  }));
  const collector=await listen(createServer(async(req,res)=>{
@@ -202,6 +203,24 @@ try{
  await poll(()=>state('keyboard-limit'),x=>x==='SKIPPED');
  assert.equal(sends,11);
  assert.equal(await sessionCount(),before);
+ // Restore quota for synthetic owner tests, bypassing speech and regular customer workflow.
+ await pool.query("UPDATE subscriptions SET monthly_message_limit=100 WHERE user_id=$1",[a.user.id]);
+ const owner='919999999999@s.whatsapp.net';
+ const own=(id:string,body:string,patch:Record<string,unknown>={})=>signed(id,'919999999999',{body,is_from_me:true,...patch},owner);
+ assert.equal((await post('/api/internal/n8n/owner-command',{})).status,401);
+ assert.deepEqual(await (await own('owner-api-echo','remind +15550000002',{source:'api'})).json(),{ignored:true});
+ assert.deepEqual(await (await own('owner-group','remind +15550000002',{chat_id:'123@g.us'})).json(),{ignored:true});
+ assert.deepEqual(await (await own('owner-manual','remind +15550000002')).json(),{handled:true,sent:true,deduplicated:false,reason:'OWNER_CUSTOMER_SENT'});
+ assert.equal(sends,13);
+ assert.deepEqual(await (await own('owner-manual','remind +15550000002')).json(),{handled:true,sent:false,deduplicated:true,reason:'OWNER_COMMAND_ALREADY_CLAIMED'});
+ assert.equal(sends,13);
+ const tasks=await pool.query("SELECT status,customer_contact FROM customer_followups WHERE user_id=$1",[a.user.id]);
+ assert.deepEqual(tasks.rows,[{status:'SENT',customer_contact:'15550000002'}]);
+ assert.deepEqual(await (await own('owner-failure','remind +15550000003')).json(),{handled:true,sent:false,deduplicated:false,reason:'OWNER_DELIVERY_UNCONFIRMED'});
+ assert.equal(sends,15);
+ assert.equal((await pool.query("SELECT status FROM customer_followups WHERE customer_contact='15550000003'")).rows[0].status,'SCHEDULED');
+ assert.equal((await pool.query("SELECT count(*)::int n FROM message_logs WHERE status='FAILED' AND recipient_phone='15550000003'")).rows[0].n,1);
+ console.log('Owner command PASS: authenticated phone event, API echo and group suppression, durable duplicate guard, customer and owner sends, failed acknowledgement remains unsent.');
  console.log('Keyboard guidance PASS: saved mode, connected destination, audio metadata, duplicate, text matching, quota and unchanged menu sessions.');
  console.log('Numbered fallback passed: free prompt, exact choice, expiry, restart, single use and scoped mic destination.');
  console.log('Voice menu PASS: buttons, list, cross-sender rejection, duplicate tap, quota, disabled mode, no media fetch.');

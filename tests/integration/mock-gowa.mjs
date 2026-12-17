@@ -30,8 +30,10 @@ http.createServer(async (req,res)=>{
     const data=JSON.parse(body);
     if(typeof data.message!=='string'||!data.message.trim()) return reply(400,{});
     if(req.headers['x-device-id']==='fixture-keyboard'){
-      if(data.phone!=='15550000002')return reply(400,{});
-      if(data.message==='Fixture keyboard price')keyword++;
+      if(data.phone==='919999999999' && data.message.includes('Reminder sent to +15550000002')) {}
+      else if(data.phone==='15550000002' && !data.message.includes('Fixture') && /reorder|reminder|stock|order/i.test(data.message)) {}
+      else if(data.phone!=='15550000002')return reply(400,{});
+      else if(data.message==='Fixture keyboard price')keyword++;
       else if(data.message.includes('microphone on your phone keyboard')&&data.message.includes('https://wa.me/919999999999?text=pricing'))fallback++;
       else return reply(400,{});
     } else if(req.headers['x-device-id']==='fixture-voice-hi'){

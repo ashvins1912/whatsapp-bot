@@ -37,6 +37,8 @@ services:
         sync: false
       - key: CORS_ALLOWED_ORIGINS
         sync: false
+      - key: OWNER_COMMANDS_ENABLED
+        value: "false"
       - key: GOWA_BASE_URL
         sync: false
       - key: N8N_INBOUND_URL

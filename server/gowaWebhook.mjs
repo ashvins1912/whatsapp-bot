@@ -22,12 +22,23 @@ export function verifyGowaWebhook(raw, headers, secret, now = Date.now()) {
 }
 
 // Only verified one-to-one text or OGG voice messages with a confirmed phone or direct LID JID are eligible.
-export function normalizeGowaWebhook(event, allowAudioMetadata = false) {
+export function normalizeGowaWebhook(event, allowAudioMetadata = false, allowOwnerCommands = false) {
   if (!event || typeof event !== 'object' || typeof event.event !== 'string') return { kind: 'invalid' };
   if (event.event !== 'message') return { kind: 'ignored' };
   const p = event.payload;
   if (!p || typeof p !== 'object' || typeof p.is_from_me !== 'boolean') return { kind: 'invalid' };
-  if (p.is_from_me) return { kind: 'ignored' };
+  if (p.is_from_me) {
+    // v10.5 API-originated outgoing callbacks carry source=api. Never execute them.
+    if (!allowOwnerCommands || p.source === 'api' || event.source === 'api') return {kind:'ignored'};
+    const phoneJid=/^[1-9]\d{6,14}@s\.whatsapp\.net$/;
+    if (!phoneJid.test(p.chat_id||'') || !phoneJid.test(p.from||'') ||
+        p.from !== event.device_jid || typeof p.body !== 'string' || !p.body.trim() ||
+        p.audio!==undefined || p.selection!==undefined || p.interactive_reply!==undefined) return {kind:'ignored'};
+    if(typeof event.device_id!=='string'||!event.device_id.trim()||event.device_id.length>100||
+       typeof p.id!=='string'||!p.id.trim()||p.id.length>200||p.body.trim().length>500) return {kind:'invalid'};
+    return {kind:'owner',body:{owner_command:true,gowa_device_id:event.device_id,chat_jid:p.chat_id,
+      sender_jid:p.from,owner_jid:event.device_jid,message_id:p.id,message_text:p.body.trim()}};
+  }
   if (typeof p.chat_id !== 'string' || typeof p.from !== 'string') return { kind: 'invalid' };
   const direct = /^(\d{5,15})@s\.whatsapp\.net$/;
   const lid = /^\d{5,20}@lid$/;
@@ -89,7 +100,9 @@ export async function dispatchToN8n(url, secret, body, fetchImpl = fetch) {
     throw new Error('Invalid n8n delivery acknowledgement');
   }
   const reason=typeof result.reason==='string' && /^[A-Z0-9_]{1,64}$/.test(result.reason) ? result.reason : undefined;
-  return { sent: result.sent, deduplicated: result.deduplicated === true, ...(reason ? {reason}: {}) };
+  if(body.owner_command===true && typeof result.handled!=='boolean')throw Error('Invalid owner acknowledgement');
+  return { sent: result.sent, deduplicated: result.deduplicated === true,
+    ...(body.owner_command===true?{handled:result.handled}:{}), ...(reason ? {reason}: {}) };
 }
 
 export function deliveryKey(device, id) {

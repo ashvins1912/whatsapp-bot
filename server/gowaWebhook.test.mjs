@@ -195,3 +195,22 @@ test('GOWA metadata and native selection reach n8n without URL or display text',
   for(const input of [{selection:{kind:'list',selected_id:'unknown'}},{interactive_reply:{kind:'native_flow',response_json:'{'}}])
     assert.equal(normalizeGowaWebhook({...fixture,payload:{...fixture.payload,...input}},true).kind,'ignored');
 });
+
+test('owner commands require explicit enable and verified phone-origin text, never API echoes',async()=>{
+  const owner='919999999999@s.whatsapp.net';
+  const event={...fixture,device_jid:owner,payload:{...fixture.payload,is_from_me:true,from:owner,chat_id:owner,body:'remind +15550000002'}};
+  assert.equal(normalizeGowaWebhook(event,true).kind,'ignored');
+  const result=normalizeGowaWebhook(event,true,true);
+  assert.equal(result.kind,'owner');
+  assert.deepEqual(result.body,{owner_command:true,gowa_device_id:fixture.device_id,chat_jid:owner,sender_jid:owner,owner_jid:owner,message_id:fixture.payload.id,message_text:'remind +15550000002'});
+  for(const patch of [{source:'api'},{chat_id:'123@g.us'},{from:'15550000002@s.whatsapp.net'},{audio:'statics/media/file.ogg'}])
+    assert.equal(normalizeGowaWebhook({...event,payload:{...event.payload,...patch}},true,true).kind,'ignored');
+  assert.equal(normalizeGowaWebhook({...event,source:'api'},true,true).kind,'ignored');
+  const http=workflow.nodes[1].parameters;
+  const input={body:{...result.body,untrusted:'discard'},headers:{'x-internal-secret':'fixture'}};
+  assert.equal(evaluate(http.url,input,{BACKEND_URL:'https://api.example/'}),'https://api.example/api/internal/n8n/owner-command');
+  assert.deepEqual(JSON.parse(evaluate(http.jsonBody,input)),result.body);
+  assert.equal(evaluate(http.headerParameters.parameters[0].value,{headers:{}}),'');
+  const ack=await dispatchToN8n('http://n8n:5678'+N8N_PATH,'key',result.body,async()=>Response.json({handled:true,allowed:true,sent:true,reason:'OWNER_CUSTOMER_SENT'}));
+  assert.deepEqual(ack,{handled:true,sent:true,deduplicated:false,reason:'OWNER_CUSTOMER_SENT'});
+});

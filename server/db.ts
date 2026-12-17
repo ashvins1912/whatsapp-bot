@@ -1,3 +1,4 @@
+import { resolveDatabaseUrl } from './databaseConfig';
 import { effectiveVoiceMode } from './services/voiceMenu';
 import { scopedQuery, scopedConnect, tenantRlsEnabled, verifyTenantRole } from './tenantScope';
 import fs from 'node:fs';
@@ -178,7 +179,7 @@ export interface QuotaConsumeResult {
   messages_used_this_cycle?: number;
 }
 
-const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
+const DATABASE_URL = resolveDatabaseUrl(process.env);
 let pgPool: pg.Pool | null = null;
 let sqliteDb: DatabaseSync | null = null;
 let fieldKey: Buffer = getFieldEncryptionKey(process.env.JWT_SECRET || 'relaywa-ephemeral-dev-key');
@@ -3194,14 +3195,10 @@ export async function deleteCustomerFollowup(userId: string, taskId: string): Pr
   return Number(info.changes) > 0;
 }
 
-export async function recordOutboundFollowupDispatch(params: {
+export async function reserveOutboundFollowupQuota(params: {
   userId: string;
   deviceId: string;
-  recipientContact: string;
-  messagePreview: string;
 }): Promise<{ ok: boolean; remaining_quota: number; reason?: 'QUOTA_EXCEEDED' | 'SUBSCRIPTION_INACTIVE' }> {
-  const cleanRecipient = params.recipientContact.trim().slice(0, 40) || 'Customer';
-  const preview = params.messagePreview.trim().slice(0, 240);
   const now = new Date().toISOString();
 
   if (pgPool) {
@@ -3216,6 +3213,7 @@ export async function recordOutboundFollowupDispatch(params: {
         await client.query('ROLLBACK');
         return { ok: false, remaining_quota: 0, reason: 'SUBSCRIPTION_INACTIVE' };
       }
+      await client.query("UPDATE subscriptions SET messages_used_this_cycle=0,cycle_reset_at=NOW()+INTERVAL '30 days' WHERE user_id=$1 AND cycle_reset_at<=NOW()",[params.userId]);
       const upd = await client.query(
         `UPDATE subscriptions
          SET messages_used_this_cycle = messages_used_this_cycle + 1, updated_at = NOW()
@@ -3227,11 +3225,6 @@ export async function recordOutboundFollowupDispatch(params: {
         await client.query('ROLLBACK');
         return { ok: false, remaining_quota: 0, reason: 'QUOTA_EXCEEDED' };
       }
-      await client.query(
-        `INSERT INTO message_logs (user_id, device_id, recipient_phone, direction, status, message_preview)
-         VALUES ($1, $2, $3, 'OUTBOUND', 'SENT', $4)`,
-        [params.userId, params.deviceId, cleanRecipient, preview]
-      );
       await client.query('COMMIT');
       const r = upd.rows[0];
       return {
@@ -3256,6 +3249,7 @@ export async function recordOutboundFollowupDispatch(params: {
       db.exec('ROLLBACK');
       return { ok: false, remaining_quota: 0, reason: 'SUBSCRIPTION_INACTIVE' };
     }
+    db.prepare("UPDATE subscriptions SET messages_used_this_cycle=0,cycle_reset_at=? WHERE user_id=? AND cycle_reset_at<=?").run(new Date(Date.now()+30*86400000).toISOString(),params.userId,now);
     const upd = db
       .prepare(
         `UPDATE subscriptions
@@ -3267,10 +3261,6 @@ export async function recordOutboundFollowupDispatch(params: {
       db.exec('ROLLBACK');
       return { ok: false, remaining_quota: 0, reason: 'QUOTA_EXCEEDED' };
     }
-    db.prepare(
-      `INSERT INTO message_logs (id, user_id, device_id, recipient_phone, direction, status, message_preview, created_at)
-       VALUES (?, ?, ?, ?, 'OUTBOUND', 'SENT', ?, ?)`
-    ).run(crypto.randomUUID(), params.userId, params.deviceId, cleanRecipient, preview, now);
     db.exec('COMMIT');
     return {
       ok: true,
@@ -3282,6 +3272,26 @@ export async function recordOutboundFollowupDispatch(params: {
   }
 }
 
+
+
+/** The quota reservation happens before send; only an acknowledged send is logged as SENT. */
+export async function recordOutboundFollowupResult(params:{userId:string; deviceId:string; recipientContact:string; sent:boolean}) {
+  const status=params.sent?'SENT':'FAILED';
+  const recipient=params.recipientContact.trim().slice(0,40);
+  if(pgPool) {
+    await scopedQuery(pgPool,"INSERT INTO message_logs (user_id,device_id,recipient_phone,direction,status,message_preview) VALUES($1,$2,$3,'OUTBOUND',$4,'')",[params.userId,params.deviceId,recipient,status]);
+  } else {
+    sqliteDb!.prepare("INSERT INTO message_logs (id,user_id,device_id,recipient_phone,direction,status,message_preview,created_at) VALUES(?,?,?,?,'OUTBOUND',?,'',?)").run(crypto.randomUUID(),params.userId,params.deviceId,recipient,status,new Date().toISOString());
+  }
+}
+
+/** Atomic pre-send claim. A claimed owner command is never automatically replayed. */
+export async function claimOwnerCommandKey(device:string,id:string):Promise<boolean> {
+  if(!pgPool)throw Error('Owner command delivery requires PostgreSQL');
+  const key=crypto.createHash('sha256').update(JSON.stringify(['owner-command-v1',device,id])).digest('hex');
+  const result=await scopedQuery(pgPool,"INSERT INTO webhook_idempotency (idempotency_key,gowa_device_id,response_json) VALUES($1,$2,$3::jsonb) ON CONFLICT DO NOTHING RETURNING idempotency_key",[key,device,JSON.stringify({owner_command_claimed:true})]);
+  return result.rowCount===1;
+}
 
 export async function claimInboundDelivery(device: string, id: string, sender: string, message: string): Promise<string> {
   if (!pgPool) throw new Error('Durable delivery requires PostgreSQL');

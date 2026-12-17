@@ -78,3 +78,12 @@ typed.device_id='fixture-keyboard';
 assert.deepEqual(await (await signed(typed)).json(),{sent:true,deduplicated:false});
 assert.deepEqual(await (await fetch('http://mock-gowa:3000/counts')).json(),{requests:10,accepted:9,keyword:3,fallback:3,lid:1,voiceHi:1,voiceMixed:1});
 console.log('Keyboard guidance passed through real n8n: missing media, URL-only audio, duplicate and fuzzy text reply.');
+
+const ownerJid='919999999999@s.whatsapp.net';
+const ownerEvent=payload('owner-fixture', '919999999999','remind +15550000002');
+ownerEvent.device_id='fixture-keyboard'; ownerEvent.device_jid=ownerJid; ownerEvent.payload.is_from_me=true;
+const echo={...ownerEvent,payload:{...ownerEvent.payload,id:'owner-echo',source:'api'}};
+assert.deepEqual(await (await signed(echo)).json(),{ignored:true});
+assert.deepEqual(await (await signed(ownerEvent)).json(),{handled:true,sent:true,deduplicated:false,reason:'OWNER_CUSTOMER_SENT'});
+assert.deepEqual(await (await signed(ownerEvent)).json(),{handled:true,sent:false,deduplicated:true,reason:'OWNER_COMMAND_ALREADY_CLAIMED'});
+console.log('Owner command passed through real n8n, with API echo and replay rejected.');

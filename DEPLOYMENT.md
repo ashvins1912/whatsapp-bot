@@ -82,15 +82,14 @@ This creates and indexes all 8 required tables:
 This repository includes a production **`Dockerfile`** (which compiles the React.js static UI into `dist/`, bundles the Node.js Express API into `dist-server/server.mjs`, and runs `npm start`) and **`docker-compose.yml`** to start all four services together:
 
 ```bash
-# Ensure required secrets are populated in .env first:
-# POSTGRES_PASSWORD, JWT_SECRET, DATA_ENCRYPTION_KEY, INTERNAL_N8N_SECRET, GOWA_BASIC_AUTH
+python3 scripts/setup-local.py  # Fresh install only; existing .env is preserved
 docker compose up -d --build
 ```
 
 Services started by `docker compose`:
 - **`relaywa` (`http://localhost:3000`)**: Built from `Dockerfile` (`NODE_ENV=production`, `npm start`), serving the compiled React.js static UI and Node.js API/webhook gateway (`/api/*`, `/widget.js`, `/api/webhooks/telegram/:slug`, `/api/webhooks/instagram/:slug`).
-- **`gowa` (`127.0.0.1:3001` internal to host)**: `aldinokemal2104/go-whatsapp-web-multidevice:latest` with persistent session storage and `WHATSAPP_WEBHOOK=http://n8n:5678/webhook/gowa-multi`.
-- **`n8n` (`http://localhost:5678`)**: `n8nio/n8n:latest` wired with `BACKEND_URL=http://relaywa:3000`, `GOWA_BASE_URL=http://gowa:3000`, and `/n8n` mounted read-only at `/workflows`.
+- **`gowa` (`127.0.0.1:3001` internal to host)**: `aldinokemal2104/go-whatsapp-web-multidevice:v10.5.0` with persistent session storage and `WHATSAPP_WEBHOOK=http://relaywa:3000/api/webhooks/gowa/inbound`.
+- **`n8n` (`http://localhost:5678`)**: managed image from `services/n8n/Dockerfile`, with `BACKEND_URL=http://relaywa:3000`, shared internal authentication and automatic workflow import/publish.
 - **`postgres`**: `postgres:16-alpine` automatically initialized from `./backend/schema.sql`.
 
 ---
@@ -102,7 +101,7 @@ RelayWA communicates with Fiber GoWA exclusively from the backend (`server.ts` +
 
 1. **Docker Compose (automatic):** `docker-compose.yml` already sets:
    - `GOWA_BASE_URL=http://gowa:3000` and `GOWA_BASIC_AUTH=${GOWA_BASIC_AUTH}` on `relaywa`
-   - `APP_BASIC_AUTH=${GOWA_BASIC_AUTH}` and `WHATSAPP_WEBHOOK=http://n8n:5678/webhook/gowa-multi` on `gowa`
+   - `APP_BASIC_AUTH=${GOWA_BASIC_AUTH}` and `WHATSAPP_WEBHOOK=http://relaywa:3000/api/webhooks/gowa/inbound` on `gowa`
 2. **External Fiber GoWA Server (optional):** If running Fiber GoWA outside Compose, set these in RelayWA's `.env` and start Fiber GoWA with matching values:
    - In RelayWA `.env`:
      - `GOWA_BASE_URL="http://your-gowa-host:3001"` (no trailing path mismatch; `/devices` and `/send/message` are appended automatically)

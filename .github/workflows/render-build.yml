@@ -131,3 +131,11 @@ jobs:
           RELAYWA_ARCHITECTURE_TEST: '1'
           ARCHITECTURE_TEST_DATABASE_URL: postgresql://postgres:fixture@127.0.0.1:5432/relaywa_architecture
         run: node --import tsx tests/integration/architecture-runtime.ts
+
+  local-compose:
+    runs-on: ubuntu-latest
+    needs: application
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fresh local Docker Compose startup and private service checks
+        run: bash scripts/test-local-compose.sh

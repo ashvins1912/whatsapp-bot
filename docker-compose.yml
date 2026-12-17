@@ -127,8 +127,12 @@ services:
       NODE_ENV: production
       PORT: 3000
       APP_URL: ${APP_URL:-http://localhost:3000}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-relaywa_user}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-relaywa}
-      DATABASE_SSL: ${DATABASE_SSL:-false}
+      RELAYWA_DB_HOST: postgres
+      RELAYWA_DB_USER: ${POSTGRES_USER:-relaywa_user}
+      RELAYWA_DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      RELAYWA_DB_NAME: ${POSTGRES_DB:-relaywa}
+      # The bundled PostgreSQL service is on the private bridge and has no TLS listener.
+      DATABASE_SSL: "false"
       DATABASE_SSL_REJECT_UNAUTHORIZED: ${DATABASE_SSL_REJECT_UNAUTHORIZED:-true}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:?Set DATA_ENCRYPTION_KEY in .env}
@@ -144,6 +148,7 @@ services:
       METRICS_TOKEN: ${METRICS_TOKEN:-}
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}
       VOICE_MIC_ORIGIN: ${VOICE_MIC_ORIGIN:-}
+      OWNER_COMMANDS_ENABLED: ${OWNER_COMMANDS_ENABLED:-false}
       VOICE_ENABLED: ${VOICE_ENABLED:-false}
       VOICE_URL: http://voice:8090/recognize
       VOICE_INTERNAL_SECRET: ${VOICE_INTERNAL_SECRET:-}
