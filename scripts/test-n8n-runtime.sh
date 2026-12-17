@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# CI-only: real API, n8n, PostgreSQL and a synthetic GOWA REST contract.
+set -euo pipefail
+: "${API_IMAGE:=relaywa-api-ci}"
+: "${N8N_IMAGE:=relaywa-n8n-ci}"
+: "${POSTGRES_IMAGE:=postgres:16-alpine}"
+: "${GOWA_IMAGE:=relaywa-gowa-ci}"
+prefix="relaywa-test-$$"
+net="$prefix-net"
+pg="$prefix-pg"
+api="$prefix-api"
+n8n="$prefix-n8n"
+gowa="$prefix-gowa"
+provider="$prefix-provider"
+cleanup() {
+  local code=$?
+  if [ "$code" -ne 0 ]; then
+    # Only synthetic isolated fixture logs; don't use this script with production credentials.
+    docker logs "$api" 2>&1 | tail -80 || true
+    docker logs "$n8n" 2>&1 | tail -80 || true
+  fi
+  docker rm -f -v "$n8n" "$api" "$gowa" "$provider" "$pg" >/dev/null 2>&1 || true
+  docker network rm "$net" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+docker image inspect "$POSTGRES_IMAGE" >/dev/null
+docker network create --internal "$net" >/dev/null
+docker run -d --name "$pg" --network "$net" --network-alias pg \
+  -e POSTGRES_PASSWORD=fixture -e POSTGRES_DB=relaywa "$POSTGRES_IMAGE" >/dev/null
+for i in $(seq 1 60); do
+  if docker exec "$pg" pg_isready -U postgres -d relaywa >/dev/null; then break; fi
+  sleep 2
+done
+docker exec "$pg" pg_isready -U postgres -d relaywa
+# Exercise migration from the earliest delivery-ledger schema rather than only fresh install.
+docker exec "$pg" psql -U postgres -d relaywa -v ON_ERROR_STOP=1 -c \
+  "CREATE TABLE inbound_delivery (device_id text NOT NULL,message_id text NOT NULL,state text NOT NULL CHECK (state IN ('PROCESSING','SENDING','SENT','SKIPPED','REVIEW')),updated_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(device_id,message_id));"
+docker run -d --name "$gowa" --network "$net" --network-alias mock-gowa \
+  --mount "type=bind,src=$PWD/tests/integration/mock-gowa.mjs,dst=/fixture.mjs,readonly" \
+  --entrypoint node "$API_IMAGE" /fixture.mjs >/dev/null
+docker run -d --name "$api" --network "$net" --network-alias relaywa \
+  --mount "type=bind,src=$PWD/tests/integration/gowa-n8n-runtime.mjs,dst=/runtime.mjs,readonly" \
+  -e DATABASE_URL=postgresql://postgres:fixture@pg:5432/relaywa -e DATABASE_SSL=false \
+  -e JWT_SECRET=fixture-jwt-key-not-production-at-all -e DATA_ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+  -e ADMIN_BOOTSTRAP_PASSCODE=fixture-only -e CORS_ALLOWED_ORIGINS=https://fixture.invalid \
+  -e INTERNAL_N8N_SECRET=fixture-internal-secret-no-production \
+  -e WHATSAPP_WEBHOOK_SECRET=fixture-gowa-signing-secret-no-production \
+  -e GOWA_BASE_URL=http://mock-gowa:3000 -e GOWA_PRIVATE_HOST=mock-gowa -e GOWA_BASIC_AUTH=fixture:fixture \
+  -e N8N_INBOUND_URL=http://n8n:5678/webhook/gowa-inbound "$API_IMAGE" >/dev/null
+for i in $(seq 1 60); do
+  if docker exec "$api" node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then break; fi
+  sleep 2
+done
+docker exec "$api" node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+docker exec -i "$pg" psql -U postgres -d relaywa -v ON_ERROR_STOP=1 <<'SQL'
+INSERT INTO users(id,email,password_hash,name) VALUES('01000000-0000-4000-8000-000000000001','fixture@example.invalid','not-a-login','Fixture');
+INSERT INTO subscriptions(user_id) VALUES('01000000-0000-4000-8000-000000000001');
+INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status,welcome_message) VALUES('01000000-0000-4000-8000-000000000001','fixture-device',true,'CONNECTED','Fixture welcome');
+SQL
+docker run -d --name "$n8n" --network "$net" --network-alias n8n \
+  -e N8N_ENCRYPTION_KEY=fixture-n8n-encryption-key-not-production -e N8N_DIAGNOSTICS_ENABLED=false \
+  -e N8N_VERSION_NOTIFICATIONS_ENABLED=false -e N8N_BLOCK_ENV_ACCESS_IN_NODE=false \
+  -e EXECUTIONS_DATA_SAVE_ON_SUCCESS=none -e EXECUTIONS_DATA_SAVE_ON_ERROR=none \
+  -e EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS=false -e BACKEND_URL=http://relaywa:3000 \
+  -e RELAYWA_ALLOW_PRIVATE_HTTP=true -e INTERNAL_N8N_SECRET=fixture-internal-secret-no-production "$N8N_IMAGE" >/dev/null
+for i in $(seq 1 90); do
+  if docker exec "$api" node -e "fetch('http://n8n:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then break; fi
+  sleep 2
+done
+# Read-only real GOWA startup/API check. No pairing, real account or send is attempted.
+docker run -d --name "$provider" --network "$net" --network-alias real-gowa \
+  -e APP_BASIC_AUTH=fixture:fixture -e WHATSAPP_WEBHOOK=http://relaywa:3000/api/webhooks/gowa/inbound \
+  -e WHATSAPP_WEBHOOK_SECRET=fixture-gowa-signing-secret-no-production \
+  -e WHATSAPP_WEBHOOK_EVENTS=message "$GOWA_IMAGE" >/dev/null
+for i in $(seq 1 45); do
+  if docker exec "$api" node -e "fetch('http://real-gowa:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then break; fi
+  sleep 2
+done
+docker exec "$api" node -e "const u='http://real-gowa:3000';(async()=>{let h=await fetch(u+'/health');if(!h.ok)throw Error('GOWA health');let r=await fetch(u+'/devices');if(r.status!==401)throw Error('GOWA basic auth not enforced');r=await fetch(u+'/devices',{headers:{Authorization:'Basic '+Buffer.from('fixture:fixture').toString('base64')}});if(!r.ok)throw Error('GOWA authenticated devices');const d=await r.json();if(d.code!=='SUCCESS'||!Array.isArray(d.results?.data))throw Error('GOWA device response contract')})().catch(e=>{console.error(e.message);process.exit(1)})"
+docker exec "$api" node /runtime.mjs
+# Assert actual durable state, quota, and no false SENT log (failure stays REVIEW).
+actual=$(docker exec "$pg" psql -U postgres -d relaywa -At -v ON_ERROR_STOP=1 -c \
+  "SELECT state||':'||COALESCE(provider_message_id,'') FROM inbound_delivery ORDER BY message_id; SELECT messages_used_this_cycle FROM subscriptions; SELECT count(*) FROM message_logs WHERE status='SENT'; SELECT count(*) FROM inbound_delivery WHERE payload_enc LIKE 'enc:v1:%' AND reply_enc LIKE 'enc:v1:%';")
+expected=$'SENT:fixture-provider-1\nREVIEW:\n2\n1\n2'
+test "$actual" = "$expected" || { printf 'Unexpected fixture DB state:\n%s\n' "$actual"; exit 1; }
+# Verify persistent volume workflow stays active after restart.
+docker restart "$n8n" >/dev/null
+for i in $(seq 1 90); do
+  if docker exec "$api" node -e "fetch('http://n8n:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then break; fi
+  sleep 2
+done
+docker exec "$api" node -e "fetch('http://n8n:5678/webhook/gowa-inbound',{method:'POST',headers:{'content-type':'application/json','x-internal-secret':'fixture-internal-secret-no-production'},body:JSON.stringify({gowa_device_id:'fixture-device',sender_phone:'15550000002',message_text:'Hello',message_id:'id-1'})}).then(async r=>{const j=await r.json();if(!r.ok||j.deduplicated!==true||j.sent!==true)process.exit(1)}).catch(()=>process.exit(1))"
+echo "Synthetic CI production integration and restart gates passed."

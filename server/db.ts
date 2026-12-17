@@ -305,6 +305,7 @@ export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; s
     return { engine: 'postgres', sslActive: Boolean(config.ssl) };
   }
 
+  if (process.env.NODE_ENV === 'production') throw new Error('Production requires PostgreSQL');
   const dataDir = path.resolve(process.cwd(), '.data');
   fs.mkdirSync(dataDir, { recursive: true });
   const dbPath = path.join(dataDir, 'relaywa.db');
@@ -2287,13 +2288,23 @@ export async function listMessageLogs(userId: string, limit = 100): Promise<Mess
   }));
 }
 
+function decodeQuotaCache(value: unknown): QuotaConsumeResult {
+  if (value && typeof value === 'object' && 'encrypted' in value && typeof value.encrypted === 'string') {
+    return JSON.parse(decryptField(value.encrypted,fieldKey)) as QuotaConsumeResult;
+  }
+  return value as QuotaConsumeResult; // legacy entries, scoped to their original device
+}
+
 export async function consumeMessageQuota(
   gowaDeviceId: string,
   senderPhone: string,
   messagePreview = '',
-  idempotencyKey?: string
+  idempotencyKey?: string,
+  deferOutboundLog = false
 ): Promise<QuotaConsumeResult> {
-  const cleanIdem = idempotencyKey ? idempotencyKey.trim().slice(0, 128) : '';
+  const cleanIdem = idempotencyKey?.trim() ? crypto.createHash('sha256').update(JSON.stringify([gowaDeviceId, idempotencyKey.trim()])).digest('hex') : '';
+
+  const legacyIdem = idempotencyKey?.trim().slice(0,128) || '';
 
   if (pgPool) {
     const client = await pgPool.connect();
@@ -2301,13 +2312,14 @@ export async function consumeMessageQuota(
       await client.query('BEGIN');
 
       if (cleanIdem) {
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [cleanIdem]);
         const cached = await client.query(
-          'SELECT response_json FROM webhook_idempotency WHERE idempotency_key = $1 LIMIT 1',
-          [cleanIdem]
+          'SELECT response_json FROM webhook_idempotency WHERE gowa_device_id = $1 AND idempotency_key IN ($2,$3) ORDER BY (idempotency_key=$2) DESC LIMIT 1',
+          [gowaDeviceId,cleanIdem,legacyIdem]
         );
         if ((cached.rowCount || 0) > 0) {
           await client.query('COMMIT');
-          return { ...(cached.rows[0].response_json as QuotaConsumeResult), deduplicated: true };
+          return { ...decodeQuotaCache(cached.rows[0].response_json), deduplicated: true };
         }
       }
 
@@ -2385,7 +2397,7 @@ export async function consumeMessageQuota(
         await client.query(
           `INSERT INTO message_logs (user_id, device_id, recipient_phone, direction, status, message_preview)
            VALUES ($1, $2, $3, 'OUTBOUND', 'BLOCKED_QUOTA_EXCEEDED', $4)`,
-          [t.user_id, t.device_id, senderPhone, messagePreview.slice(0, 240)]
+          [t.user_id, t.device_id, senderPhone, deferOutboundLog ? '' : messagePreview.slice(0, 240)]
         );
         await client.query('COMMIT');
         return { allowed: false, reason: 'SUBSCRIPTION_INACTIVE', user_id: String(t.user_id), device_id: String(t.device_id) };
@@ -2412,7 +2424,7 @@ export async function consumeMessageQuota(
         await client.query(
           `INSERT INTO message_logs (user_id, device_id, recipient_phone, direction, status, message_preview)
            VALUES ($1, $2, $3, 'OUTBOUND', 'BLOCKED_QUOTA_EXCEEDED', $4)`,
-          [t.user_id, t.device_id, senderPhone, messagePreview.slice(0, 240)]
+          [t.user_id, t.device_id, senderPhone, deferOutboundLog ? '' : messagePreview.slice(0, 240)]
         );
         await client.query('COMMIT');
         return {
@@ -2428,10 +2440,10 @@ export async function consumeMessageQuota(
       }
 
       const u = updateRes.rows[0];
-      await client.query(
+      if (!deferOutboundLog) await client.query(
         `INSERT INTO message_logs (user_id, device_id, recipient_phone, direction, status, message_preview)
          VALUES ($1, $2, $3, 'OUTBOUND', 'SENT', $4)`,
-        [t.user_id, t.device_id, senderPhone, messagePreview.slice(0, 240)]
+        [t.user_id, t.device_id, senderPhone, deferOutboundLog ? '' : messagePreview.slice(0, 240)]
       );
 
       const aiEnabled = Boolean(u.ai_enabled);
@@ -2441,7 +2453,7 @@ export async function consumeMessageQuota(
         device_id: String(t.device_id),
         plan_code: u.plan_code as PlanCode,
         ai_enabled: aiEnabled,
-        welcome_message: aiEnabled ? decWelcome : '',
+        welcome_message: decWelcome,
         system_prompt: aiEnabled ? decPrompt : '',
         keyword_rules: rules,
         matched_rule: matchedRule,
@@ -2460,7 +2472,7 @@ export async function consumeMessageQuota(
           `INSERT INTO webhook_idempotency (idempotency_key, gowa_device_id, response_json)
            VALUES ($1, $2, $3::jsonb)
            ON CONFLICT (idempotency_key) DO NOTHING`,
-          [cleanIdem, gowaDeviceId, JSON.stringify(finalResult)]
+          [cleanIdem, gowaDeviceId, JSON.stringify({ encrypted: encryptField(JSON.stringify(finalResult),fieldKey) })]
         );
       }
 
@@ -2480,11 +2492,11 @@ export async function consumeMessageQuota(
   try {
     if (cleanIdem) {
       const cached = db
-        .prepare('SELECT response_json FROM webhook_idempotency WHERE idempotency_key = ? LIMIT 1')
-        .get(cleanIdem) as { response_json: string } | undefined;
+        .prepare('SELECT response_json FROM webhook_idempotency WHERE gowa_device_id = ? AND idempotency_key IN (?,?) ORDER BY (idempotency_key=?) DESC LIMIT 1')
+        .get(gowaDeviceId,cleanIdem,legacyIdem,cleanIdem) as { response_json: string } | undefined;
       if (cached) {
         db.exec('COMMIT');
-        return { ...(JSON.parse(cached.response_json) as QuotaConsumeResult), deduplicated: true };
+        return { ...(decodeQuotaCache(JSON.parse(cached.response_json))), deduplicated: true };
       }
     }
 
@@ -2566,7 +2578,7 @@ export async function consumeMessageQuota(
       db.prepare(
         `INSERT INTO message_logs (id, user_id, device_id, recipient_phone, direction, status, message_preview, created_at)
          VALUES (?, ?, ?, ?, 'OUTBOUND', 'BLOCKED_QUOTA_EXCEEDED', ?, ?)`
-      ).run(crypto.randomUUID(), String(t.user_id), String(t.device_id), senderPhone, messagePreview.slice(0, 240), now);
+      ).run(crypto.randomUUID(), String(t.user_id), String(t.device_id), senderPhone, deferOutboundLog ? '' : messagePreview.slice(0, 240), now);
       db.exec('COMMIT');
       return {
         allowed: false,
@@ -2600,7 +2612,7 @@ export async function consumeMessageQuota(
       db.prepare(
         `INSERT INTO message_logs (id, user_id, device_id, recipient_phone, direction, status, message_preview, created_at)
          VALUES (?, ?, ?, ?, 'OUTBOUND', 'BLOCKED_QUOTA_EXCEEDED', ?, ?)`
-      ).run(crypto.randomUUID(), String(t.user_id), String(t.device_id), senderPhone, messagePreview.slice(0, 240), now);
+      ).run(crypto.randomUUID(), String(t.user_id), String(t.device_id), senderPhone, deferOutboundLog ? '' : messagePreview.slice(0, 240), now);
       db.exec('COMMIT');
       return {
         allowed: false,
@@ -2621,7 +2633,7 @@ export async function consumeMessageQuota(
     db.prepare(
       `INSERT INTO message_logs (id, user_id, device_id, recipient_phone, direction, status, message_preview, created_at)
        VALUES (?, ?, ?, ?, 'OUTBOUND', 'SENT', ?, ?)`
-    ).run(crypto.randomUUID(), String(t.user_id), String(t.device_id), senderPhone, messagePreview.slice(0, 240), now);
+    ).run(crypto.randomUUID(), String(t.user_id), String(t.device_id), senderPhone, deferOutboundLog ? '' : messagePreview.slice(0, 240), now);
 
     const aiEnabled = Boolean(updatedSub.ai_enabled);
     const limit = Number(updatedSub.monthly_message_limit);
@@ -2633,7 +2645,7 @@ export async function consumeMessageQuota(
       device_id: String(t.device_id),
       plan_code: updatedSub.plan_code as PlanCode,
       ai_enabled: aiEnabled,
-      welcome_message: aiEnabled ? decWelcome : '',
+      welcome_message: decWelcome,
       system_prompt: aiEnabled ? decPrompt : '',
       keyword_rules: rules,
       matched_rule: matchedRule,
@@ -2651,7 +2663,7 @@ export async function consumeMessageQuota(
       db.prepare(
         `INSERT OR IGNORE INTO webhook_idempotency (idempotency_key, gowa_device_id, response_json, created_at)
          VALUES (?, ?, ?, ?)`
-      ).run(cleanIdem, gowaDeviceId, JSON.stringify(finalResult), now);
+      ).run(cleanIdem, gowaDeviceId, JSON.stringify({ encrypted: encryptField(JSON.stringify(finalResult),fieldKey) }), now);
     }
 
     db.exec('COMMIT');
@@ -3252,19 +3264,41 @@ export async function claimInboundDelivery(device: string, id: string, sender: s
   const existing = await pgPool.query("SELECT state FROM inbound_delivery WHERE device_id=$1 AND message_id=$2", [device,id]);
   return existing.rows[0]?.state || 'REVIEW';
 }
-export async function transitionInboundDelivery(device: string,id: string,from: string,to: string): Promise<void> {
+export async function transitionInboundDelivery(device: string,id: string,from: string,to: string,providerId?: string,sender?: string): Promise<void> {
   if (!pgPool) throw new Error('Durable delivery requires PostgreSQL');
-  const result = await pgPool.query('UPDATE inbound_delivery SET state=$4,updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state=$3',[device,id,from,to]);
-  if (result.rowCount !== 1) throw new Error('Delivery state conflict');
+  const sql = 'UPDATE inbound_delivery SET state=$4,provider_message_id=COALESCE($5,provider_message_id),updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state=$3';
+  const args = [device,id,from,to,providerId ?? null];
+  if (to !== 'SENT') {
+    const result = await pgPool.query(sql,args);
+    if (result.rowCount !== 1) throw new Error('Delivery state conflict');
+    return;
+  }
+  if (!providerId || !sender || from !== 'SENDING') throw new Error('Provider acknowledgement required');
+  const client = await pgPool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query(sql,args);
+    if (result.rowCount !== 1) throw new Error('Delivery state conflict');
+    const logged = await client.query(
+      `INSERT INTO message_logs (user_id,device_id,recipient_phone,direction,status,message_preview)
+       SELECT user_id,id,$2,'OUTBOUND','SENT','' FROM whatsapp_devices WHERE gowa_device_id=$1 AND channel_type='WHATSAPP_GOWA'`,
+      [device,sender]
+    );
+    if (logged.rowCount !== 1) throw new Error('Delivery log device missing');
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally { client.release(); }
 }
 
 export async function prepareInboundSend(device:string,id:string,reply:string):Promise<void> {
  if (!pgPool) throw new Error('PostgreSQL required');
- const result=await pgPool.query("UPDATE inbound_delivery SET state='SENDING',reply_enc=$3,updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state='PROCESSING'",[device,id,encryptField(reply,fieldKey)]);
+ const result=await pgPool.query("UPDATE inbound_delivery SET state='SENDING',reply_enc=$3,updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state='PROCESSING'",[device,id,encryptField(JSON.stringify({reply}),fieldKey)]);
  if(result.rowCount!==1) throw new Error('Delivery state conflict');
 }
 export async function listUnresolvedInboundDeliveries() {
  if (!pgPool) throw new Error('PostgreSQL required');
- const result=await pgPool.query("SELECT device_id,message_id,state,updated_at FROM inbound_delivery WHERE state='REVIEW' OR (state IN ('PROCESSING','SENDING') AND updated_at < NOW()-INTERVAL '10 minutes') ORDER BY updated_at LIMIT 200");
+ const result=await pgPool.query("SELECT device_id,message_id,state,provider_message_id,updated_at FROM inbound_delivery WHERE state='REVIEW' OR (state IN ('PROCESSING','SENDING') AND updated_at < NOW()-INTERVAL '10 minutes') ORDER BY updated_at LIMIT 200");
  return result.rows;
 }

@@ -18,8 +18,10 @@ CREATE TABLE IF NOT EXISTS users (
   created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE users ADD COLUMN IF NOT EXISTS supabase_uid TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_supabase_uid ON users (supabase_uid);
+
 CREATE INDEX IF NOT EXISTS idx_users_email ON users (email);
-CREATE INDEX IF NOT EXISTS idx_users_supabase_uid ON users (supabase_uid);
 
 -- 2. Subscriptions (Tiered Limits & Atomic Quota Counters)
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -190,6 +192,12 @@ CREATE TABLE IF NOT EXISTS inbound_delivery (
  state TEXT NOT NULL CHECK (state IN ('PROCESSING','SENDING','SENT','SKIPPED','REVIEW')),
  payload_enc TEXT NOT NULL DEFAULT '',
  reply_enc TEXT NOT NULL DEFAULT '',
+ provider_message_id TEXT,
  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
  PRIMARY KEY(device_id,message_id)
 );
+
+-- Safe additive upgrades for volumes created on previous releases.
+ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS payload_enc TEXT NOT NULL DEFAULT '';
+ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS reply_enc TEXT NOT NULL DEFAULT '';
+ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS provider_message_id TEXT;

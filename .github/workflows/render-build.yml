@@ -9,6 +9,8 @@ jobs:
         with:
           node-version: 22
       - run: npm install --no-audit --no-fund
+      - name: Mandatory GOWA/n8n JSON and signature contract
+        run: node --test server/gowaWebhook.test.mjs
       - run: npm run lint
       - run: npm run build:ui
       - run: npm run build:api
@@ -34,13 +36,17 @@ jobs:
         run: |
           for delay in 0 15 45; do
             sleep "$delay"
-            if docker build -f apps/api/Dockerfile .; then exit 0; fi
+            if docker build -t relaywa-api-ci -f apps/api/Dockerfile .; then exit 0; fi
           done
           exit 1
       - run: docker build -f services/gowa-tls/Dockerfile .
 
-      - run: docker build -f services/n8n/Dockerfile .
-      - run: docker build -f services/gowa/Dockerfile .
+      - run: docker build -t relaywa-n8n-ci -f services/n8n/Dockerfile .
+      - run: docker build -t relaywa-gowa-ci -f services/gowa/Dockerfile .
+      - name: Mandatory isolated n8n + PostgreSQL + API runtime acceptance
+        run: |
+          docker pull postgres:16-alpine
+          bash scripts/test-n8n-runtime.sh
       - name: Verify certificate renewal preserves pin
         run: |
           set -euo pipefail

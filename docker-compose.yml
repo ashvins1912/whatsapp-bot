@@ -18,12 +18,17 @@ services:
       - relaywa_net
 
   gowa:
-    image: aldinokemal2104/go-whatsapp-web-multidevice:latest
+    build:
+      context: .
+      dockerfile: services/gowa/Dockerfile
     restart: unless-stopped
     environment:
       APP_BASIC_AUTH: ${GOWA_BASIC_AUTH:?Set GOWA_BASIC_AUTH in .env}
       APP_OS: ${GOWA_APP_OS:-Chrome}
-      WHATSAPP_WEBHOOK: http://n8n:5678/webhook/gowa-multi
+      WHATSAPP_WEBHOOK: http://relaywa:3000/api/webhooks/gowa/inbound
+      WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:?Set WHATSAPP_WEBHOOK_SECRET in .env}
+      WHATSAPP_WEBHOOK_EVENTS: message
+      WHATSAPP_WEBHOOK_INCLUDE_OUTGOING: "false"
     volumes:
       - gowa_storage:/app/storages
     ports:
@@ -32,7 +37,9 @@ services:
       - relaywa_net
 
   n8n:
-    image: n8nio/n8n:latest
+    build:
+      context: .
+      dockerfile: services/n8n/Dockerfile
     restart: unless-stopped
     depends_on:
       relaywa:
@@ -43,13 +50,18 @@ services:
       N8N_PROTOCOL: ${N8N_PROTOCOL:-http}
       WEBHOOK_URL: ${N8N_WEBHOOK_URL:-http://localhost:5678/}
       BACKEND_URL: http://relaywa:3000
+      RELAYWA_ALLOW_PRIVATE_HTTP: "true"
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Set N8N_ENCRYPTION_KEY in .env}
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: none
+      EXECUTIONS_DATA_SAVE_ON_ERROR: none
+      EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS: "false"
+      N8N_DIAGNOSTICS_ENABLED: "false"
       INTERNAL_N8N_SECRET: ${INTERNAL_N8N_SECRET:?Set INTERNAL_N8N_SECRET in .env}
-      GOWA_BASE_URL: http://gowa:3000
     volumes:
       - n8n_data:/home/node/.n8n
-      - ./n8n:/workflows:ro
     ports:
-      - "${N8N_PORT:-5678}:5678"
+      - "127.0.0.1:${N8N_PORT:-5678}:5678"
     networks:
       - relaywa_net
 
@@ -75,6 +87,8 @@ services:
       INTERNAL_N8N_SECRET: ${INTERNAL_N8N_SECRET:?Set INTERNAL_N8N_SECRET in .env}
       ADMIN_BOOTSTRAP_PASSCODE: ${ADMIN_BOOTSTRAP_PASSCODE:-}
       GOWA_BASE_URL: http://gowa:3000
+      WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:?Set WHATSAPP_WEBHOOK_SECRET in .env}
+      N8N_INBOUND_URL: http://n8n:5678/webhook/gowa-inbound
       GOWA_BASIC_AUTH: ${GOWA_BASIC_AUTH:?Set GOWA_BASIC_AUTH in .env}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       SUPABASE_URL: ${SUPABASE_URL:-${VITE_SUPABASE_URL:-}}

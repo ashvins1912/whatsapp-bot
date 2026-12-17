@@ -1,3 +1,4 @@
+import { gowaSendMessageId } from './gowaWebhook.mjs';
 import { pinnedFetch } from './tlsPinning';
 export interface GowaClientContext {
   baseUrl: string;
@@ -151,13 +152,12 @@ export function extractGowaDeviceStatus(
 
   const jidRaw = results.jid || results.device || '';
   const jid = typeof jidRaw === 'string' ? jidRaw.trim() : '';
-  const connected = Boolean(
-    results.is_connected ||
-      results.is_logged_in ||
-      results.connected ||
-      results.logged_in ||
-      (jid && jid.includes('@'))
-  );
+  const connectedFlag = results.is_connected ?? results.connected;
+  const loggedInFlag = results.is_logged_in ?? results.logged_in;
+  // A stored JID alone does not establish a live v10 session.
+  const connected = typeof connectedFlag === 'boolean' || typeof loggedInFlag === 'boolean'
+    ? connectedFlag !== false && loggedInFlag !== false && (connectedFlag === true || loggedInFlag === true)
+    : Boolean(jid && jid.includes('@'));
 
   const phone = jid
     ? jid.split('@')[0].split(':')[0] || fallbackPhone
@@ -463,11 +463,14 @@ export async function sendGowaTextMessage(
   ctx: GowaClientContext,
   gowaDeviceId: string,
   phone: string,
-  message: string
+  message: string,
+  idempotencyKey?: string
 ): Promise<Record<string, unknown>> {
-  return requestGowaJson(ctx, '/send/message', {
+  const result = await requestGowaJson(ctx, '/send/message', {
     method: 'POST',
-    headers: { 'X-Device-Id': gowaDeviceId },
+    headers: { 'X-Device-Id': gowaDeviceId, ...(idempotencyKey ? {'Idempotency-Key': idempotencyKey} : {}) },
     body: JSON.stringify({ phone, message }),
   });
+  gowaSendMessageId(result);
+  return result;
 }

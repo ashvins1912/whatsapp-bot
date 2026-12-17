@@ -19,4 +19,6 @@ curl --fail --silent --show-error --max-time 20 -D "$tmp/headers" -o /dev/null -
 grep -iFx "Access-Control-Allow-Origin: $UI_ORIGIN" <(tr -d '\r' < "$tmp/headers")
 code=$(curl --silent --show-error --max-time 20 -o /dev/null -w '%{http_code}' -X POST "$API_URL/api/internal/n8n/process-and-send" -H 'Content-Type: application/json' -d '{}')
 case "$code" in 401|403) ;; *) echo "Unexpected unauthenticated status: $code" >&2; exit 1;; esac
+code=$(curl --silent --show-error --max-time 20 -o /dev/null -w '%{http_code}' -X POST "$API_URL/api/webhooks/gowa/inbound" -H 'Content-Type: application/json' -d '{}')
+test "$code" = 401 || { echo "GOWA ingress must be configured and reject unsigned requests; got $code" >&2; exit 1; }
 echo 'Staging smoke checks passed (no WhatsApp messages sent).'

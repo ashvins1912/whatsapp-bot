@@ -1,3 +1,4 @@
+import { verifyGowaWebhook, normalizeGowaWebhook, validateN8nInboundUrl, dispatchToN8n, deliveryKey, gowaSendMessageId } from './server/gowaWebhook.mjs';
 import { claimInboundDelivery, transitionInboundDelivery, prepareInboundSend, listUnresolvedInboundDeliveries } from './server/db';
 import 'dotenv/config';
 import fs from 'node:fs';
@@ -142,6 +143,9 @@ const PORT = Number(process.env.PORT || 3000);
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
 const INTERNAL_N8N_SECRET = process.env.INTERNAL_N8N_SECRET || crypto.randomBytes(24).toString('hex');
 const GOWA_BASE_URL = normalizeGowaBaseUrl(process.env.GOWA_BASE_URL || '');
+const GOWA_WEBHOOK_SECRET = process.env.WHATSAPP_WEBHOOK_SECRET || '';
+const N8N_INBOUND_URL = process.env.N8N_INBOUND_URL || '';
+if (N8N_INBOUND_URL) validateN8nInboundUrl(N8N_INBOUND_URL);
 const GOWA_BASIC_AUTH = (process.env.GOWA_BASIC_AUTH || '').trim();
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 
@@ -160,7 +164,7 @@ if (process.env.GOWA_TLS_REQUIRED === 'true') {
 }
 const allowedOrigins = new Set((process.env.CORS_ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean));
 if (process.env.NODE_ENV === 'production' && process.env.RELAYWA_SPLIT_DEPLOYMENT === 'true') {
-  for (const key of ['DATABASE_URL','JWT_SECRET','DATA_ENCRYPTION_KEY','INTERNAL_N8N_SECRET','GOWA_BASIC_AUTH','ADMIN_BOOTSTRAP_PASSCODE','CORS_ALLOWED_ORIGINS']) {
+  for (const key of ['DATABASE_URL','JWT_SECRET','DATA_ENCRYPTION_KEY','INTERNAL_N8N_SECRET','GOWA_BASIC_AUTH','ADMIN_BOOTSTRAP_PASSCODE','CORS_ALLOWED_ORIGINS','WHATSAPP_WEBHOOK_SECRET','N8N_INBOUND_URL']) {
     if (!process.env[key]?.trim()) throw new Error('Missing required configuration: ' + key);
   }
   if (!GOWA_BASE_URL) throw new Error('Missing GOWA URL');
@@ -701,6 +705,7 @@ async function executeChannelReply(params: {
   senderPhone: string;
   messageText: string;
   idempotencyKey?: string;
+  deferOutboundLog?: boolean;
   regionalCurrency?: SupportedCurrencyCode;
 }): Promise<
   | {
@@ -728,7 +733,8 @@ async function executeChannelReply(params: {
     params.gowaDeviceId,
     params.senderPhone,
     params.messageText,
-    params.idempotencyKey
+    params.idempotencyKey,
+    params.deferOutboundLog
   );
 
   const businessMode: BusinessMode = authResult.business_mode || 'support';
@@ -3377,6 +3383,20 @@ async function startServer() {
     catch { return res.status(503).json({error:'Delivery review unavailable'}); }
   });
 
+  // GOWA sends signed v10 webhooks here; authenticate raw bytes before forwarding.
+  app.post('/api/webhooks/gowa/inbound', async (req: RawBodyRequest, res) => {
+    if (!GOWA_WEBHOOK_SECRET || !N8N_INBOUND_URL) return res.status(503).json({error:'Inbound integration unavailable'});
+    if (!verifyGowaWebhook(req.rawBody, req.headers, GOWA_WEBHOOK_SECRET)) return res.status(401).json({error:'Invalid GOWA signature'});
+    const event = normalizeGowaWebhook(req.body);
+    if (event.kind === 'ignored') return res.json({ignored:true});
+    if (event.kind !== 'message') return res.status(400).json({error:'Invalid GOWA message'});
+    try {
+      return res.json(await dispatchToN8n(N8N_INBOUND_URL, INTERNAL_N8N_SECRET, event.body));
+    } catch {
+      return res.status(502).json({error:'n8n delivery execution not confirmed'});
+    }
+  });
+
   app.post('/api/internal/n8n/process-and-send', internalSecretMiddleware, async (req, res) => {
     const device = String(req.body?.gowa_device_id || '').trim();
     const sender = String(req.body?.sender_phone || '').trim();
@@ -3387,13 +3407,15 @@ async function startServer() {
     let state = 'PROCESSING';
     let claimed = false;
     try {
+      const channel = await findChannelWithSecretsBySlug(device);
+      if (!channel || channel.device.channel_type !== 'WHATSAPP_GOWA') return res.status(404).json({error:'Unknown WhatsApp device'});
       const prior = await claimInboundDelivery(device,id,sender,message);
       if (prior !== 'CLAIMED') {
         if (prior === 'SENT' || prior === 'SKIPPED') return res.json({deduplicated:true,sent:prior === 'SENT'});
         return res.status(409).json({error:'Delivery requires reconciliation',state:prior});
       }
       claimed = true;
-      const result = await executeChannelReply({gowaDeviceId:device,senderPhone:sender,messageText:message,idempotencyKey:JSON.stringify([device,id]),regionalCurrency:resolveRequestCurrency(req)});
+      const result = await executeChannelReply({gowaDeviceId:device,senderPhone:sender,messageText:message,idempotencyKey:deliveryKey(device,id),deferOutboundLog:true,regionalCurrency:resolveRequestCurrency(req)});
       if (result.deduplicated) {
         await transitionInboundDelivery(device,id,state,'REVIEW');
         return res.status(409).json({error:'Prior quota consumption requires reconciliation'});
@@ -3404,8 +3426,8 @@ async function startServer() {
       }
       await prepareInboundSend(device,id,result.reply_text);
       state = 'SENDING';
-      await sendGowaTextMessage(getGowaContext(),device,sender,result.reply_text);
-      await transitionInboundDelivery(device,id,state,'SENT');
+      const sent = await sendGowaTextMessage(getGowaContext(),device,sender,result.reply_text,deliveryKey(device,id));
+      await transitionInboundDelivery(device,id,state,'SENT',gowaSendMessageId(sent),sender);
       return res.json({allowed:true,sent:true});
     } catch {
       if (claimed) await transitionInboundDelivery(device,id,state,'REVIEW').catch(() => {});

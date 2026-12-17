@@ -39,6 +39,8 @@ services:
         sync: false
       - key: GOWA_BASE_URL
         sync: false
+      - key: N8N_INBOUND_URL
+        sync: false
       - key: GOWA_TLS_REQUIRED
         value: "true"
       - key: GOWA_TLS_PINS
@@ -51,6 +53,7 @@ services:
           name: relaywa-gowa
           envVarKey: APP_BASIC_AUTH
       - fromGroup: relaywa-internal
+      - fromGroup: relaywa-gowa-signing
   - type: pserv
     name: relaywa-gowa
     runtime: docker
@@ -68,6 +71,11 @@ services:
         sync: false
       - key: WHATSAPP_WEBHOOK
         sync: false
+      - key: WHATSAPP_WEBHOOK_EVENTS
+        value: message
+      - key: WHATSAPP_WEBHOOK_INCLUDE_OUTGOING
+        value: "false"
+      - fromGroup: relaywa-gowa-signing
   - type: pserv
     name: relaywa-gowa-tls
     runtime: docker
@@ -115,13 +123,15 @@ services:
         value: "false"
       - key: BACKEND_URL
         sync: false
-      - key: GOWA_WEBHOOK_SECRET
-        sync: false
       - fromGroup: relaywa-internal
 envVarGroups:
   - name: relaywa-internal
     envVars:
       - key: INTERNAL_N8N_SECRET
+        generateValue: true
+  - name: relaywa-gowa-signing
+    envVars:
+      - key: WHATSAPP_WEBHOOK_SECRET
         generateValue: true
 databases:
   - name: relaywa-db

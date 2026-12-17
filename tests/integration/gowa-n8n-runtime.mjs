@@ -1,0 +1,37 @@
+// Invoked only inside the isolated CI network; fixture URLs and keys are not production credentials.
+import assert from 'node:assert/strict';
+import {createHmac} from 'node:crypto';
+const api='http://127.0.0.1:3000';
+const webhook=api+'/api/webhooks/gowa/inbound';
+const workflow='http://n8n:5678/webhook/gowa-inbound';
+const secret='fixture-gowa-signing-secret-no-production';
+const payload=(id,phone='15550000002')=>({event:'message',device_id:'fixture-device',
+  payload:{id,chat_id:phone+'@s.whatsapp.net',from:phone+'@s.whatsapp.net',is_from_me:false,body:'Hello'}});
+const post=(url,body,headers={})=>fetch(url,{method:'POST',headers:{'content-type':'application/json',...headers},body:typeof body==='string'?body:JSON.stringify(body),signal:AbortSignal.timeout(40000)});
+function signed(event,age=0) {
+  const raw=JSON.stringify(event), ts=String(Math.floor(Date.now()/1000)-age);
+  return post(webhook,raw,{'x-webhook-timestamp':ts,
+    'x-hub-signature-256':'sha256='+createHmac('sha256',secret).update(raw).digest('hex'),
+    'x-webhook-signature-256':'sha256='+createHmac('sha256',secret).update(ts+'.'+raw).digest('hex')});
+}
+const normalized={gowa_device_id:'fixture-device',sender_phone:'15550000002',message_text:'Hello',message_id:'unauthorized'};
+assert.equal((await post(webhook,payload('unsigned'))).status,401);
+assert.equal((await signed(payload('stale'),301)).status,401);
+assert.equal((await post(api+'/api/internal/n8n/process-and-send',normalized)).status,401);
+assert.ok(!(await post(workflow,normalized)).ok,'direct n8n cannot bypass backend authentication');
+const group=payload('group');group.payload.chat_id='123@g.us';
+assert.deepEqual(await (await signed(group)).json(),{ignored:true});
+const own=payload('own');own.payload.is_from_me=true;
+assert.deepEqual(await (await signed(own)).json(),{ignored:true});
+const unknown=payload('unknown');unknown.device_id='unknown-device';
+assert.equal((await signed(unknown)).status,502);
+const first=await signed(payload('id-1'));
+assert.equal(first.status,200);
+assert.deepEqual(await first.json(),{sent:true,deduplicated:false});
+const repeated=await signed(payload('id-1'));
+assert.equal(repeated.status,200);
+assert.deepEqual(await repeated.json(),{sent:true,deduplicated:true});
+assert.equal((await signed(payload('id-2','15550000003'))).status,502);
+assert.equal((await signed(payload('id-2','15550000003'))).status,502);
+assert.deepEqual(await (await fetch('http://mock-gowa:3000/counts')).json(),{requests:2,accepted:1});
+console.log('Runtime contract passed: signed ingress, real n8n execution, replay, unauthorized, loop/group, false provider acknowledgement.');

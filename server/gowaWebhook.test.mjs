@@ -1,0 +1,132 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createHmac } from 'node:crypto';
+import { verifyGowaWebhook, normalizeGowaWebhook, validateN8nInboundUrl,
+  dispatchToN8n, deliveryKey, gowaSendMessageId, N8N_PATH, GOWA_INGRESS_PATH } from './gowaWebhook.mjs';
+
+const secret = 'synthetic-test-signing-key-only';
+const time = 1760000000000;
+const fixture = { event: 'message', device_id: 'test-device-a', device_jid:'15550000001@s.whatsapp.net',
+  payload: { id: 'synthetic-inbound-001', from: '15550000002@s.whatsapp.net',
+    chat_id: '15550000002@s.whatsapp.net', is_from_me: false, body: 'synthetic test text' } };
+const normalized = { gowa_device_id:'test-device-a', sender_phone:'15550000002',
+  message_text:'synthetic test text', message_id:'synthetic-inbound-001' };
+
+function sign(body, timestamp = String(time / 1000)) {
+  return { 'x-webhook-timestamp':timestamp,
+    'x-hub-signature-256':'sha256='+createHmac('sha256',secret).update(body).digest('hex'),
+    'x-webhook-signature-256':'sha256='+createHmac('sha256',secret).update(timestamp+'.').update(body).digest('hex') };
+}
+const raw = Buffer.from(JSON.stringify(fixture, null, 2));
+
+test('official v10.5 nested text event verifies and maps exact fields', ()=>{
+  assert.equal(verifyGowaWebhook(raw,sign(raw),secret,time),true);
+  assert.deepEqual(normalizeGowaWebhook(JSON.parse(raw)),{kind:'message',body:normalized});
+});
+test('signature rejects missing, wrong, tampered, malformed, stale, and future requests', ()=>{
+  const signed=sign(raw);
+  assert.equal(verifyGowaWebhook(raw,{},secret,time),false);
+  assert.equal(verifyGowaWebhook(raw,signed,'wrong',time),false);
+  assert.equal(verifyGowaWebhook(Buffer.from(JSON.stringify(fixture)),signed,secret,time),false);
+  assert.equal(verifyGowaWebhook(raw,{...signed,'x-hub-signature-256':'sha256=zz'},secret,time),false);
+  assert.equal(verifyGowaWebhook(raw,{...signed,'x-webhook-signature-256':undefined},secret,time),false);
+  assert.equal(verifyGowaWebhook(raw,signed,secret,time+301000),false);
+  assert.equal(verifyGowaWebhook(raw,signed,secret,time-301000),false);
+  assert.equal(verifyGowaWebhook(raw,signed,'',time),false);
+});
+test('filters outbound loops, group chat even when sender is individual, status, LID-only, media and other events', ()=>{
+  for (const patch of [{is_from_me:true},{chat_id:'123@g.us'},{chat_id:'status@broadcast'},
+    {from:'123456789@lid'},{body:''},{body:undefined}]) {
+    assert.equal(normalizeGowaWebhook({...fixture,payload:{...fixture.payload,...patch}}).kind,'ignored');
+  }
+  assert.equal(normalizeGowaWebhook({...fixture,event:'message.ack'}).kind,'ignored');
+});
+test('rejects malformed fields, missing IDs and oversized text', ()=>{
+  for(const patch of [{is_from_me:undefined},{id:''},{id:'x'.repeat(201)},{body:'x'.repeat(1001)},{from:undefined}]) {
+    assert.equal(normalizeGowaWebhook({...fixture,payload:{...fixture.payload,...patch}}).kind,'invalid');
+  }
+  assert.equal(normalizeGowaWebhook({...fixture,device_id:''}).kind,'invalid');
+  assert.equal(normalizeGowaWebhook({...fixture,payload:null}).kind,'invalid');
+  assert.equal(normalizeGowaWebhook({message_id:'legacy-flat'}).kind,'invalid');
+});
+test('n8n relay forwards only exact normalized payload and internal header; redirects and timeouts guarded',async()=>{
+  const result=await dispatchToN8n('http://n8n:5678'+N8N_PATH,'internal-fixture',normalized,async(url,options)=>{
+    assert.equal(url,'http://n8n:5678/webhook/gowa-inbound');
+    assert.equal(options.headers['x-internal-secret'],'internal-fixture');
+    assert.equal(options.redirect,'error');
+    assert.equal(options.method,'POST');
+    assert.ok(options.signal instanceof AbortSignal);
+    assert.deepEqual(JSON.parse(options.body),normalized);
+    return Response.json({sent:true,allowed:true});
+  });
+  assert.deepEqual(result,{sent:true,deduplicated:false});
+});
+test('n8n unavailable, unauthorized, malformed or misleading success cannot become sent',async()=>{
+  for(const response of [new Response('unauthorized',{status:401}),Response.json({}),
+      Response.json({sent:true,allowed:false}),Response.json({sent:true}),new Response('not json')]){
+    await assert.rejects(dispatchToN8n('http://n8n:5678'+N8N_PATH,'key',normalized,async()=>response));
+  }
+  await assert.rejects(dispatchToN8n('http://n8n:5678'+N8N_PATH,'key',normalized,async()=>{throw Error('timeout')}));
+  assert.deepEqual(await dispatchToN8n('http://n8n:5678'+N8N_PATH,'key',normalized,
+    async()=>Response.json({deduplicated:true,sent:true})),{sent:true,deduplicated:true});
+});
+test('fixed n8n URL rejects alternate endpoints, credentials and query strings',()=>{
+  for(const url of ['https://user:pass@host'+N8N_PATH,'https://host/webhook-test/gowa-inbound',
+    'ftp://host'+N8N_PATH,'https://host'+N8N_PATH+'?redirect=bad']) assert.throws(()=>validateN8nInboundUrl(url));
+});
+test('GOWA success requires provider ID and success code; deterministic delivery keys are tenant scoped',()=>{
+  assert.equal(gowaSendMessageId({code:'SUCCESS',results:{message_id:'fake-provider-id'}}),'fake-provider-id');
+  for(const value of [{},{code:'SUCCESS',results:{}},{code:'ERROR',results:{message_id:'fake-id'}},
+    {code:'SUCCESS',results:{schedule_id:'scheduled'}}]) assert.throws(()=>gowaSendMessageId(value));
+  assert.equal(deliveryKey('a','b'),deliveryKey('a','b'));
+  assert.notEqual(deliveryKey('a','b'),deliveryKey('other','b'));
+  assert.notEqual(deliveryKey('a','b'.repeat(200)),deliveryKey('a','b'.repeat(199)+'c'));
+  assert.match(deliveryKey('a','b'),/^relaywa-[a-f0-9]{64}$/);
+});
+const read=(p)=>readFileSync(new URL('../'+p,import.meta.url),'utf8');
+const workflow=JSON.parse(read('n8n/multi-tenant-gowa-n8n.json'));
+const evaluate=(expr,$json,$env={})=>{
+  assert.ok(expr.startsWith('={{') && expr.endsWith('}}'));
+  // Repository-owned expressions only; never evaluate external workflow/user input.
+  return new Function('$json','$env','return ('+expr.slice(3,-2)+')')($json,$env);
+};
+test('mandatory workflow JSON: IDs, names, types, graph, production path and auth forwarding',()=>{
+  assert.equal(workflow.id,'RelayWAGowaInbound');
+  assert.equal(workflow.nodes.length,2);
+  assert.equal(new Set(workflow.nodes.map(n=>n.id)).size,workflow.nodes.length);
+  assert.equal(new Set(workflow.nodes.map(n=>n.name)).size,workflow.nodes.length);
+  const [trigger,http]=workflow.nodes;
+  assert.equal(trigger.type,'n8n-nodes-base.webhook');
+  assert.equal(trigger.parameters.httpMethod,'POST');
+  assert.equal('/webhook/'+trigger.parameters.path,N8N_PATH);
+  assert.equal(trigger.parameters.responseMode,'lastNode');
+  assert.equal(http.type,'n8n-nodes-base.httpRequest');
+  assert.equal(http.parameters.method,'POST');
+  assert.deepEqual(workflow.connections,{[trigger.name]:{main:[[{node:http.name,type:'main',index:0}]]}});
+  const input={body:{...normalized,extra:'not forwarded'},headers:{'x-internal-secret':'fixture'}};
+  assert.equal(evaluate(http.parameters.url,input,{BACKEND_URL:'https://api.example/'}),'https://api.example/api/internal/n8n/process-and-send');
+  assert.deepEqual(JSON.parse(evaluate(http.parameters.jsonBody,input)),normalized);
+  const auth=http.parameters.headerParameters.parameters.find(p=>p.name==='x-internal-secret');
+  assert.equal(evaluate(auth.value,input),'fixture');
+  assert.equal(evaluate(auth.value,{headers:{}}),'');
+  assert.equal(http.parameters.options.timeout,30000);
+  assert.equal(workflow.settings.saveDataSuccessExecution,'none');
+  assert.equal(workflow.settings.saveDataErrorExecution,'none');
+  assert.equal(workflow.settings.saveManualExecutions,false);
+});
+test('deployment config keeps ingress, workflow route, v10.5 and shared signing key aligned',()=>{
+  const compose=read('docker-compose.yml'),render=read('render.yaml'),start=read('services/n8n/start.sh');
+  assert.ok(compose.includes('WHATSAPP_WEBHOOK: http://relaywa:3000'+GOWA_INGRESS_PATH));
+  assert.ok(compose.includes('N8N_INBOUND_URL: http://n8n:5678'+N8N_PATH));
+  assert.equal((compose.match(/WHATSAPP_WEBHOOK_SECRET: \$\{WHATSAPP_WEBHOOK_SECRET:/g)||[]).length,2);
+  assert.ok(compose.includes('dockerfile: services/n8n/Dockerfile'));
+  assert.ok(compose.includes('RELAYWA_ALLOW_PRIVATE_HTTP: "true"'));
+  assert.ok(render.includes('key: N8N_INBOUND_URL'));
+  assert.equal((render.match(/fromGroup: relaywa-gowa-signing/g)||[]).length,2);
+  assert.ok(render.includes('key: WHATSAPP_WEBHOOK_SECRET'));
+  assert.ok(start.includes('n8n publish:workflow --id=RelayWAGowaInbound'));
+  assert.ok(start.includes('sha256sum "$workflow"'));
+  assert.ok(read('services/gowa/Dockerfile').includes(':v10.5.0'));
+  assert.ok(read('server.ts').includes("app.post('"+GOWA_INGRESS_PATH+"'"));
+});

@@ -6,132 +6,64 @@
         "httpMethod": "POST",
         "path": "gowa-inbound",
         "responseMode": "lastNode",
+        "responseData": "firstEntryJson",
         "options": {}
       },
       "id": "webhook-gowa-multi",
-      "name": "Webhook Trigger (GOWA Multi)",
+      "name": "Verified GOWA Inbound",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
       "position": [
         220,
         300
       ],
-      "webhookId": "gowa-multi"
-    },
-    {
-      "parameters": {
-        "conditions": {
-          "options": {
-            "caseSensitive": true,
-            "leftValue": "",
-            "typeValidation": "strict"
-          },
-          "conditions": [
-            {
-              "id": "filter-not-from-me",
-              "leftValue": "={{ $json.body.is_from_me ?? false }}",
-              "rightValue": false,
-              "operator": {
-                "type": "boolean",
-                "operation": "equals"
-              }
-            },
-            {
-              "id": "filter-no-groups",
-              "leftValue": "={{ ($json.body.from || $json.body.sender_phone || '') }}",
-              "rightValue": "@g.us",
-              "operator": {
-                "type": "string",
-                "operation": "notContains"
-              }
-            },
-            {
-              "id": "require-message-id",
-              "leftValue": "={{ String($json.body.message_id || $json.body.message?.id || '') }}",
-              "rightValue": "",
-              "operator": {
-                "type": "string",
-                "operation": "notEquals"
-              }
-            },
-            {
-              "id": "require-inbound-secret",
-              "leftValue": "={{ Boolean($env.GOWA_WEBHOOK_SECRET && $json.headers['x-relaywa-webhook-secret'] === $env.GOWA_WEBHOOK_SECRET) }}",
-              "rightValue": true,
-              "operator": {
-                "type": "boolean",
-                "operation": "equals"
-              }
-            }
-          ],
-          "combinator": "and"
-        },
-        "options": {}
-      },
-      "id": "loop-group-filter",
-      "name": "Loop & Group Filter",
-      "type": "n8n-nodes-base.if",
-      "typeVersion": 2,
-      "position": [
-        460,
-        300
-      ]
+      "webhookId": "relaywa-verified-gowa-inbound"
     },
     {
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.BACKEND_URL }}/api/internal/n8n/process-and-send",
+        "url": "={{ $env.BACKEND_URL.replace(/\\/+$/, '') + '/api/internal/n8n/process-and-send' }}",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
             {
               "name": "x-internal-secret",
-              "value": "={{ $env.INTERNAL_N8N_SECRET }}"
+              "value": "={{ $json.headers['x-internal-secret'] || '' }}"
             },
             {
               "name": "Content-Type",
               "value": "application/json"
-            },
-            {
-              "name": "x-idempotency-key",
-              "value": "={{ ($json.headers['x-device-id'] || $json.body.device_id || '') + ':' + ($json.body.message_id || $json.body.message?.id || '') }}"
             }
           ]
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ gowa_device_id: $json.headers['x-device-id'] || $json.body.device_id, sender_phone: ($json.body.from || $json.body.sender_phone || '').replace(/@s\\.whatsapp\\.net$/, ''), message_text: $json.body.message?.text || $json.body.message_text || '', message_id: String($json.body.message_id || $json.body.message?.id || '') }) }}",
+        "jsonBody": "={{ JSON.stringify({ gowa_device_id: $json.body.gowa_device_id, sender_phone: $json.body.sender_phone, message_text: $json.body.message_text, message_id: $json.body.message_id }) }}",
         "options": {
-          "timeout": 30000
+          "timeout": 30000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
         }
       },
-      "id": "authorize-consume-quota",
-      "name": "Authorize & Consume Quota",
+      "id": "process-and-send",
+      "name": "Process and Send WhatsApp",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        700,
-        280
+        480,
+        300
       ]
     }
   ],
   "connections": {
-    "Webhook Trigger (GOWA Multi)": {
+    "Verified GOWA Inbound": {
       "main": [
         [
           {
-            "node": "Loop & Group Filter",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Loop & Group Filter": {
-      "main": [
-        [
-          {
-            "node": "Authorize & Consume Quota",
+            "node": "Process and Send WhatsApp",
             "type": "main",
             "index": 0
           }
@@ -141,7 +73,11 @@
   },
   "active": false,
   "settings": {
-    "executionOrder": "v1"
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
   },
   "meta": {
     "templateCredsSetupCompleted": false

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   checkGowaDeviceStatus,
+  extractGowaDeviceStatus,
+  sendGowaTextMessage,
   clearGowaQrCache,
   fetchGowaQrOrStatus,
   MIN_QR_HOLD_SECONDS,
@@ -149,4 +151,28 @@ test('fetchGowaQrOrStatus auto-registers missing device on GOWA 404, falls back 
   const legacyRes = await fetchGowaQrOrStatus(ctxLegacy, 'wa-legacy');
   assert.equal(legacyRes.status, 'CONNECTED');
   assert.equal(legacyRes.phone_number, '919876543210');
+});
+
+test('stored JID is not evidence of a connected v10 session', () => {
+  assert.equal(extractGowaDeviceStatus({results:{jid:'15550000001@s.whatsapp.net',is_connected:false,is_logged_in:true}}).connected,false);
+  assert.equal(extractGowaDeviceStatus({results:{jid:'15550000001@s.whatsapp.net',is_connected:true,is_logged_in:true}}).connected,true);
+});
+test('send uses device header, Basic Auth, deterministic idempotency, and provider acknowledgement', async () => {
+  const ctx: GowaClientContext = {
+    baseUrl:'https://gowa.example',basicAuth:'test-user:test-password',
+    fetchImpl:async(input,init)=>{
+      assert.equal(String(input),'https://gowa.example/send/message');
+      assert.equal(init?.method,'POST');
+      const headers=new Headers(init?.headers);
+      assert.equal(headers.get('X-Device-Id'),'synthetic-device');
+      assert.equal(headers.get('Idempotency-Key'),'synthetic-key');
+      assert.equal(headers.get('Authorization'),'Basic '+Buffer.from('test-user:test-password').toString('base64'));
+      assert.deepEqual(JSON.parse(String(init?.body)),{phone:'15550000002',message:'synthetic text'});
+      return jsonResponse({code:'SUCCESS',results:{message_id:'synthetic-provider-id'}});
+    }
+  };
+  await sendGowaTextMessage(ctx,'synthetic-device','15550000002','synthetic text','synthetic-key');
+  for (const body of [{},{code:'SUCCESS',results:{}},{code:'FAILED',results:{message_id:'false-positive'}}]) {
+    await assert.rejects(sendGowaTextMessage({...ctx,fetchImpl:async()=>jsonResponse(body)},'synthetic-device','15550000002','synthetic text'));
+  }
 });

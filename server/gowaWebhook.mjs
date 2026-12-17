@@ -1,0 +1,78 @@
+import { createHmac, timingSafeEqual, createHash } from 'node:crypto';
+
+export const N8N_PATH = '/webhook/gowa-inbound';
+export const GOWA_INGRESS_PATH = '/api/webhooks/gowa/inbound';
+
+function validSignature(value, expected) {
+  return typeof value === 'string' && /^sha256=[a-f0-9]{64}$/i.test(value)
+    && timingSafeEqual(Buffer.from(value.slice(7), 'hex'), expected);
+}
+
+// GOWA v10.5.0 signs both the unmodified body and timestamp + body.
+export function verifyGowaWebhook(raw, headers, secret, now = Date.now()) {
+  if (!Buffer.isBuffer(raw) || typeof secret !== 'string' || !secret.trim()) return false;
+  const timestamp = headers['x-webhook-timestamp'];
+  if (typeof timestamp !== 'string' || !/^\d{10}$/.test(timestamp)
+      || Math.abs(Math.floor(now / 1000) - Number(timestamp)) > 300) return false;
+  const bodyMac = createHmac('sha256', secret).update(raw).digest();
+  const freshMac = createHmac('sha256', secret).update(timestamp + '.').update(raw).digest();
+  return validSignature(headers['x-hub-signature-256'], bodyMac)
+    && validSignature(headers['x-webhook-signature-256'], freshMac);
+}
+
+// Only verified one-to-one text messages with resolvable phone JIDs are eligible.
+export function normalizeGowaWebhook(event) {
+  if (!event || typeof event !== 'object' || typeof event.event !== 'string') return { kind: 'invalid' };
+  if (event.event !== 'message') return { kind: 'ignored' };
+  const p = event.payload;
+  if (!p || typeof p !== 'object' || typeof p.is_from_me !== 'boolean') return { kind: 'invalid' };
+  if (p.is_from_me) return { kind: 'ignored' };
+  if (typeof p.chat_id !== 'string' || typeof p.from !== 'string') return { kind: 'invalid' };
+  const direct = /^(\d{5,20})@s\.whatsapp\.net$/;
+  const sender = direct.exec(p.from);
+  if (!direct.test(p.chat_id) || !sender) return { kind: 'ignored' };
+  if (typeof p.body !== 'string' || !p.body.trim()) return { kind: 'ignored' };
+  if (typeof event.device_id !== 'string' || !event.device_id.trim() || event.device_id.length > 100
+    || event.device_id !== event.device_id.trim() || typeof p.id !== 'string' || !p.id.trim()
+    || p.id !== p.id.trim() || p.id.length > 200 || p.body.trim().length > 1000) return { kind: 'invalid' };
+  return { kind: 'message', body: {
+    gowa_device_id: event.device_id, sender_phone: sender[1], message_text: p.body.trim(), message_id: p.id
+  }};
+}
+
+export function validateN8nInboundUrl(value) {
+  const url = new URL(value);
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash
+      || url.pathname !== N8N_PATH) throw new Error('Invalid N8N_INBOUND_URL');
+  // Only operator-configured fixed destinations are accepted, never event-provided URLs.
+  return url.toString();
+}
+
+export async function dispatchToN8n(url, secret, body, fetchImpl = fetch) {
+  if (!secret) throw new Error('Missing internal secret');
+  const response = await fetchImpl(validateN8nInboundUrl(url), {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(35000),
+    headers: { 'content-type': 'application/json', 'x-internal-secret': secret },
+    body: JSON.stringify(body)
+  });
+  if (!response.ok) throw new Error('n8n execution failed');
+  const result = await response.json();
+  if (!result || typeof result.sent !== 'boolean'
+    || (result.deduplicated !== true && typeof result.allowed !== 'boolean')
+    || (result.sent && result.deduplicated !== true && result.allowed !== true)) {
+    throw new Error('Invalid n8n delivery acknowledgement');
+  }
+  return { sent: result.sent, deduplicated: result.deduplicated === true };
+}
+
+export function deliveryKey(device, id) {
+  return 'relaywa-' + createHash('sha256').update(JSON.stringify([device, id])).digest('hex');
+}
+
+export function gowaSendMessageId(response) {
+  const id = response?.results?.message_id;
+  if (response?.code !== 'SUCCESS' || typeof id !== 'string' || !id.trim() || id.length > 200) {
+    throw new Error('GOWA did not confirm an immediate message send');
+  }
+  return id;
+}
