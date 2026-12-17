@@ -183,3 +183,11 @@ CREATE TABLE IF NOT EXISTS customer_followups (
 
 CREATE INDEX IF NOT EXISTS idx_customer_followups_user_created
   ON customer_followups (user_id, created_at DESC);
+
+-- Durable inbound delivery ledger; uncertain sends require reconciliation.
+CREATE TABLE IF NOT EXISTS inbound_delivery (
+ device_id TEXT NOT NULL, message_id TEXT NOT NULL,
+ state TEXT NOT NULL CHECK (state IN ('PROCESSING','SENDING','SENT','SKIPPED','REVIEW')),
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ PRIMARY KEY(device_id,message_id)
+);

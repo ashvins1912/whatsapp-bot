@@ -1,3 +1,4 @@
+import { claimInboundDelivery, transitionInboundDelivery } from './server/db';
 import 'dotenv/config';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
@@ -3378,13 +3379,32 @@ async function startServer() {
     const id = String(req.body?.message_id || '').trim();
     if (!device || device.length > 100 || !/^\+?\d{5,20}$/.test(sender) || !message || message.length > 1000 || !id || id.length > 200) return res.status(400).json({error:'Invalid inbound message'});
     if (!GOWA_BASE_URL) return res.status(503).json({error:'GOWA unavailable'});
+    let state = 'PROCESSING';
+    let claimed = false;
     try {
+      const prior = await claimInboundDelivery(device,id);
+      if (prior !== 'CLAIMED') {
+        if (prior === 'SENT' || prior === 'SKIPPED') return res.json({deduplicated:true,sent:prior === 'SENT'});
+        return res.status(409).json({error:'Delivery requires reconciliation',state:prior});
+      }
+      claimed = true;
       const result = await executeChannelReply({gowaDeviceId:device,senderPhone:sender,messageText:message,idempotencyKey:JSON.stringify([device,id]),regionalCurrency:resolveRequestCurrency(req)});
-      if (!result.allowed || result.deduplicated || !result.reply_text) return res.json({allowed:result.allowed,deduplicated:result.deduplicated,sent:false});
+      if (result.deduplicated) {
+        await transitionInboundDelivery(device,id,state,'REVIEW');
+        return res.status(409).json({error:'Prior quota consumption requires reconciliation'});
+      }
+      if (!result.allowed || !result.reply_text) {
+        await transitionInboundDelivery(device,id,state,'SKIPPED');
+        return res.json({allowed:result.allowed,sent:false});
+      }
+      await transitionInboundDelivery(device,id,state,'SENDING');
+      state = 'SENDING';
       await sendGowaTextMessage(getGowaContext(),device,sender,result.reply_text);
+      await transitionInboundDelivery(device,id,state,'SENT');
       return res.json({allowed:true,sent:true});
     } catch {
-      return res.status(502).json({error:'Inbound processing or delivery failed'});
+      if (claimed) await transitionInboundDelivery(device,id,state,'REVIEW').catch(() => {});
+      return res.status(502).json({error:'Inbound processing or delivery requires reconciliation'});
     }
   });
 

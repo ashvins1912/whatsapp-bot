@@ -3244,3 +3244,16 @@ export async function recordOutboundFollowupDispatch(params: {
   }
 }
 
+
+export async function claimInboundDelivery(device: string, id: string): Promise<string> {
+  if (!pgPool) throw new Error('Durable delivery requires PostgreSQL');
+  const inserted = await pgPool.query("INSERT INTO inbound_delivery(device_id,message_id,state) VALUES($1,$2,'PROCESSING') ON CONFLICT DO NOTHING RETURNING state", [device,id]);
+  if (inserted.rowCount) return 'CLAIMED';
+  const existing = await pgPool.query("SELECT state FROM inbound_delivery WHERE device_id=$1 AND message_id=$2", [device,id]);
+  return existing.rows[0]?.state || 'REVIEW';
+}
+export async function transitionInboundDelivery(device: string,id: string,from: string,to: string): Promise<void> {
+  if (!pgPool) throw new Error('Durable delivery requires PostgreSQL');
+  const result = await pgPool.query('UPDATE inbound_delivery SET state=$4,updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state=$3',[device,id,from,to]);
+  if (result.rowCount !== 1) throw new Error('Delivery state conflict');
+}
