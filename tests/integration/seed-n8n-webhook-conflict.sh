@@ -1,5 +1,5 @@
 #!/bin/sh
-# Only executed against the disposable CI n8n volume.
+# Only executed inside the running disposable CI n8n instance.
 set -eu
 test "${RELAYWA_N8N_CONFLICT_FIXTURE:-}" = 1
 scratch="$(mktemp -d)"
@@ -18,15 +18,24 @@ const legacy={
 fs.writeFileSync(dir+'/legacy.json',JSON.stringify(legacy));
 fs.writeFileSync(dir+'/managed-old.json',JSON.stringify(managed));
 JS
-# Model an old workflow already using the generic route and a managed draft which cannot publish.
-n8n unpublish:workflow --id=RelayWAGowaInbound
+# Publication is asynchronous on a running n8n. Wait for the unrelated
+# legacy route to be registered before trying to publish a competing draft.
 n8n import:workflow --input="$scratch/legacy.json"
 n8n publish:workflow --id=RelayWALegacyFixture
+route_ready() {
+  node -e 'fetch("http://127.0.0.1:5678/webhook/gowa-inbound",{method:"POST",headers:{"content-type":"application/json"},body:"{}"}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'
+}
+for i in $(seq 1 60); do
+  if route_ready; then break; fi
+  sleep 2
+done
+route_ready
+n8n unpublish:workflow --id=RelayWAGowaInbound
 n8n import:workflow --input="$scratch/managed-old.json"
 if n8n publish:workflow --id=RelayWAGowaInbound >"$scratch/conflict.log" 2>&1; then
   # Some n8n CLI versions report a validation refusal in logs rather than an exit code.
   :
 fi
-grep -qi 'conflict.*webhook\|webhook.*conflict' "$scratch/conflict.log"
+grep -Eqi 'conflict.*webhook|webhook.*conflict' "$scratch/conflict.log" || { cat "$scratch/conflict.log"; exit 1; }
 echo 'Reproduced the persisted duplicate webhook publication failure.'
 rm -f /home/node/.n8n/.relaywa-workflow-sha256

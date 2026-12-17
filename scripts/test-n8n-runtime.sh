@@ -133,17 +133,16 @@ docker exec "$api" node -e "fetch('http://n8n:5678/webhook/relaywa-managed-gowa-
 docker exec "$n8n" node -e 'require("fs").writeFileSync("/tmp/relaywa-fixture-credential.json",JSON.stringify([{id:"RelayWAFixtureCred",name:"CI fixture credential",type:"httpBasicAuth",data:{user:"synthetic-user",password:"synthetic-password"}}]),{mode:0o600})'
 docker exec "$n8n" n8n import:credentials --input=/tmp/relaywa-fixture-credential.json
 docker exec "$n8n" rm -f /tmp/relaywa-fixture-credential.json
+# Seed a competing published route on the running instance so the legacy
+# webhook entity exists at the moment n8n validates the old managed draft.
+docker cp tests/integration/seed-n8n-webhook-conflict.sh "$n8n":/tmp/seed-conflict.sh
+docker exec -e RELAYWA_N8N_CONFLICT_FIXTURE=1 "$n8n" /bin/sh /tmp/seed-conflict.sh
 docker rm -f "$n8n" >/dev/null
 start_n8n "changed-fixture-key-not-production" strict
 exit_code="$(timeout 45 docker wait "$n8n")"
 test "$exit_code" != 0
 docker logs "$n8n" 2>&1 | grep -q "does not match persistent n8n settings"
 docker rm "$n8n" >/dev/null
-# Seed the exact legacy-path publish conflict while preserving the fixture credential.
-docker run --rm --network none --mount "type=volume,src=$n8n_volume,dst=/home/node/.n8n" \
-  --mount "type=bind,src=$PWD/tests/integration/seed-n8n-webhook-conflict.sh,dst=/seed-conflict.sh,readonly" \
-  -e N8N_ENCRYPTION_KEY="$n8n_key" -e RELAYWA_N8N_CONFLICT_FIXTURE=1 -e N8N_DIAGNOSTICS_ENABLED=false \
-  --entrypoint /bin/sh "$N8N_IMAGE" /seed-conflict.sh
 start_n8n "changed-fixture-key-not-production" preserve-existing
 wait_n8n
 docker exec "$n8n" node -e 'require("node:assert/strict").equal(JSON.parse(require("node:fs").readFileSync("/home/node/.n8n/config","utf8")).encryptionKey,"fixture-n8n-encryption-key-not-production")'
