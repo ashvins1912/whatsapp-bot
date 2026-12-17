@@ -2303,7 +2303,7 @@ export async function consumeMessageQuota(
   idempotencyKey?: string,
   deferOutboundLog = false,
   allowDefaultReply = false,
-  expectedVoiceRule?: KeywordRule
+  expectedVoiceRule?: Pick<KeywordRule, 'id' | 'trigger' | 'reply'>
 ): Promise<QuotaConsumeResult> {
   const cleanIdem = idempotencyKey?.trim() ? crypto.createHash('sha256').update(JSON.stringify([gowaDeviceId, idempotencyKey.trim()])).digest('hex') : '';
 
