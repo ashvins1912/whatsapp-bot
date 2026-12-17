@@ -661,7 +661,7 @@ export function matchKeywordIntelligent(
   }
 
   scoredRules.sort((a,b)=>b.score-a.score || b.trigger.length-a.trigger.length || a.rule.id.localeCompare(b.rule.id));
-  let best=scoredRules[0] || null;
+  let best: (typeof scoredRules)[number] | null = scoredRules[0] || null;
   const competing=scoredRules[1];
   // A near-tie of nonliteral alternatives with different answers is ambiguous, not a confident reply.
   const independent=(a:typeof scoredRules[number],b:typeof scoredRules[number])=>{
