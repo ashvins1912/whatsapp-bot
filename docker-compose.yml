@@ -54,7 +54,9 @@ services:
       WEBHOOK_URL: ${N8N_WEBHOOK_URL:-http://localhost:5678/}
       BACKEND_URL: http://relaywa:3000
       RELAYWA_ALLOW_PRIVATE_HTTP: "true"
-      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Set N8N_ENCRYPTION_KEY in .env}
+      # Existing local n8n volumes retain their original key. Fresh volumes require an explicit key.
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:-}
+      RELAYWA_N8N_KEY_POLICY: ${RELAYWA_N8N_KEY_POLICY:-preserve-existing}
       N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
       EXECUTIONS_DATA_SAVE_ON_SUCCESS: none
       EXECUTIONS_DATA_SAVE_ON_ERROR: none

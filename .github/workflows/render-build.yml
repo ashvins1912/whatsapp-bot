@@ -10,7 +10,9 @@ jobs:
           node-version: 22
       - run: npm install --no-audit --no-fund
       - name: Mandatory GOWA/n8n JSON and signature contract
-        run: node --test server/gowaWebhook.test.mjs server/voiceReply.test.mjs
+        run: node --test server/gowaWebhook.test.mjs server/voiceReply.test.mjs services/n8n/resolve-encryption-key.test.mjs
+      - name: Local n8n repair helper unit checks
+        run: python3 -m unittest discover -s scripts -p test_repair_n8n_key.py -v
       - run: npm run lint
       - run: npm run build:ui
       - run: npm run build:api

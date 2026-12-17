@@ -16,6 +16,8 @@ n8n="$prefix-n8n"
 gowa="$prefix-gowa"
 provider="$prefix-provider"
 voice="$prefix-voice"
+n8n_volume="$prefix-n8n-data"
+n8n_key="fixture-n8n-encryption-key-not-production"
 cleanup() {
   local code=$?
   if [ "$code" -ne 0 ]; then
@@ -25,6 +27,7 @@ cleanup() {
     docker logs "$voice" 2>&1 | tail -40 || true
   fi
   docker rm -f -v "$n8n" "$api" "$gowa" "$provider" "$voice" "$pg" >/dev/null 2>&1 || true
+  docker volume rm "$n8n_volume" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -78,16 +81,25 @@ INSERT INTO users(id,email,password_hash,name) VALUES('01000000-0000-4000-8000-0
 INSERT INTO subscriptions(user_id,monthly_message_limit) VALUES('01000000-0000-4000-8000-000000000002',0);
 INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status) VALUES('01000000-0000-4000-8000-000000000002','fixture-limit',true,'CONNECTED');
 SQL
-docker run -d --name "$n8n" --network "$net" --network-alias n8n \
-  -e N8N_ENCRYPTION_KEY=fixture-n8n-encryption-key-not-production -e N8N_DIAGNOSTICS_ENABLED=false \
-  -e N8N_VERSION_NOTIFICATIONS_ENABLED=false -e N8N_BLOCK_ENV_ACCESS_IN_NODE=false \
-  -e EXECUTIONS_DATA_SAVE_ON_SUCCESS=none -e EXECUTIONS_DATA_SAVE_ON_ERROR=none \
-  -e EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS=false -e BACKEND_URL=http://relaywa:3000 \
-  -e RELAYWA_ALLOW_PRIVATE_HTTP=true -e INTERNAL_N8N_SECRET=fixture-internal-secret-no-production "$N8N_IMAGE" >/dev/null
-for i in $(seq 1 90); do
-  if docker exec "$api" node -e "fetch('http://n8n:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then break; fi
-  sleep 2
-done
+docker volume create "$n8n_volume" >/dev/null
+start_n8n() {
+  docker run -d --name "$n8n" --network "$net" --network-alias n8n \
+    --mount "type=volume,src=$n8n_volume,dst=/home/node/.n8n" \
+    -e "N8N_ENCRYPTION_KEY=$1" -e "RELAYWA_N8N_KEY_POLICY=$2" -e N8N_DIAGNOSTICS_ENABLED=false \
+    -e N8N_VERSION_NOTIFICATIONS_ENABLED=false -e N8N_BLOCK_ENV_ACCESS_IN_NODE=false \
+    -e EXECUTIONS_DATA_SAVE_ON_SUCCESS=none -e EXECUTIONS_DATA_SAVE_ON_ERROR=none \
+    -e EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS=false -e BACKEND_URL=http://relaywa:3000 \
+    -e RELAYWA_ALLOW_PRIVATE_HTTP=true -e INTERNAL_N8N_SECRET=fixture-internal-secret-no-production "$N8N_IMAGE" >/dev/null
+}
+wait_n8n() {
+  for i in $(seq 1 90); do
+    if docker exec "$api" node -e "fetch('http://n8n:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then break; fi
+    sleep 2
+  done
+  docker exec "$api" node -e "fetch('http://n8n:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+}
+start_n8n "$n8n_key" strict
+wait_n8n
 # Read-only real GOWA startup/API check. No pairing, real account or send is attempted.
 docker run -d --name "$provider" --network "$net" --network-alias real-gowa \
   -e APP_BASIC_AUTH=fixture:fixture -e WHATSAPP_WEBHOOK=http://relaywa:3000/api/webhooks/gowa/inbound \
@@ -111,4 +123,27 @@ for i in $(seq 1 90); do
   sleep 2
 done
 docker exec "$api" node -e "fetch('http://n8n:5678/webhook/gowa-inbound',{method:'POST',headers:{'content-type':'application/json','x-internal-secret':'fixture-internal-secret-no-production'},body:JSON.stringify({gowa_device_id:'fixture-device',sender_phone:'15550000002',message_text:'Hello',message_id:'id-1'})}).then(async r=>{const j=await r.json();if(!r.ok||j.deduplicated!==true||j.sent!==true)process.exit(1)}).catch(()=>process.exit(1))"
+# Add a disposable encrypted fixture credential before recreating with a mismatching key.
+# Never use these decrypted export operations on real user credentials.
+docker exec "$n8n" node -e 'require("fs").writeFileSync("/tmp/relaywa-fixture-credential.json",JSON.stringify([{id:"RelayWAFixtureCred",name:"CI fixture credential",type:"httpBasicAuth",data:{user:"synthetic-user",password:"synthetic-password"}}]),{mode:0o600})'
+docker exec "$n8n" n8n import:credentials --input=/tmp/relaywa-fixture-credential.json
+docker exec "$n8n" rm -f /tmp/relaywa-fixture-credential.json
+docker rm -f "$n8n" >/dev/null
+start_n8n "changed-fixture-key-not-production" strict
+exit_code="$(timeout 45 docker wait "$n8n")"
+test "$exit_code" != 0
+docker logs "$n8n" 2>&1 | grep -q "does not match persistent n8n settings"
+docker rm "$n8n" >/dev/null
+# Force managed workflow import on the persisted disposable test volume, as in user failure.
+docker run --rm --network none --mount "type=volume,src=$n8n_volume,dst=/home/node/.n8n" \
+  --entrypoint /bin/sh "$N8N_IMAGE" -c 'rm -f /home/node/.n8n/.relaywa-workflow-sha256'
+start_n8n "changed-fixture-key-not-production" preserve-existing
+wait_n8n
+docker exec "$n8n" node -e 'require("node:assert/strict").equal(JSON.parse(require("node:fs").readFileSync("/home/node/.n8n/config","utf8")).encryptionKey,"fixture-n8n-encryption-key-not-production")'
+# docker exec inherits container config, not the entrypoint environment; resolve persisted key for this fixture CLI.
+docker exec "$n8n" /bin/sh -c 'set -eu; export N8N_ENCRYPTION_KEY="$(node /opt/relaywa-resolve-encryption-key.mjs)"; n8n export:credentials --all --decrypted --output=/tmp/relaywa-fixture-decrypted.json'
+docker exec "$n8n" node -e 'const a=require("node:assert/strict");const v=JSON.parse(require("node:fs").readFileSync("/tmp/relaywa-fixture-decrypted.json","utf8")).find(c=>c.name==="CI fixture credential");a.ok(v);a.equal(v.data.user,"synthetic-user");a.equal(v.data.password,"synthetic-password")'
+docker exec "$n8n" rm -f /tmp/relaywa-fixture-decrypted.json
+docker exec "$api" node -e "fetch('http://n8n:5678/webhook/gowa-inbound',{method:'POST',headers:{'content-type':'application/json','x-internal-secret':'fixture-internal-secret-no-production'},body:JSON.stringify({gowa_device_id:'fixture-device',sender_phone:'15550000002',message_text:'Hello',message_id:'id-1'})}).then(async r=>{const j=await r.json();if(!r.ok||j.deduplicated!==true||j.sent!==true)process.exit(1)}).catch(()=>process.exit(1))"
+echo "Persisted n8n key mismatch: strict rejection, local preservation, workflow reimport and credential decryption passed."
 echo "CI production integration with real offline recognition and synthetic GOWA delivery boundary passed."

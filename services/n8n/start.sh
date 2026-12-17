@@ -2,7 +2,10 @@
 set -eu
 : "${INTERNAL_N8N_SECRET:?missing internal secret}"
 : "${BACKEND_URL:?missing API URL}"
-: "${N8N_ENCRYPTION_KEY:?missing encryption key}"
+# Command substitution captures the key without exposing it in service logs.
+# Resolve before import/publish and exec so every child process uses the same key.
+N8N_ENCRYPTION_KEY="$(node /opt/relaywa-resolve-encryption-key.mjs)"
+export N8N_ENCRYPTION_KEY
 case "$BACKEND_URL" in
   https://*) ;;
   http://relaywa:3000) [ "${RELAYWA_ALLOW_PRIVATE_HTTP:-false}" = true ] || exit 1 ;;

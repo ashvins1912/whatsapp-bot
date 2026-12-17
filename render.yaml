@@ -117,6 +117,8 @@ services:
         value: "5678"
       - key: N8N_ENCRYPTION_KEY
         generateValue: true
+      - key: RELAYWA_N8N_KEY_POLICY
+        value: strict
       - key: N8N_BLOCK_ENV_ACCESS_IN_NODE
         value: "false"
       - key: EXECUTIONS_DATA_SAVE_ON_SUCCESS
