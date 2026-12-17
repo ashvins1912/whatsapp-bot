@@ -277,7 +277,7 @@ export function simulateBotDryRun(
 // Neutralize CSV formula injection (CWE-1236) and properly quote RFC 4180 cells
 export function escapeCsvCell(value: string): string {
   const raw = String(value ?? '');
-  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  const safe = /^(?:[\t\r\n]|[\s\uFEFF]*[=+\-@])/.test(raw) ? `'${raw}` : raw;
   return `"${safe.replace(/"/g, '""')}"`;
 }
 

@@ -534,6 +534,7 @@ export function registerDevicesRoutes(app: express.Express) {
   });
 
   app.get('/api/logs', authMiddleware, async (req: AuthedRequest, res) => {
+    res.set('Cache-Control','private, no-store');
     try {
       const logs = await listMessageLogs(req.user!.id, 100);
       return res.json({ logs });

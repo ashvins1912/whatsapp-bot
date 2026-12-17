@@ -23,14 +23,15 @@ export function verifyGowaWebhook(raw, headers, secret, now = Date.now()) {
 }
 
 // Only verified one-to-one text or OGG voice messages with a confirmed phone or direct LID JID are eligible.
-export function normalizeGowaWebhook(event, allowAudioMetadata = false, allowOwnerCommands = false) {
+export function normalizeGowaWebhook(event, allowAudioMetadata = false, allowOwnerCommands = false, allowSelfKeywords = false) {
   if (!event || typeof event !== 'object' || typeof event.event !== 'string') return { kind: 'invalid' };
   if (event.event !== 'message') return { kind: 'ignored' };
   const p = event.payload;
   if (!p || typeof p !== 'object' || typeof p.is_from_me !== 'boolean') return { kind: 'invalid' };
+  if (p.source === 'api' || event.source === 'api') return {kind:'ignored'};
   if (p.is_from_me) {
     // v10.5 API-originated outgoing callbacks carry source=api. Never execute them.
-    if (!allowOwnerCommands || p.source === 'api' || event.source === 'api') return {kind:'ignored'};
+    if (!allowOwnerCommands && !(allowSelfKeywords && p.chat_id===event.device_jid)) return {kind:'ignored'};
     const phoneJid=/^[1-9]\d{6,14}@s\.whatsapp\.net$/;
     if (!phoneJid.test(p.chat_id||'') || !phoneJid.test(p.from||'') ||
         p.from !== event.device_jid || typeof p.body !== 'string' || !p.body.trim() ||

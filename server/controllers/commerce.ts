@@ -107,7 +107,7 @@ export async function dispatchFollowupTaskMessage(params: {
     }
 
     await recordOutboundFollowupResult({
-      userId: params.userId, deviceId: task.device_id, recipientContact: task.customer_contact, sent: dispatched
+      userId: params.userId, deviceId: task.device_id, recipientContact: task.customer_contact, sent: dispatched, message:rendered
     });
     const updatedTask = dispatched ? await updateCustomerFollowupStatus(params.userId, task.id, {
       status: 'SENT',

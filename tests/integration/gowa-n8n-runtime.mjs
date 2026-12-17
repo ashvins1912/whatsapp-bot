@@ -87,3 +87,17 @@ assert.deepEqual(await (await signed(echo)).json(),{ignored:true});
 assert.deepEqual(await (await signed(ownerEvent)).json(),{handled:true,sent:true,deduplicated:false,reason:'OWNER_CUSTOMER_SENT'});
 assert.deepEqual(await (await signed(ownerEvent)).json(),{handled:true,sent:false,deduplicated:true,reason:'OWNER_COMMAND_ALREADY_CLAIMED'});
 console.log('Owner command passed through real n8n, with API echo and replay rejected.');
+
+// Real n8n forwards the signed self-keyword route and selected native IDs.
+const selfKeyword={...ownerEvent,payload:{...ownerEvent.payload,id:'self-keyword',body:'PRICIGN'}};
+assert.deepEqual(await (await signed(selfKeyword)).json(),{handled:true,sent:true,deduplicated:false,reason:'SELF_KEYWORD_SENT'});
+assert.deepEqual(await (await signed(selfKeyword)).json(),{handled:true,sent:true,deduplicated:true,reason:'SELF_KEYWORD_SENT'});
+const rich=payload('rich-text');rich.device_id='fixture-interactive';
+assert.deepEqual(await (await signed(rich)).json(),{sent:true,deduplicated:false});
+const menu=await (await fetch('http://mock-gowa:3000/last-menu')).json();
+const support=menu.buttons.find(b=>b.params.display_text==='support');
+const tapped=payload('rich-tap');tapped.device_id='fixture-interactive';
+tapped.payload.body='untrusted title';tapped.payload.interactive_reply={kind:'native_flow',response_json:JSON.stringify({id:support.params.id})};
+assert.deepEqual(await (await signed(tapped)).json(),{sent:true,deduplicated:false});
+assert.deepEqual(await (await signed(tapped)).json(),{sent:true,deduplicated:true});
+console.log('Real n8n self keyword + native quick reply + CTA URL + signed selection passed.');

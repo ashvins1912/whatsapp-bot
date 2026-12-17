@@ -619,3 +619,17 @@ export async function sendGowaMenu(ctx:GowaClientContext, device:string, phone:s
   gowaSendMessageId(result);
   return result;
 }
+
+/** The pinned GOWA validates native-flow requests before dispatch. Only its
+ * explicit validation error is safe to downgrade; a timeout or ambiguous
+ * acknowledgement stays in REVIEW and is never resent. */
+export async function sendGowaPresentedReply(ctx:GowaClientContext,device:string,phone:string,
+  presentation:{body:string;buttons:unknown[]},idempotencyKey:string) {
+  if(presentation.buttons.length){
+    try {return await sendGowaMenu(ctx,device,phone,presentation,idempotencyKey);}
+    catch(error){
+      if(!(error instanceof GowaHttpError && error.status===400 && error.code==='VALIDATION_ERROR'))throw error;
+    }
+  }
+  return sendGowaTextMessage(ctx,device,phone,presentation.body,idempotencyKey);
+}

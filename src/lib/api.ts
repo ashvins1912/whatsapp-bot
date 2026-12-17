@@ -513,8 +513,8 @@ export const api = {
     );
   },
 
-  async listLogs() {
-    return request<{ logs: MessageLogEntry[] }>('/api/logs');
+  async listLogs(signal?:AbortSignal) {
+    return request<{ logs: MessageLogEntry[] }>('/api/logs',{signal,cache:'no-store'});
   },
 
   async testWebhook(deviceId: string, payload: { sender_phone: string; message_text: string }) {

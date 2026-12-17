@@ -22,7 +22,7 @@ const env={...process.env, NODE_ENV:'production',DATABASE_URL:database,DATABASE_
   JWT_SECRET:'fixture-jwt-not-production-123456789',DATA_ENCRYPTION_KEY:key,INTERNAL_N8N_SECRET:secret,
   ADMIN_BOOTSTRAP_PASSCODE:'fixture-admin-only', CORS_ALLOWED_ORIGINS:'https://fixture.invalid',
   WHATSAPP_WEBHOOK_SECRET:signing, GOWA_BASIC_AUTH:'fixture:fixture', GOWA_PRIVATE_HOST:'127.0.0.1',
-  GOWA_TLS_REQUIRED:'false',GOWA_TLS_PINS:'',VOICE_ENABLED:'false',OWNER_COMMANDS_ENABLED:'true',VOICE_MIC_ORIGIN:'https://voice.example.invalid',GEMINI_API_KEY:'',
+  GOWA_TLS_REQUIRED:'false',GOWA_TLS_PINS:'',VOICE_ENABLED:'false',OWNER_COMMANDS_ENABLED:'true',SELF_KEYWORD_REPLIES_ENABLED:'true',VOICE_MIC_ORIGIN:'https://voice.example.invalid',GEMINI_API_KEY:'',
   TENANT_RLS_ENABLED:'true',TENANT_RLS_AUTO_PROVISION:'true',INBOUND_QUEUE_ENABLED:'true',
   RELAYWA_SPLIT_DEPLOYMENT:'true',METRICS_TOKEN:'fixture-metrics-token', OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:''};
 const delay=(ms:number)=>new Promise(r=>setTimeout(r,ms));
@@ -83,6 +83,7 @@ try{
  const a=await register('fixture-a'),b=await register('fixture-b');
  const devices=await pool.query("INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status,keyword_rules) VALUES($1,'architecture-a',true,'CONNECTED',$3),($2,'architecture-b',true,'CONNECTED',$3) RETURNING id,user_id",[a.user.id,b.user.id,JSON.stringify([{id:'price',trigger:'price',reply:'Fixture price',matchType:'contains'}])]);
  const aid=devices.rows.find(r=>r.user_id===a.user.id).id,bid=devices.rows.find(r=>r.user_id===b.user.id).id;
+ await pool.query("UPDATE whatsapp_devices SET channel_config=$1 WHERE id=$2",[JSON.stringify({interactive_buttons:false}),aid]);
  const my=await fetch(origin+'/api/devices',{headers:auth(a.token)});assert.equal(my.status,200);
  assert.equal((await my.json() as any).devices.length,1);
  assert.equal((await fetch(origin+'/api/devices/'+bid+'/inbound-deliveries',{headers:auth(a.token)})).status,404);
@@ -105,6 +106,20 @@ try{
  for(const r of results)assert.ok(r.ok);
  const state=async(id:string)=>(await pool.query("SELECT state FROM inbound_jobs WHERE device_id='architecture-a' AND message_id=$1",[id])).rows[0]?.state;
  await poll(()=>state('architecture-1'),x=>x==='SENT');assert.equal(sends,1);
+ const history=async(token:string)=>{
+   const response=await fetch(origin+'/api/logs',{headers:auth(token)});
+   assert.equal(response.status,200);assert.match(response.headers.get('cache-control')||'',/no-store/);
+   return (await response.json() as any).logs;
+ };
+ const firstLog=(await history(a.token))[0];assert.equal(firstLog.message_preview,texts.at(-1));assert.equal(firstLog.status,'SENT');
+ assert.deepEqual(await history(b.token),[]);
+ const stored=(await pool.query('SELECT message_preview FROM message_logs WHERE id=$1',[firstLog.id])).rows[0].message_preview;
+ assert.match(stored,/^enc:v1:/);assert.doesNotMatch(stored,/Fixture price/);
+ // Historical blank preview from the exact acknowledged ledger transaction.
+ await pool.query("UPDATE message_logs SET message_preview='' WHERE id=$1",[firstLog.id]);
+ assert.equal((await history(a.token))[0].message_preview,texts.at(-1));
+ assert.deepEqual(await history(b.token),[]);
+
  assert.equal((await signed('architecture-2','15550000003')).status,202);
  await poll(()=>state('architecture-2'),x=>x==='REVIEW');assert.equal(sends,2);
  assert.equal((await signed('architecture-2','15550000003')).status,502);
@@ -220,6 +235,38 @@ try{
  assert.equal(sends,15);
  assert.equal((await pool.query("SELECT status FROM customer_followups WHERE customer_contact='15550000003'")).rows[0].status,'SCHEDULED');
  assert.equal((await pool.query("SELECT count(*)::int n FROM message_logs WHERE status='FAILED' AND recipient_phone='15550000003'")).rows[0].n,1);
+ // Exercise real self keyword routing without requiring owner commerce commands.
+ await stop();env.OWNER_COMMANDS_ENABLED='false';await start();
+ const oldSends=sends;
+ const self=await own('self-keyword','PRCIE');
+ assert.deepEqual(await self.json(),{handled:true,sent:true,deduplicated:false,reason:'SELF_KEYWORD_SENT'});
+ assert.equal(sends,oldSends+1);assert.equal(texts.at(-1),'Fixture price');
+ assert.deepEqual(await (await own('self-keyword','PRCIE')).json(),{handled:true,sent:true,deduplicated:true,reason:'SELF_KEYWORD_SENT'});
+ assert.deepEqual(await (await own('self-echo','PRICE',{source:'api'})).json(),{ignored:true});
+ assert.deepEqual(await (await own('self-unrelated','unmatched zebra')).json(),{handled:false,sent:false,deduplicated:false,reason:'NOT_A_COMMAND'});
+ assert.equal(sends,oldSends+1);
+ assert.equal((await history(a.token))[0].message_preview,'Fixture price');
+ // Enable actual native text options and verify full URL, matching rule,
+ // signed selection, provider ack history, replay and cross-sender rejection.
+ const url='https://example.invalid/checkout?order=ORD12';
+ const configuration=await fetch(origin+'/api/devices/'+aid+'/config',{method:'PATCH',headers:{...auth(a.token),'content-type':'application/json'},
+   body:JSON.stringify({channel_credentials:{interactive_buttons:true},keyword_rules:[
+     {id:'price',trigger:'price',reply:'Pricing: '+url,matchType:'contains'},
+     {id:'support',trigger:'support',reply:'Support details',matchType:'exact'}]})});
+ assert.equal(configuration.status,200,await configuration.clone().text());
+ await signed('rich-text',undefined,{body:'PRCIE'});await poll(()=>state('rich-text'),x=>x==='SENT');
+ const rich=menus.at(-1)!;assert.match(rich.body,/https:\/\/example.invalid\/checkout\?order=ORD12/);
+ assert.match(rich.body,/https:\/\/wa.me\/919999999999\?text=/);
+ assert.equal(rich.buttons.find((x:any)=>x.name==='cta_url')?.params.url,url);
+ assert.equal((await history(a.token))[0].message_preview,rich.body);
+ assert.deepEqual(await history(b.token),[]);
+ const support=rich.buttons.find((x:any)=>x.params.display_text==='support');assert.ok(support);
+ const selection={body:'untrusted title',interactive_reply:{kind:'native_flow',response_json:JSON.stringify({id:support.params.id})}};
+ await signed('rich-forged','15550000009',selection);await poll(()=>state('rich-forged'),x=>x==='SKIPPED');
+ await signed('rich-tap',undefined,selection);await poll(()=>state('rich-tap'),x=>x==='SENT');assert.equal(texts.at(-1),'Support details');
+ await signed('rich-tap',undefined,selection);assert.equal(sends,oldSends+3);
+ assert.equal((await history(a.token))[0].message_preview,'Support details');
+ console.log('History and rich replies PASS: encrypted exact previews, legacy recovery, tenant isolation, signed self keyword, real native request, CTA, tap and duplicate suppression.');
  console.log('Owner command PASS: authenticated phone event, API echo and group suppression, durable duplicate guard, customer and owner sends, failed acknowledgement remains unsent.');
  console.log('Keyboard guidance PASS: saved mode, connected destination, audio metadata, duplicate, text matching, quota and unchanged menu sessions.');
  console.log('Numbered fallback passed: free prompt, exact choice, expiry, restart, single use and scoped mic destination.');

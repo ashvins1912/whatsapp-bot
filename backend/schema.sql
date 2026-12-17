@@ -203,6 +203,7 @@ ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS payload_enc TEXT NOT NULL 
 ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS reply_enc TEXT NOT NULL DEFAULT '';
 ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS provider_message_id TEXT;
 ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS reason_code TEXT;
+CREATE INDEX IF NOT EXISTS idx_inbound_delivery_history_sent ON inbound_delivery(device_id,updated_at) WHERE state='SENT' AND provider_message_id IS NOT NULL;
 
 -- Enforce ownership invariants even when a privileged system operation writes.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_device_tenant_key ON whatsapp_devices(id,user_id);

@@ -37,6 +37,8 @@ services:
         sync: false
       - key: CORS_ALLOWED_ORIGINS
         sync: false
+      - key: SELF_KEYWORD_REPLIES_ENABLED
+        value: "true"
       - key: OWNER_COMMANDS_ENABLED
         value: "false"
       - key: GOWA_BASE_URL

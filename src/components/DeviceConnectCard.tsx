@@ -1191,7 +1191,7 @@ export function DeviceConnectCard({
                   <div>
                     <div className="text-xs font-semibold text-slate-900">{t('config_interactive_chips')}</div>
                     <div className="text-[11px] text-slate-600">
-                      {t('config_interactive_chips_desc')}
+                      {configDevice.channel_type==='WHATSAPP_GOWA' ? 'Send native WhatsApp quick replies and a link button for configured URLs. Includes plain keyword and link alternatives; native rendering depends on the recipient’s WhatsApp client.' : t('config_interactive_chips_desc')}
                     </div>
                   </div>
                   <button

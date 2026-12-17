@@ -80,7 +80,11 @@ INSERT INTO users(id,email,password_hash,name) VALUES('01000000-0000-4000-8000-0
 INSERT INTO subscriptions(user_id) VALUES('01000000-0000-4000-8000-000000000001');
 INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status,keyword_rules) VALUES('01000000-0000-4000-8000-000000000001','fixture-device',true,'CONNECTED','[{"id":"fixture-pricing","trigger":"pricing","reply":"Fixture price details","matchType":"contains"},{"id":"fixture-mixed-hindi","trigger":"कीमत","reply":"Fixture bilingual Hindi details","matchType":"exact"}]'::jsonb);
 INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status,keyword_rules) VALUES('01000000-0000-4000-8000-000000000001','fixture-voice-hi',true,'CONNECTED','[{"id":"fixture-hindi-pricing","trigger":"कीमत","reply":"Fixture Hindi price details","matchType":"exact"}]'::jsonb);
-INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status,phone_number,channel_config,keyword_rules) VALUES('01000000-0000-4000-8000-000000000001','fixture-keyboard',true,'CONNECTED','+919999999999','{"voice_mode":"keyboard"}','[{"id":"fixture-keyboard-price","trigger":"pricing","reply":"Fixture keyboard price","matchType":"contains"}]'::jsonb);
+INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status,phone_number,channel_config,keyword_rules) VALUES('01000000-0000-4000-8000-000000000001','fixture-keyboard',true,'CONNECTED','+919999999999','{"voice_mode":"keyboard","interactive_buttons":false}','[{"id":"fixture-keyboard-price","trigger":"pricing","reply":"Fixture keyboard price","matchType":"contains"}]'::jsonb);
+UPDATE whatsapp_devices SET channel_config='{"interactive_buttons":false}' WHERE gowa_device_id IN ('fixture-device','fixture-voice-hi');
+INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status,phone_number,channel_config,keyword_rules)
+VALUES('01000000-0000-4000-8000-000000000001','fixture-interactive',true,'CONNECTED','+919999999999','{"interactive_buttons":true}',
+'[{"id":"fixture-rich-price","trigger":"pricing","reply":"Fixture rich https://example.invalid/pay","matchType":"contains"},{"id":"fixture-rich-support","trigger":"support","reply":"Fixture rich support","matchType":"exact"}]'::jsonb);
 INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status) VALUES('01000000-0000-4000-8000-000000000001','fixture-off',false,'CONNECTED');
 INSERT INTO users(id,email,password_hash,name) VALUES('01000000-0000-4000-8000-000000000002','limit@example.invalid','not-a-login','Limited Fixture');
 INSERT INTO subscriptions(user_id,monthly_message_limit) VALUES('01000000-0000-4000-8000-000000000002',0);
@@ -136,7 +140,7 @@ docker exec "$api" node /runtime.mjs
 # Assert actual durable state, quota, and no false SENT log (failure stays REVIEW).
 actual=$(docker exec "$pg" psql -U postgres -d relaywa -At -v ON_ERROR_STOP=1 -c \
   "SELECT state||':'||COALESCE(provider_message_id,'') FROM inbound_delivery ORDER BY message_id; SELECT messages_used_this_cycle FROM subscriptions ORDER BY user_id; SELECT count(*) FROM message_logs WHERE status='SENT'; SELECT count(*) FROM inbound_delivery WHERE payload_enc LIKE 'enc:v1:%' AND reply_enc LIKE 'enc:v1:%'; SELECT reason_code FROM inbound_delivery WHERE state='SKIPPED' ORDER BY message_id;")
-expected=$'SENT:fixture-provider-1\nREVIEW:\nSENT:fixture-provider-2\nSENT:fixture-provider-3\nSKIPPED:\nSKIPPED:\nSENT:fixture-provider-4\nSKIPPED:\nREVIEW:\nSENT:fixture-provider-6\nSENT:fixture-provider-5\nSENT:fixture-provider-7\nSENT:fixture-provider-8\nSENT:fixture-provider-9\n12\n0\n11\n10\nBOT_INACTIVE\nQUOTA_EXCEEDED\nVOICE_NO_MATCH'
+expected=$'SENT:fixture-provider-1\nREVIEW:\nSENT:fixture-provider-2\nSENT:fixture-provider-3\nSKIPPED:\nSKIPPED:\nSENT:fixture-provider-4\nSKIPPED:\nREVIEW:\nSENT:fixture-provider-6\nSENT:fixture-provider-5\nSENT:fixture-provider-7\nSENT:fixture-provider-8\nSENT:fixture-provider-9\nSENT:fixture-provider-14\nSENT:fixture-provider-13\nSENT:fixture-provider-12\n15\n0\n14\n13\nBOT_INACTIVE\nQUOTA_EXCEEDED\nVOICE_NO_MATCH'
 test "$actual" = "$expected" || { printf 'Unexpected fixture DB state:\n%s\n' "$actual"; exit 1; }
 # Verify persistent volume workflow stays active after restart.
 docker restart "$n8n" >/dev/null

@@ -225,3 +225,13 @@ test('legacy configured n8n route is migrated without forwarding secrets or cust
     return Response.json({sent:true,allowed:true});
   }),{sent:true,deduplicated:false});
 });
+
+test('self keyword routing is independent of owner commerce commands and rejects API echoes and customer-chat outgoing text',()=>{
+  const owner='919999999999@s.whatsapp.net';
+  const event={...fixture,device_jid:owner,payload:{...fixture.payload,is_from_me:true,from:owner,chat_id:owner,body:'PRICE'}};
+  assert.equal(normalizeGowaWebhook(event,true,false,true).kind,'owner');
+  assert.equal(normalizeGowaWebhook(event,true,false,false).kind,'ignored');
+  for(const patch of [{source:'api'},{chat_id:'15550000002@s.whatsapp.net'},{chat_id:'123@g.us'},{from:'15550000002@s.whatsapp.net'}])
+    assert.equal(normalizeGowaWebhook({...event,payload:{...event.payload,...patch}},true,false,true).kind,'ignored');
+  assert.equal(normalizeGowaWebhook({...event,payload:{...event.payload,is_from_me:false,source:'api'}},true,false,true).kind,'ignored');
+});

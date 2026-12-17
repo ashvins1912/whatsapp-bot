@@ -569,8 +569,6 @@ export function auditAndPolishResponse(params: {
   if (clean.length <= 650) {
     checksPassed.push('Concise & easy to read');
     score += 2;
-  } else {
-    clean = `${clean.slice(0, 640).trim()}…`;
   }
 
   const finalScore = Math.min(99, Math.max(70, score));

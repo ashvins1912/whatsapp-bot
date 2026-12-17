@@ -1,6 +1,6 @@
 import { resolveDatabaseUrl } from './databaseConfig';
 import { effectiveVoiceMode } from './services/voiceMenu';
-import { scopedQuery, scopedConnect, tenantRlsEnabled, verifyTenantRole } from './tenantScope';
+import { scopedQuery, scopedConnect, tenantRlsEnabled, verifyTenantRole, currentTenant, systemScope } from './tenantScope';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -2253,17 +2253,59 @@ export async function deleteDeviceRecord(deviceId: string, userId: string): Prom
   return Number(info.changes) > 0;
 }
 
+// Current previews use an encrypted JSON envelope so arbitrary customer text,
+// including strings beginning with enc:v1:, is never mistaken for ciphertext.
+function readMessageLogPreview(row: Record<string, unknown>): string {
+  const parse = (value: string) => {
+    try { return JSON.parse(decryptField(value,fieldKey)); } catch { return null; }
+  };
+  const raw=String(row.message_preview || '');
+  if (raw) {
+    if (!raw.startsWith('enc:v1:')) return raw;
+    const decoded=parse(raw);
+    return typeof decoded?.reply==='string' ? decoded.reply : '';
+  }
+  // Older acknowledged inbound replies were recorded with empty previews.
+  // Their ledger update and log insert shared the same transaction timestamp.
+  // Recover only an unambiguous match for this exact tenant device and recipient.
+  const candidates=row.legacy_delivery;
+  if(Array.isArray(candidates) && candidates.length===1){
+    const candidate=candidates[0];
+    const payload=parse(String(candidate.payload||''));
+    const reply=parse(String(candidate.reply||''));
+    if(payload?.sender===row.recipient_phone && typeof reply?.reply==='string')return reply.reply;
+  }
+  return '';
+}
+
 export async function listMessageLogs(userId: string, limit = 100): Promise<MessageLogRecord[]> {
   if (pgPool) {
     const res = await scopedQuery(pgPool,
       `SELECT l.id, l.user_id, l.device_id, d.gowa_device_id, l.recipient_phone, l.direction, l.status, l.message_preview, l.created_at
        FROM message_logs l
-       JOIN whatsapp_devices d ON d.id = l.device_id
+       JOIN whatsapp_devices d ON d.id = l.device_id AND d.user_id=l.user_id
        WHERE l.user_id = $1
-       ORDER BY l.created_at DESC
+       ORDER BY l.created_at DESC, l.id DESC
        LIMIT $2`,
       [userId, limit]
     );
+    // Internal delivery ledger intentionally grants no tenant role access.
+    // Only recover blanks from the already-authorized list and constrain the
+    // privileged lookup by both the authenticated tenant and exact log IDs.
+    const blankIds=res.rows.filter(r=>!r.message_preview && r.direction==='OUTBOUND' && r.status==='SENT').map(r=>r.id);
+    if(blankIds.length && currentTenant()===userId) {
+      const pool=pgPool;
+      const recovery=await systemScope(()=>scopedQuery(pool,
+        `SELECT l.id,
+          (SELECT jsonb_agg(jsonb_build_object('reply',i.reply_enc,'payload',i.payload_enc))
+           FROM inbound_delivery i WHERE i.device_id=d.gowa_device_id AND i.state='SENT'
+             AND i.updated_at=l.created_at AND i.updated_at>=d.created_at AND i.provider_message_id IS NOT NULL) AS legacy_delivery
+         FROM message_logs l JOIN whatsapp_devices d ON d.id=l.device_id AND d.user_id=l.user_id
+         WHERE l.user_id=$1 AND l.id=ANY($2::uuid[]) AND COALESCE(l.message_preview,'')=''
+           AND l.direction='OUTBOUND' AND l.status='SENT'`,[userId,blankIds]));
+      const byId=new Map(recovery.rows.map(r=>[String(r.id),r.legacy_delivery]));
+      for(const row of res.rows)row.legacy_delivery=byId.get(String(row.id));
+    }
     return res.rows.map((r) => ({
       id: String(r.id),
       user_id: String(r.user_id),
@@ -2272,7 +2314,7 @@ export async function listMessageLogs(userId: string, limit = 100): Promise<Mess
       recipient_phone: String(r.recipient_phone),
       direction: r.direction as MessageDirection,
       status: r.status as MessageStatus,
-      message_preview: String(r.message_preview || ''),
+      message_preview: readMessageLogPreview(r),
       created_at: new Date(String(r.created_at)).toISOString(),
     }));
   }
@@ -2281,9 +2323,9 @@ export async function listMessageLogs(userId: string, limit = 100): Promise<Mess
     .prepare(
       `SELECT l.id, l.user_id, l.device_id, d.gowa_device_id, l.recipient_phone, l.direction, l.status, l.message_preview, l.created_at
        FROM message_logs l
-       JOIN whatsapp_devices d ON d.id = l.device_id
+       JOIN whatsapp_devices d ON d.id = l.device_id AND d.user_id=l.user_id
        WHERE l.user_id = ?
-       ORDER BY l.created_at DESC
+       ORDER BY l.created_at DESC, l.id DESC
        LIMIT ?`
     )
     .all(userId, limit) as Record<string, unknown>[];
@@ -2296,7 +2338,7 @@ export async function listMessageLogs(userId: string, limit = 100): Promise<Mess
     recipient_phone: String(r.recipient_phone),
     direction: r.direction as MessageDirection,
     status: r.status as MessageStatus,
-    message_preview: String(r.message_preview || ''),
+    message_preview: readMessageLogPreview(r),
     created_at: String(r.created_at),
   }));
 }
@@ -3275,13 +3317,14 @@ export async function reserveOutboundFollowupQuota(params: {
 
 
 /** The quota reservation happens before send; only an acknowledged send is logged as SENT. */
-export async function recordOutboundFollowupResult(params:{userId:string; deviceId:string; recipientContact:string; sent:boolean}) {
+export async function recordOutboundFollowupResult(params:{userId:string; deviceId:string; recipientContact:string; sent:boolean; message?:string}) {
   const status=params.sent?'SENT':'FAILED';
   const recipient=params.recipientContact.trim().slice(0,40);
+  const preview=params.sent && params.message ? encryptField(JSON.stringify({reply:params.message}),fieldKey) : '';
   if(pgPool) {
-    await scopedQuery(pgPool,"INSERT INTO message_logs (user_id,device_id,recipient_phone,direction,status,message_preview) VALUES($1,$2,$3,'OUTBOUND',$4,'')",[params.userId,params.deviceId,recipient,status]);
+    await scopedQuery(pgPool,"INSERT INTO message_logs (user_id,device_id,recipient_phone,direction,status,message_preview) VALUES($1,$2,$3,'OUTBOUND',$4,$5)",[params.userId,params.deviceId,recipient,status,preview]);
   } else {
-    sqliteDb!.prepare("INSERT INTO message_logs (id,user_id,device_id,recipient_phone,direction,status,message_preview,created_at) VALUES(?,?,?,?,'OUTBOUND',?,'',?)").run(crypto.randomUUID(),params.userId,params.deviceId,recipient,status,new Date().toISOString());
+    sqliteDb!.prepare("INSERT INTO message_logs (id,user_id,device_id,recipient_phone,direction,status,message_preview,created_at) VALUES(?,?,?,?,'OUTBOUND',?,?,?)").run(crypto.randomUUID(),params.userId,params.deviceId,recipient,status,preview,new Date().toISOString());
   }
 }
 
@@ -3313,12 +3356,12 @@ export async function transitionInboundDelivery(device: string,id: string,from: 
   const client = await scopedConnect(pgPool);
   try {
     await client.query('BEGIN');
-    const result = await client.query(sql,args);
-    if (result.rowCount !== 1) throw new Error('Delivery state conflict');
+    const result = await client.query(sql+' RETURNING reply_enc',args);
+    if (result.rowCount !== 1 || !result.rows[0].reply_enc) throw new Error('Delivery state conflict or missing prepared reply');
     const logged = await client.query(
       `INSERT INTO message_logs (user_id,device_id,recipient_phone,direction,status,message_preview)
-       SELECT user_id,id,$2,'OUTBOUND','SENT','' FROM whatsapp_devices WHERE gowa_device_id=$1 AND channel_type='WHATSAPP_GOWA'`,
-      [device,sender]
+       SELECT user_id,id,$2,'OUTBOUND','SENT',$3 FROM whatsapp_devices WHERE gowa_device_id=$1 AND channel_type='WHATSAPP_GOWA'`,
+      [device,sender,result.rows[0].reply_enc]
     );
     if (logged.rowCount !== 1) throw new Error('Delivery log device missing');
     if(menu){
@@ -3353,7 +3396,7 @@ export async function listDeviceInboundDeliveries(device: string) {
   return result.rows;
 }
 
-export type InboundJobPayload={device:string;id:string;sender:string;message:string;audioPath?:string;audioOnly?:boolean;selectionId?:string;currency:string;traceparent?:string};
+export type InboundJobPayload={device:string;id:string;sender:string;message:string;audioPath?:string;audioOnly?:boolean;selectionId?:string;selfKeyword?:boolean;currency:string;traceparent?:string};
 export async function enqueueInboundJob(payload:InboundJobPayload) {
   if(!pgPool)throw Error('PostgreSQL required for queue');
   // Serialize admission, not processing. A global and per-device cap prevents
