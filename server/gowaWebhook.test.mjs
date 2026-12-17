@@ -154,3 +154,19 @@ test('valid skipped response preserves reason without leaking arbitrary provider
   assert.deepEqual(await call({allowed:false,sent:false,reason:'BOT_INACTIVE'}),{sent:false,deduplicated:false,reason:'BOT_INACTIVE'});
   assert.deepEqual(await call({allowed:false,sent:false,reason:'private text'}),{sent:false,deduplicated:false});
 });
+
+test('signed GOWA audio payload maps strict relative path and n8n forwards it without text',()=>{
+  const audioPath='statics/media/1752404905-b9393cd1-8546-4df9-8a60-ee3276036aba.ogg';
+  const event={...fixture,payload:{...fixture.payload,body:undefined,audio:audioPath}};
+  const bytes=Buffer.from(JSON.stringify(event));
+  assert.ok(verifyGowaWebhook(bytes,sign(bytes),secret,time));
+  const result=normalizeGowaWebhook(event);
+  const expected={gowa_device_id:normalized.gowa_device_id,sender_phone:normalized.sender_phone,message_id:normalized.message_id,audio_path:audioPath};
+  assert.deepEqual(result,{kind:'message',body:expected});
+  assert.deepEqual(JSON.parse(evaluate(workflow.nodes[1].parameters.jsonBody,{body:expected})),expected);
+  for(const audio of ['https://evil.invalid/a.ogg','statics/media/../a.ogg',{url:'https://evil.invalid/a.ogg'}]){
+    assert.equal(normalizeGowaWebhook({...event,payload:{...event.payload,audio}}).kind,'invalid');
+  }
+  assert.equal(normalizeGowaWebhook({...event,payload:{...event.payload,is_from_me:true}}).kind,'ignored');
+  assert.equal(normalizeGowaWebhook({...event,payload:{...event.payload,chat_id:'123@g.us'}}).kind,'ignored');
+});

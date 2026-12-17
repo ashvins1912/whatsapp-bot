@@ -1,3 +1,4 @@
+import { validAudioPath, recognizeVoice, validateVoiceUrl, voiceGrammar } from './server/voiceReply.mjs';
 import { verifyGowaWebhook, normalizeGowaWebhook, validateN8nInboundUrl, dispatchToN8n, deliveryKey, gowaSendMessageId } from './server/gowaWebhook.mjs';
 import { claimInboundDelivery, transitionInboundDelivery, prepareInboundSend, listUnresolvedInboundDeliveries, listDeviceInboundDeliveries } from './server/db';
 import 'dotenv/config';
@@ -73,6 +74,7 @@ import {
   normalizeGowaBaseUrl,
   requestGowaPairingCode,
   sendGowaTextMessage,
+  fetchGowaVoiceAudio,
   type GowaClientContext,
 } from './server/gowaClient';
 import {
@@ -148,6 +150,10 @@ const GOWA_WEBHOOK_SECRET = process.env.WHATSAPP_WEBHOOK_SECRET || '';
 const N8N_INBOUND_URL = process.env.N8N_INBOUND_URL || '';
 if (N8N_INBOUND_URL) validateN8nInboundUrl(N8N_INBOUND_URL);
 const GOWA_BASIC_AUTH = (process.env.GOWA_BASIC_AUTH || '').trim();
+const VOICE_ENABLED = process.env.VOICE_ENABLED === 'true';
+const VOICE_URL = process.env.VOICE_URL || '';
+const VOICE_INTERNAL_SECRET = process.env.VOICE_INTERNAL_SECRET || '';
+if (VOICE_ENABLED) validateVoiceUrl(VOICE_URL, VOICE_INTERNAL_SECRET);
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 
 const ACCESS_TOKEN_TTL_SECONDS = 15 * 60; // 15 minutes
@@ -3421,20 +3427,36 @@ async function startServer() {
     const sender = String(req.body?.sender_phone || '').trim();
     const message = String(req.body?.message_text || '').trim();
     const id = String(req.body?.message_id || '').trim();
-    if (!device || device.length > 100 || !/^(?:\+?\d{5,15}|\d{5,20}@lid)$/.test(sender) || !message || message.length > 1000 || !id || id.length > 200) return res.status(400).json({error:'Invalid inbound message'});
+    const audioPath = req.body?.audio_path;
+    const voice = audioPath !== undefined;
+    if (voice && (message || !validAudioPath(audioPath))) return res.status(400).json({error:'Invalid voice message'});
+    if (!device || device.length > 100 || !/^(?:\+?\d{5,15}|\d{5,20}@lid)$/.test(sender) || (!voice && !message) || message.length > 1000 || !id || id.length > 200) return res.status(400).json({error:'Invalid inbound message'});
     if (!GOWA_BASE_URL) return res.status(503).json({error:'GOWA unavailable'});
     let state = 'PROCESSING';
     let claimed = false;
     try {
       const channel = await findChannelWithSecretsBySlug(device);
       if (!channel || channel.device.channel_type !== 'WHATSAPP_GOWA') return res.status(404).json({error:'Unknown WhatsApp device'});
-      const prior = await claimInboundDelivery(device,id,sender,message);
+      const prior = await claimInboundDelivery(device,id,sender,voice ? JSON.stringify({audio_path:audioPath}) : message);
       if (prior !== 'CLAIMED') {
         if (prior === 'SENT' || prior === 'SKIPPED') return res.json({deduplicated:true,sent:prior === 'SENT'});
         return res.status(409).json({error:'Delivery requires reconciliation',state:prior});
       }
       claimed = true;
-      const result = await executeChannelReply({gowaDeviceId:device,senderPhone:sender,messageText:message,idempotencyKey:deliveryKey(device,id),deferOutboundLog:true,allowDefaultReply:true,regionalCurrency:resolveRequestCurrency(req)});
+      // Voice must never invoke AI or other inferred-intent actions.
+      const result = voice ? await (async () => {
+        if (!VOICE_ENABLED) return {allowed:false as const,reason:'VOICE_DISABLED',deduplicated:false,reply_text:''};
+        if (!channel.device.bot_active) return {allowed:false as const,reason:'BOT_INACTIVE',deduplicated:false,reply_text:''};
+        const rules = channel.device.keyword_rules;
+        const grammar = voiceGrammar(rules);
+        if (!grammar.en.length && !grammar.hi.length) return {allowed:false as const,reason:'VOICE_NO_RULES',deduplicated:false,reply_text:''};
+        const audio = await fetchGowaVoiceAudio(getGowaContext(),device,audioPath);
+        const selected = await recognizeVoice(VOICE_URL,VOICE_INTERNAL_SECRET,audio,rules);
+        if (!selected) return {allowed:false as const,reason:'VOICE_NO_MATCH',deduplicated:false,reply_text:''};
+        const authorization = await consumeMessageQuota(device,sender,selected.trigger,deliveryKey(device,id),true,false,selected);
+        return {allowed:authorization.allowed,reason:authorization.reason || 'BLOCKED',
+          deduplicated:Boolean(authorization.deduplicated),reply_text:authorization.matched_rule?.reply || ''};
+      })() : await executeChannelReply({gowaDeviceId:device,senderPhone:sender,messageText:message,idempotencyKey:deliveryKey(device,id),deferOutboundLog:true,allowDefaultReply:true,regionalCurrency:resolveRequestCurrency(req)});
       if (result.deduplicated) {
         await transitionInboundDelivery(device,id,state,'REVIEW',undefined,undefined,'PRIOR_QUOTA_CLAIM');
         return res.status(409).json({error:'Prior quota consumption requires reconciliation'});

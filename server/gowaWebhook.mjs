@@ -1,3 +1,4 @@
+import { validAudioPath } from './voiceReply.mjs';
 import { createHmac, timingSafeEqual, createHash } from 'node:crypto';
 
 export const N8N_PATH = '/webhook/gowa-inbound';
@@ -20,7 +21,7 @@ export function verifyGowaWebhook(raw, headers, secret, now = Date.now()) {
     && validSignature(headers['x-webhook-signature-256'], freshMac);
 }
 
-// Only verified one-to-one text messages with a confirmed phone or direct LID JID are eligible.
+// Only verified one-to-one text or OGG voice messages with a confirmed phone or direct LID JID are eligible.
 export function normalizeGowaWebhook(event) {
   if (!event || typeof event !== 'object' || typeof event.event !== 'string') return { kind: 'invalid' };
   if (event.event !== 'message') return { kind: 'ignored' };
@@ -37,12 +38,14 @@ export function normalizeGowaWebhook(event) {
   if (sender && (direct.test(p.chat_id) || (lid.test(p.chat_id) && p.from_lid===p.chat_id))) recipient=sender[1];
   else if (lid.test(p.from) && p.chat_id===p.from) recipient=p.from;
   else return { kind: 'ignored' };
-  if (typeof p.body !== 'string' || !p.body.trim()) return { kind: 'ignored' };
+  const text = typeof p.body === 'string' ? p.body.trim() : '';
+  if (!text && !p.audio) return { kind: 'ignored' };
+  if (!text && !validAudioPath(p.audio)) return { kind: 'invalid' };
   if (typeof event.device_id !== 'string' || !event.device_id.trim() || event.device_id.length > 100
     || event.device_id !== event.device_id.trim() || typeof p.id !== 'string' || !p.id.trim()
-    || p.id !== p.id.trim() || p.id.length > 200 || p.body.trim().length > 1000) return { kind: 'invalid' };
+    || p.id !== p.id.trim() || p.id.length > 200 || text.length > 1000) return { kind: 'invalid' };
   return { kind: 'message', body: {
-    gowa_device_id: event.device_id, sender_phone: recipient, message_text: p.body.trim(), message_id: p.id
+    gowa_device_id: event.device_id, sender_phone: recipient, message_id: p.id, ...(text ? {message_text: text} : {audio_path: p.audio})
   }};
 }
 

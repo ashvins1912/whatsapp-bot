@@ -10,7 +10,7 @@ jobs:
           node-version: 22
       - run: npm install --no-audit --no-fund
       - name: Mandatory GOWA/n8n JSON and signature contract
-        run: node --test server/gowaWebhook.test.mjs
+        run: node --test server/gowaWebhook.test.mjs server/voiceReply.test.mjs
       - run: npm run lint
       - run: npm run build:ui
       - run: npm run build:api
@@ -57,3 +57,25 @@ jobs:
           bash scripts/check-tls-expiry.sh "$tmp/old/server.crt" 30
           bash scripts/renew-tls-certificate.sh localhost "$tmp/old" "$tmp/new"
           cmp "$tmp/old/server.pin" "$tmp/new/server.pin"
+  offline-voice:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build versioned offline voice models
+        run: docker build -t relaywa-voice-ci -f services/voice/Dockerfile .
+      - name: Real FFmpeg and recognizer unit checks with networking disabled
+        run: docker run --rm --network none --mount "type=bind,src=$PWD/services/voice/test_recognizer.py,dst=/app/test_recognizer.py,readonly" relaywa-voice-ci python -m unittest -v
+      - name: Load both Vosk models, validate grammar recognition and reject silence
+        run: |
+          docker run --rm --network none relaywa-voice-ci python -c 'from recognizer import *; models,factory=load_models("/models"); phrases={"en":["help"],"hi":["मदद"]}; results=[]; pcm=bytes(32000); exec("for lang,words in phrases.items():\n assert models[lang].vosk_model_find_word(words[0]) >= 0, lang\n result=recognize_pcm(pcm,lang,words,models[lang],factory)\n assert result[\"unknown\"] or result[\"confidence\"] < .85, result\n results.append(lang)"); print("Offline real-model silence and grammar checks passed:",results)'
+      - name: Authenticated sidecar readiness and HTTP error contract
+        run: |
+          set -euo pipefail
+          docker run -d --name relaywa-voice-test --network none -e VOICE_INTERNAL_SECRET=fixture-voice-secret-32-characters relaywa-voice-ci
+          trap 'docker rm -f relaywa-voice-test >/dev/null' EXIT
+          for i in $(seq 1 60); do
+            if docker exec relaywa-voice-test python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8090/health",timeout=2)' ; then break; fi
+            sleep 2
+          done
+          docker exec relaywa-voice-test python -c 'import urllib.request; assert urllib.request.urlopen("http://127.0.0.1:8090/health").status==200'
+          docker exec relaywa-voice-test python -c 'import urllib.request,urllib.error; r=urllib.request.Request("http://127.0.0.1:8090/recognize",data=b"{}"); exec("try:\n urllib.request.urlopen(r)\nexcept urllib.error.HTTPError as e:\n assert e.code==401\nelse:\n raise AssertionError(\"unauthorized accepted\")")'

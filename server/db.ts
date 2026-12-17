@@ -155,7 +155,8 @@ export interface QuotaConsumeResult {
     | 'BOT_INACTIVE'
     | 'SUBSCRIPTION_INACTIVE'
     | 'QUOTA_EXCEEDED'
-    | 'NO_MATCHING_RULE';
+    | 'NO_MATCHING_RULE'
+    | 'VOICE_RULE_CHANGED';
   deduplicated?: boolean;
   user_id?: string;
   device_id?: string;
@@ -2301,7 +2302,8 @@ export async function consumeMessageQuota(
   messagePreview = '',
   idempotencyKey?: string,
   deferOutboundLog = false,
-  allowDefaultReply = false
+  allowDefaultReply = false,
+  expectedVoiceRule?: KeywordRule
 ): Promise<QuotaConsumeResult> {
   const cleanIdem = idempotencyKey?.trim() ? crypto.createHash('sha256').update(JSON.stringify([gowaDeviceId, idempotencyKey.trim()])).digest('hex') : '';
 
@@ -2332,7 +2334,7 @@ export async function consumeMessageQuota(
          FROM whatsapp_devices d
          JOIN subscriptions s ON s.user_id = d.user_id
          WHERE d.gowa_device_id = $1
-         LIMIT 1`,
+         LIMIT 1${expectedVoiceRule ? " FOR UPDATE OF d" : ""}`,
         [gowaDeviceId]
       );
 
@@ -2349,7 +2351,13 @@ export async function consumeMessageQuota(
 
       const rules = parseRules(t.keyword_rules);
       const intelligentMatch = matchKeywordIntelligent(messagePreview, rules);
-      const matchedRule = intelligentMatch.rule;
+      const matchedRule = expectedVoiceRule
+        ? rules.find(r => r.id === expectedVoiceRule.id && r.trigger === expectedVoiceRule.trigger && r.reply === expectedVoiceRule.reply) || null
+        : intelligentMatch.rule;
+      if (expectedVoiceRule && !matchedRule) {
+        await client.query('ROLLBACK');
+        return {allowed:false,reason:'VOICE_RULE_CHANGED'};
+      }
       const decChannelCfg = decryptChannelConfig(t.channel_config);
       const businessMode: BusinessMode = isValidBusinessMode(decChannelCfg.business_mode)
         ? decChannelCfg.business_mode
@@ -2362,7 +2370,7 @@ export async function consumeMessageQuota(
       const decPrompt = decryptField(String(t.system_prompt || ''), fieldKey);
       const subAiEnabled = Boolean(t.ai_enabled);
       const isPaymentQuery =
-        intelligentMatch.inferredIntent === 'payment' || intelligentMatch.inferredIntent === 'review';
+        !expectedVoiceRule && (intelligentMatch.inferredIntent === 'payment' || intelligentMatch.inferredIntent === 'review');
 
       let hasConfiguredPaymentModes = false;
       if (isPaymentQuery) {
@@ -2531,7 +2539,13 @@ export async function consumeMessageQuota(
 
     const rules = parseRules(t.keyword_rules);
     const intelligentMatch = matchKeywordIntelligent(messagePreview, rules);
-    const matchedRule = intelligentMatch.rule;
+    const matchedRule = expectedVoiceRule
+      ? rules.find(r => r.id === expectedVoiceRule.id && r.trigger === expectedVoiceRule.trigger && r.reply === expectedVoiceRule.reply) || null
+      : intelligentMatch.rule;
+    if (expectedVoiceRule && !matchedRule) {
+      db.exec('ROLLBACK');
+      return {allowed:false,reason:'VOICE_RULE_CHANGED'};
+    }
     const decChannelCfg = decryptChannelConfig(t.channel_config);
     const businessMode: BusinessMode = isValidBusinessMode(decChannelCfg.business_mode)
       ? decChannelCfg.business_mode
@@ -2544,7 +2558,7 @@ export async function consumeMessageQuota(
     const decPrompt = decryptField(String(t.system_prompt || ''), fieldKey);
     const subAiEnabled = Boolean(t.ai_enabled);
     const isPaymentQuery =
-      intelligentMatch.inferredIntent === 'payment' || intelligentMatch.inferredIntent === 'review';
+      !expectedVoiceRule && (intelligentMatch.inferredIntent === 'payment' || intelligentMatch.inferredIntent === 'review');
 
     let hasConfiguredPaymentModes = false;
     if (isPaymentQuery) {

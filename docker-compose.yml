@@ -28,6 +28,9 @@ services:
       WHATSAPP_WEBHOOK: http://relaywa:3000/api/webhooks/gowa/inbound
       WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:?Set WHATSAPP_WEBHOOK_SECRET in .env}
       WHATSAPP_WEBHOOK_EVENTS: message
+      WHATSAPP_WEBHOOK_TIMEOUT: 40s
+      WHATSAPP_AUTO_DOWNLOAD_MEDIA: "true"
+      APP_STATICS_REQUIRE_AUTH: "true"
       WHATSAPP_WEBHOOK_INCLUDE_OUTGOING: "false"
     volumes:
       - gowa_storage:/app/storages
@@ -65,6 +68,22 @@ services:
     networks:
       - relaywa_net
 
+  voice:
+    profiles: [voice]
+    build:
+      context: .
+      dockerfile: services/voice/Dockerfile
+    restart: unless-stopped
+    environment:
+      VOICE_INTERNAL_SECRET: ${VOICE_INTERNAL_SECRET:-}
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    mem_limit: 1g
+    cpus: 2
+    networks:
+      - voice_net
+
   relaywa:
     build:
       context: .
@@ -90,6 +109,9 @@ services:
       WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:?Set WHATSAPP_WEBHOOK_SECRET in .env}
       N8N_INBOUND_URL: http://n8n:5678/webhook/gowa-inbound
       GOWA_BASIC_AUTH: ${GOWA_BASIC_AUTH:?Set GOWA_BASIC_AUTH in .env}
+      VOICE_ENABLED: ${VOICE_ENABLED:-false}
+      VOICE_URL: http://voice:8090/recognize
+      VOICE_INTERNAL_SECRET: ${VOICE_INTERNAL_SECRET:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       SUPABASE_URL: ${SUPABASE_URL:-${VITE_SUPABASE_URL:-}}
       SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-${VITE_SUPABASE_ANON_KEY:-}}
@@ -106,6 +128,7 @@ services:
       retries: 3
     networks:
       - relaywa_net
+      - voice_net
 
 volumes:
   postgres_data:
@@ -116,3 +139,5 @@ volumes:
 networks:
   relaywa_net:
     driver: bridge
+  voice_net:
+    internal: true

@@ -43,5 +43,16 @@ const inactive=payload('id-5');inactive.device_id='fixture-off';
 assert.deepEqual(await (await signed(inactive)).json(),{sent:false,deduplicated:false,reason:'BOT_INACTIVE'});
 const limited=payload('id-6');limited.device_id='fixture-limit';
 assert.deepEqual(await (await signed(limited)).json(),{sent:false,deduplicated:false,reason:'QUOTA_EXCEEDED'});
-assert.deepEqual(await (await fetch('http://mock-gowa:3000/counts')).json(),{requests:4,accepted:3,keyword:1,fallback:1,lid:1});
+const voice=(id,path)=>{
+  const event=payload(id);
+  delete event.payload.body;
+  event.payload.audio='statics/media/'+path+'.ogg';
+  return event;
+};
+assert.deepEqual(await (await signed(voice('id-7','clear'))).json(),{sent:true,deduplicated:false});
+assert.deepEqual(await (await signed(voice('id-7','clear'))).json(),{sent:true,deduplicated:true});
+assert.deepEqual(await (await signed(voice('id-8','unclear'))).json(),{sent:false,deduplicated:false,reason:'VOICE_NO_MATCH'});
+assert.equal((await signed(voice('id-9','missing'))).status,502);
+assert.equal((await signed(voice('id-9','missing'))).status,502);
+assert.deepEqual(await (await fetch('http://mock-gowa:3000/counts')).json(),{requests:5,accepted:4,keyword:2,fallback:1,lid:1});
 console.log('Runtime contract passed: signed ingress, real n8n execution, replay, unauthorized, loop/group, false provider acknowledgement.');

@@ -4,6 +4,7 @@ import {
   checkGowaDeviceStatus,
   extractGowaDeviceStatus,
   sendGowaTextMessage,
+  fetchGowaVoiceAudio,
   clearGowaQrCache,
   fetchGowaQrOrStatus,
   MIN_QR_HOLD_SECONDS,
@@ -174,5 +175,22 @@ test('send uses device header, Basic Auth, deterministic idempotency, and provid
   await sendGowaTextMessage(ctx,'synthetic-device','15550000002','synthetic text','synthetic-key');
   for (const body of [{},{code:'SUCCESS',results:{}},{code:'FAILED',results:{message_id:'false-positive'}}]) {
     await assert.rejects(sendGowaTextMessage({...ctx,fetchImpl:async()=>jsonResponse(body)},'synthetic-device','15550000002','synthetic text'));
+  }
+});
+
+test('voice media download stays on fixed GOWA host, authenticates and rejects oversized/invalid data', async () => {
+  const ctx: GowaClientContext = {baseUrl:'https://gowa.example',basicAuth:'fixture:fixture',fetchImpl:async(input,init)=>{
+    assert.equal(String(input),'https://gowa.example/statics/media/test.ogg');
+    assert.equal(init?.redirect,'error');
+    assert.equal(new Headers(init?.headers).get('X-Device-Id'),'fixture-device');
+    assert.equal(new Headers(init?.headers).get('Authorization'),'Basic '+Buffer.from('fixture:fixture').toString('base64'));
+    return new Response('OggSfixture');
+  }};
+  assert.equal((await fetchGowaVoiceAudio(ctx,'fixture-device','statics/media/test.ogg')).toString(),'OggSfixture');
+  await assert.rejects(fetchGowaVoiceAudio(ctx,'fixture-device','https://attacker.invalid/test.ogg'));
+  for (const response of [new Response('wrong format'),new Response('',{status:404}),
+                           new Response('OggSx',{headers:{'content-length':'3000000'}}),
+                           new Response(new Uint8Array(2*1024*1024+1))]) {
+    await assert.rejects(fetchGowaVoiceAudio({...ctx,fetchImpl:async()=>response},'fixture-device','statics/media/test.ogg'));
   }
 });

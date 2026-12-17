@@ -1,3 +1,4 @@
+import { validAudioPath, MAX_VOICE_BYTES } from './voiceReply.mjs';
 import { gowaSendMessageId } from './gowaWebhook.mjs';
 import { pinnedFetch } from './tlsPinning';
 export interface GowaClientContext {
@@ -473,4 +474,33 @@ export async function sendGowaTextMessage(
   });
   gowaSendMessageId(result);
   return result;
+}
+
+/** Only signed-event media paths on the operator-configured GOWA origin. */
+export async function fetchGowaVoiceAudio(ctx: GowaClientContext, device: string, audioPath: string): Promise<Buffer> {
+  if (!validAudioPath(audioPath)) throw new Error('Invalid GOWA media path');
+  const fetchFn = ctx.fetchImpl || (process.env.GOWA_TLS_PINS ? pinnedFetch(process.env.GOWA_TLS_PINS.split(',').map(p => p.trim()), process.env.GOWA_TLS_CA_PEM) : fetch);
+  const response = await fetchFn(normalizeGowaBaseUrl(ctx.baseUrl) + '/' + audioPath, {
+    headers: buildGowaHeaders(ctx.basicAuth, {'X-Device-Id':device}),
+    redirect:'error', signal:AbortSignal.timeout(5000),
+  });
+  if (!response.ok || !response.body || Number(response.headers.get('content-length'))>MAX_VOICE_BYTES) {
+    await response.body?.cancel();
+    throw new Error('GOWA audio unavailable or too large');
+  }
+  const reader=response.body.getReader();
+  const chunks: Uint8Array[]=[];
+  let size=0;
+  try {
+    while (true) {
+      const {done,value}=await reader.read();
+      if (done) break;
+      size+=value.byteLength;
+      if (size>MAX_VOICE_BYTES) throw new Error('GOWA audio too large');
+      chunks.push(value);
+    }
+  } finally { await reader.cancel().catch(()=>{}); }
+  const audio=Buffer.concat(chunks);
+  if(audio.subarray(0,4).toString()!=='OggS') throw new Error('Invalid GOWA audio');
+  return audio;
 }

@@ -38,7 +38,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ gowa_device_id: $json.body.gowa_device_id, sender_phone: $json.body.sender_phone, message_text: $json.body.message_text, message_id: $json.body.message_id }) }}",
+        "jsonBody": "={{ JSON.stringify({ gowa_device_id: $json.body.gowa_device_id, sender_phone: $json.body.sender_phone, message_text: $json.body.message_text, message_id: $json.body.message_id, audio_path: $json.body.audio_path }) }}",
         "options": {
           "timeout": 30000,
           "redirect": {

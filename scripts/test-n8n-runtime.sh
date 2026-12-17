@@ -46,6 +46,8 @@ docker run -d --name "$api" --network "$net" --network-alias relaywa \
   -e INTERNAL_N8N_SECRET=fixture-internal-secret-no-production \
   -e WHATSAPP_WEBHOOK_SECRET=fixture-gowa-signing-secret-no-production \
   -e GOWA_BASE_URL=http://mock-gowa:3000 -e GOWA_PRIVATE_HOST=mock-gowa -e GOWA_BASIC_AUTH=fixture:fixture \
+  -e VOICE_ENABLED=true -e VOICE_URL=http://mock-gowa:3000/recognize \
+  -e VOICE_INTERNAL_SECRET=fixture-voice-internal-secret-only \
   -e N8N_INBOUND_URL=http://n8n:5678/webhook/gowa-inbound "$API_IMAGE" >/dev/null
 for i in $(seq 1 60); do
   if docker exec "$api" node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then break; fi
@@ -85,7 +87,7 @@ docker exec "$api" node /runtime.mjs
 # Assert actual durable state, quota, and no false SENT log (failure stays REVIEW).
 actual=$(docker exec "$pg" psql -U postgres -d relaywa -At -v ON_ERROR_STOP=1 -c \
   "SELECT state||':'||COALESCE(provider_message_id,'') FROM inbound_delivery ORDER BY message_id; SELECT messages_used_this_cycle FROM subscriptions ORDER BY user_id; SELECT count(*) FROM message_logs WHERE status='SENT'; SELECT count(*) FROM inbound_delivery WHERE payload_enc LIKE 'enc:v1:%' AND reply_enc LIKE 'enc:v1:%'; SELECT reason_code FROM inbound_delivery WHERE state='SKIPPED' ORDER BY message_id;")
-expected=$'SENT:fixture-provider-1\nREVIEW:\nSENT:fixture-provider-2\nSENT:fixture-provider-3\nSKIPPED:\nSKIPPED:\n4\n0\n3\n4\nBOT_INACTIVE\nQUOTA_EXCEEDED'
+expected=$'SENT:fixture-provider-1\nREVIEW:\nSENT:fixture-provider-2\nSENT:fixture-provider-3\nSKIPPED:\nSKIPPED:\nSENT:fixture-provider-4\nSKIPPED:\nREVIEW:\n5\n0\n4\n5\nBOT_INACTIVE\nQUOTA_EXCEEDED\nVOICE_NO_MATCH'
 test "$actual" = "$expected" || { printf 'Unexpected fixture DB state:\n%s\n' "$actual"; exit 1; }
 # Verify persistent volume workflow stays active after restart.
 docker restart "$n8n" >/dev/null
