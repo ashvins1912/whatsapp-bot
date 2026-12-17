@@ -569,8 +569,6 @@ export function auditAndPolishResponse(params: {
   if (clean.length <= 650) {
     checksPassed.push('Concise & easy to read');
     score += 2;
-  } else {
-    clean = `${clean.slice(0, 640).trim()}…`;
   }
 
   const finalScore = Math.min(99, Math.max(70, score));
@@ -723,6 +721,20 @@ export function buildInteractiveOptions(params: {
     { id: 'opt-hours', label: 'Opening Hours', payload: 'hours' },
     { id: 'opt-agent', label: 'Talk to a Person', payload: 'agent' },
   ];
+}
+
+export function defaultWhatsAppReply(language: BotLanguageCode): string {
+    const defaults: Record<string,string> = {
+      en: 'Thanks for your message. Could you share a little more about what you need?',
+      hi: 'आपके संदेश के लिए धन्यवाद। कृपया बताएं कि आपको किस बारे में मदद चाहिए।',
+      'hi-Latn': 'Aapke message ke liye dhanyavaad. Batayein, aapko kis baare mein madad chahiye?',
+      es: 'Gracias por tu mensaje. ¿Puedes contarme un poco más sobre lo que necesitas?',
+      fr: 'Merci pour votre message. Pouvez-vous préciser votre demande ?',
+      ar: 'شكرًا على رسالتك. هل يمكنك توضيح ما تحتاج إليه؟',
+      pt: 'Obrigado pela mensagem. Pode explicar um pouco mais sobre o que precisa?',
+      id: 'Terima kasih atas pesan Anda. Bisa jelaskan bantuan yang Anda perlukan?'
+    };
+    return defaults[language] || defaults.en;
 }
 
 export function composeAffectiveScenarioReply(params: {

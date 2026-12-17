@@ -18,12 +18,20 @@ services:
       - relaywa_net
 
   gowa:
-    image: aldinokemal2104/go-whatsapp-web-multidevice:latest
+    build:
+      context: .
+      dockerfile: services/gowa/Dockerfile
     restart: unless-stopped
     environment:
       APP_BASIC_AUTH: ${GOWA_BASIC_AUTH:?Set GOWA_BASIC_AUTH in .env}
       APP_OS: ${GOWA_APP_OS:-Chrome}
-      WHATSAPP_WEBHOOK: http://n8n:5678/webhook/gowa-multi
+      WHATSAPP_WEBHOOK: http://relaywa:3000/api/webhooks/gowa/inbound
+      WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:?Set WHATSAPP_WEBHOOK_SECRET in .env}
+      WHATSAPP_WEBHOOK_EVENTS: message
+      WHATSAPP_WEBHOOK_TIMEOUT: 40s
+      WHATSAPP_AUTO_DOWNLOAD_MEDIA: "${WHATSAPP_AUTO_DOWNLOAD_MEDIA:-${VOICE_ENABLED:-false}}"
+      APP_STATICS_REQUIRE_AUTH: "true"
+      WHATSAPP_WEBHOOK_INCLUDE_OUTGOING: "false"
     volumes:
       - gowa_storage:/app/storages
     ports:
@@ -32,7 +40,9 @@ services:
       - relaywa_net
 
   n8n:
-    image: n8nio/n8n:latest
+    build:
+      context: .
+      dockerfile: services/n8n/Dockerfile
     restart: unless-stopped
     depends_on:
       relaywa:
@@ -43,17 +53,67 @@ services:
       N8N_PROTOCOL: ${N8N_PROTOCOL:-http}
       WEBHOOK_URL: ${N8N_WEBHOOK_URL:-http://localhost:5678/}
       BACKEND_URL: http://relaywa:3000
+      RELAYWA_ALLOW_PRIVATE_HTTP: "true"
+      # Existing local n8n volumes retain their original key. Fresh volumes require an explicit key.
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:-}
+      RELAYWA_N8N_KEY_POLICY: ${RELAYWA_N8N_KEY_POLICY:-preserve-existing}
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: none
+      EXECUTIONS_DATA_SAVE_ON_ERROR: none
+      EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS: "false"
+      N8N_DIAGNOSTICS_ENABLED: "false"
       INTERNAL_N8N_SECRET: ${INTERNAL_N8N_SECRET:?Set INTERNAL_N8N_SECRET in .env}
-      GOWA_BASE_URL: http://gowa:3000
     volumes:
       - n8n_data:/home/node/.n8n
-      - ./n8n:/workflows:ro
     ports:
-      - "${N8N_PORT:-5678}:5678"
+      - "127.0.0.1:${N8N_PORT:-5678}:5678"
     networks:
       - relaywa_net
 
+  voice:
+    profiles: [voice]
+    build:
+      context: .
+      dockerfile: services/voice/Dockerfile
+    restart: unless-stopped
+    environment:
+      VOICE_INTERNAL_SECRET: ${VOICE_INTERNAL_SECRET:-}
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    mem_limit: 1g
+    cpus: 2
+    networks:
+      - voice_net
+
+  prometheus:
+    profiles: [observability]
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    secrets:
+      - metrics_token
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks:
+      - observability_net
+
+  jaeger:
+    profiles: [observability]
+    image: jaegertracing/all-in-one:1.62.0
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+      MEMORY_MAX_TRACES: 10000
+    ports:
+      - "127.0.0.1:16686:16686"
+    networks:
+      - observability_net
+
   relaywa:
+    stop_grace_period: 45s
     build:
       context: .
       dockerfile: Dockerfile
@@ -67,15 +127,32 @@ services:
       NODE_ENV: production
       PORT: 3000
       APP_URL: ${APP_URL:-http://localhost:3000}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-relaywa_user}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-relaywa}
-      DATABASE_SSL: ${DATABASE_SSL:-false}
+      RELAYWA_DB_HOST: postgres
+      RELAYWA_DB_USER: ${POSTGRES_USER:-relaywa_user}
+      RELAYWA_DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      RELAYWA_DB_NAME: ${POSTGRES_DB:-relaywa}
+      # The bundled PostgreSQL service is on the private bridge and has no TLS listener.
+      DATABASE_SSL: "false"
       DATABASE_SSL_REJECT_UNAUTHORIZED: ${DATABASE_SSL_REJECT_UNAUTHORIZED:-true}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:?Set DATA_ENCRYPTION_KEY in .env}
       INTERNAL_N8N_SECRET: ${INTERNAL_N8N_SECRET:?Set INTERNAL_N8N_SECRET in .env}
       ADMIN_BOOTSTRAP_PASSCODE: ${ADMIN_BOOTSTRAP_PASSCODE:-}
       GOWA_BASE_URL: http://gowa:3000
+      WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:?Set WHATSAPP_WEBHOOK_SECRET in .env}
+      N8N_INBOUND_URL: http://n8n:5678/webhook/relaywa-managed-gowa-inbound
       GOWA_BASIC_AUTH: ${GOWA_BASIC_AUTH:?Set GOWA_BASIC_AUTH in .env}
+      INBOUND_QUEUE_ENABLED: ${INBOUND_QUEUE_ENABLED:-false}
+      TENANT_RLS_ENABLED: ${TENANT_RLS_ENABLED:-true}
+      TENANT_RLS_AUTO_PROVISION: ${TENANT_RLS_AUTO_PROVISION:-true}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}
+      VOICE_MIC_ORIGIN: ${VOICE_MIC_ORIGIN:-}
+      SELF_KEYWORD_REPLIES_ENABLED: ${SELF_KEYWORD_REPLIES_ENABLED:-true}
+      OWNER_COMMANDS_ENABLED: ${OWNER_COMMANDS_ENABLED:-false}
+      VOICE_ENABLED: ${VOICE_ENABLED:-false}
+      VOICE_URL: http://voice:8090/recognize
+      VOICE_INTERNAL_SECRET: ${VOICE_INTERNAL_SECRET:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       SUPABASE_URL: ${SUPABASE_URL:-${VITE_SUPABASE_URL:-}}
       SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-${VITE_SUPABASE_ANON_KEY:-}}
@@ -92,13 +169,25 @@ services:
       retries: 3
     networks:
       - relaywa_net
+      - voice_net
+      - observability_net
 
 volumes:
   postgres_data:
   gowa_storage:
   n8n_data:
   relaywa_data:
+  prometheus_data:
 
 networks:
   relaywa_net:
     driver: bridge
+  voice_net:
+    internal: true
+
+  observability_net:
+    internal: true
+
+secrets:
+  metrics_token:
+    environment: METRICS_TOKEN

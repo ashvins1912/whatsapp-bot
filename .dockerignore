@@ -10,3 +10,5 @@ dist-server
 .playwright-cli
 .aistudio
 *.log
+
+voice-evaluation-output

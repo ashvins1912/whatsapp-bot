@@ -12,7 +12,6 @@ import {
 } from 'lucide-react';
 import {
   api,
-  type MessageLogEntry,
   type PlanRequestItem,
   type SubscriptionInfo,
   type UsageSummaryResponse,
@@ -23,6 +22,7 @@ import { getSupabaseClient } from './lib/supabase';
 import { AuthPage } from './components/AuthPage';
 import { UsageOverviewBar } from './components/UsageOverviewBar';
 import { DeviceConnectCard } from './components/DeviceConnectCard';
+import { useMessageHistory } from './lib/useMessageHistory';
 import { MessageLogsTable } from './components/MessageLogsTable';
 import { SubscriptionPlansModal } from './components/SubscriptionPlansModal';
 import { AutomationGuideView } from './components/AutomationGuideView';
@@ -41,25 +41,24 @@ export default function App() {
   const [subscription, setSubscription] = useState<SubscriptionInfo | null>(null);
   const [usage, setUsage] = useState<UsageSummaryResponse | null>(null);
   const [devices, setDevices] = useState<WhatsAppDevice[]>([]);
-  const [logs, setLogs] = useState<MessageLogEntry[]>([]);
   const [planRequests, setPlanRequests] = useState<PlanRequestItem[]>([]);
   const [dataLoading, setDataLoading] = useState(false);
 
   const [activeNav, setActiveNav] = useState<NavSection>('overview');
   const [plansModalOpen, setPlansModalOpen] = useState(false);
+  const history=useMessageHistory(user?.id,activeNav==='overview'||activeNav==='logs');
+  const logs=history.logs;
 
   const refreshDashboard = useCallback(async () => {
     setDataLoading(true);
     try {
-      const [usageRes, devicesRes, logsRes, reqRes] = await Promise.all([
+      const [usageRes, devicesRes, reqRes] = await Promise.all([
         api.getUsage(),
         api.listDevices(),
-        api.listLogs(),
         api.getPlanRequests(),
       ]);
       setUsage(usageRes);
       setDevices(devicesRes.devices);
-      setLogs(logsRes.logs);
       setPlanRequests(reqRes.requests);
     } catch {
       // Handled gracefully if session expired
@@ -119,7 +118,6 @@ export default function App() {
     setSubscription(null);
     setUsage(null);
     setDevices([]);
-    setLogs([]);
     setPlanRequests([]);
     setActiveNav('overview');
   }
@@ -345,7 +343,7 @@ export default function App() {
                 onRefresh={refreshDashboard}
                 onOpenPlans={() => setPlansModalOpen(true)}
               />
-              <MessageLogsTable logs={logs.slice(0, 10)} loading={dataLoading && logs.length === 0} />
+              <MessageLogsTable logs={logs.slice(0,10)} loading={history.loading} onRefresh={history.refresh} error={history.error} updatedAt={history.updatedAt} />
             </>
           )}
 
@@ -354,7 +352,7 @@ export default function App() {
           )}
 
           {activeNav === 'logs' && (
-            <MessageLogsTable logs={logs} loading={dataLoading && logs.length === 0} />
+            <MessageLogsTable logs={logs} loading={history.loading} onRefresh={history.refresh} error={history.error} updatedAt={history.updatedAt} />
           )}
 
           {activeNav === 'automation' && (

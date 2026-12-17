@@ -1,3 +1,7 @@
+import { trackedFetch } from './telemetry';
+import { validAudioPath, MAX_VOICE_BYTES } from './voiceReply.mjs';
+import { gowaSendMessageId } from './gowaWebhook.mjs';
+import { pinnedFetch } from './tlsPinning';
 export interface GowaClientContext {
   baseUrl: string;
   basicAuth?: string;
@@ -26,11 +30,42 @@ const qrSessionCache = new Map<
   }
 >();
 
+// The v10.5 QR channel has a detached three-minute context. Do not start
+// phone pairing on that client while it can still disconnect the session.
+const QR_CHANNEL_GUARD_MS = 180_000;
+export const PAIRING_REUSE_SECONDS = 120; // Local retry guard, not a provider expiry guarantee.
+type PairingResult = { pair_code: string; reuse_seconds: number };
+type CodeSession = { phone: string; expiresAt: number; pending?: Promise<PairingResult>; code?: string };
+const codeSessions = new Map<string, CodeSession>();
+const qrGuards = new Map<string, number>();
+const registrations = new Map<string, Promise<void>>();
+const qrRequests = new Map<string, Promise<GowaQrOrStatusResult>>();
+const deviceKey = (ctx: GowaClientContext, id: string) => JSON.stringify([normalizeGowaBaseUrl(ctx.baseUrl), id]);
+
+function activeCode(key: string): CodeSession | undefined {
+  const session = codeSessions.get(key);
+  if (session && (session.pending || session.expiresAt > Date.now())) return session;
+  codeSessions.delete(key);
+}
+
+function prunePairingSessions() {
+  for (const key of codeSessions.keys()) activeCode(key);
+  for (const [key, expiresAt] of qrGuards) if (expiresAt <= Date.now()) qrGuards.delete(key);
+  for (const [key, session] of qrSessionCache) if (session.expiresAt <= Date.now()) qrSessionCache.delete(key);
+}
+
+function clearDevicePairing(ctx: GowaClientContext, id: string) {
+  const key = deviceKey(ctx, id);
+  qrSessionCache.delete(key);
+  qrGuards.delete(key);
+  if (!codeSessions.get(key)?.pending) codeSessions.delete(key);
+}
+
 export function clearGowaQrCache(gowaDeviceId?: string): void {
-  if (gowaDeviceId) {
-    qrSessionCache.delete(gowaDeviceId);
-  } else {
-    qrSessionCache.clear();
+  for (const map of [qrSessionCache, qrGuards, codeSessions]) {
+    for (const key of map.keys()) {
+      if (!gowaDeviceId || JSON.parse(key)[1] === gowaDeviceId) map.delete(key);
+    }
   }
 }
 
@@ -112,13 +147,14 @@ async function requestGowaJson(
   options: { method?: string; body?: string; headers?: Record<string, string> } = {}
 ): Promise<Record<string, unknown>> {
   const baseUrl = normalizeGowaBaseUrl(ctx.baseUrl);
-  const fetchFn = ctx.fetchImpl || fetch;
+  const fetchFn = ctx.fetchImpl || trackedFetch('gowa_http',process.env.GOWA_TLS_PINS ? pinnedFetch(process.env.GOWA_TLS_PINS.split(',').map(p => p.trim()), process.env.GOWA_TLS_CA_PEM) : fetch);
   const normalizedPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
 
   const res = await fetchFn(`${baseUrl}${normalizedPath}`, {
     method: options.method || 'GET',
     body: options.body,
     headers: buildGowaHeaders(ctx.basicAuth, options.headers || {}),
+    redirect: 'error',
     signal: AbortSignal.timeout(10_000),
   });
 
@@ -149,13 +185,12 @@ export function extractGowaDeviceStatus(
 
   const jidRaw = results.jid || results.device || '';
   const jid = typeof jidRaw === 'string' ? jidRaw.trim() : '';
-  const connected = Boolean(
-    results.is_connected ||
-      results.is_logged_in ||
-      results.connected ||
-      results.logged_in ||
-      (jid && jid.includes('@'))
-  );
+  const connectedFlag = results.is_connected ?? results.connected;
+  const loggedInFlag = results.is_logged_in ?? results.logged_in;
+  // A stored JID alone does not establish a live v10 session.
+  const connected = typeof connectedFlag === 'boolean' || typeof loggedInFlag === 'boolean'
+    ? connectedFlag !== false && loggedInFlag !== false && (connectedFlag === true || loggedInFlag === true)
+    : Boolean(jid && jid.includes('@'));
 
   const phone = jid
     ? jid.split('@')[0].split(':')[0] || fallbackPhone
@@ -177,9 +212,9 @@ async function fetchGowaQrImageAsDataUrl(
   }
 
   const targetUrl = resolveGowaAssetUrl(ctx.baseUrl, trimmed);
-  if (!targetUrl) return null;
+  if (!targetUrl || new URL(targetUrl).origin !== new URL(ctx.baseUrl).origin) return null;
 
-  const fetchFn = ctx.fetchImpl || fetch;
+  const fetchFn = ctx.fetchImpl || trackedFetch('gowa_http',process.env.GOWA_TLS_PINS ? pinnedFetch(process.env.GOWA_TLS_PINS.split(',').map(p => p.trim()), process.env.GOWA_TLS_CA_PEM) : fetch);
   try {
     const headers: Record<string, string> = {};
     if (ctx.basicAuth?.trim()) {
@@ -192,17 +227,17 @@ async function fetchGowaQrImageAsDataUrl(
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
-      return targetUrl;
+      return null;
     }
 
     const contentType = res.headers.get('content-type') || 'image/png';
     if (!contentType.toLowerCase().startsWith('image/')) {
-      return targetUrl;
+      return null;
     }
     const buf = Buffer.from(await res.arrayBuffer());
     return `data:${contentType.split(';')[0].trim()};base64,${buf.toString('base64')}`;
   } catch {
-    return targetUrl;
+    return null;
   }
 }
 
@@ -210,24 +245,41 @@ export async function ensureGowaDeviceRegistered(
   ctx: GowaClientContext,
   gowaDeviceId: string
 ): Promise<void> {
-  try {
-    await requestGowaJson(ctx, '/devices', {
-      method: 'POST',
-      body: JSON.stringify({ device_id: gowaDeviceId }),
-    });
-  } catch (err) {
-    if (err instanceof GowaHttpError) {
-      const lower = err.message.toLowerCase();
-      if (
-        err.status === 409 ||
-        err.status === 404 ||
-        err.status === 405 ||
-        lower.includes('already exist')
-      ) {
+  const key = deviceKey(ctx, gowaDeviceId);
+  const pending = registrations.get(key);
+  if (pending) return pending;
+  const path = `/devices/${encodeURIComponent(gowaDeviceId)}`;
+  const operation = (async () => {
+    // GET device is authoritative for v10.5, including unpaired placeholders.
+    try {
+      await requestGowaJson(ctx, path);
+      return;
+    } catch (err) {
+      if (!(err instanceof GowaHttpError) || err.status !== 404) throw err;
+    }
+    try {
+      await requestGowaJson(ctx, '/devices', {
+        method: 'POST',
+        body: JSON.stringify({ device_id: gowaDeviceId }),
+      });
+    } catch (err) {
+      // A concurrent external creator or ambiguous response may have succeeded.
+      // Verify that exact slot exists before accepting the error.
+      try {
+        await requestGowaJson(ctx, path);
         return;
+      } catch (lookupErr) {
+        if (err instanceof GowaHttpError && [404, 405, 501].includes(err.status)
+            && lookupErr instanceof GowaHttpError && [404, 405, 501].includes(lookupErr.status)) return; // legacy QR fallback
+        throw err;
       }
     }
-    throw err;
+  })();
+  registrations.set(key, operation);
+  try {
+    await operation;
+  } finally {
+    if (registrations.get(key) === operation) registrations.delete(key);
   }
 }
 
@@ -242,7 +294,7 @@ export async function checkGowaDeviceStatus(
     const statusResp = await requestGowaJson(ctx, `/devices/${encodedId}/status`, { method: 'GET' });
     const parsed = extractGowaDeviceStatus(statusResp, currentPhone);
     if (parsed.connected) {
-      qrSessionCache.delete(gowaDeviceId);
+      clearDevicePairing(ctx, gowaDeviceId);
       return { status: 'CONNECTED', phone_number: parsed.phone };
     }
     return { status: 'QR_READY', phone_number: parsed.phone };
@@ -257,7 +309,7 @@ export async function checkGowaDeviceStatus(
     const devResp = await requestGowaJson(ctx, `/devices/${encodedId}`, { method: 'GET' });
     const parsed = extractGowaDeviceStatus(devResp, currentPhone);
     if (parsed.connected) {
-      qrSessionCache.delete(gowaDeviceId);
+      clearDevicePairing(ctx, gowaDeviceId);
       return { status: 'CONNECTED', phone_number: parsed.phone };
     }
     return { status: 'QR_READY', phone_number: parsed.phone };
@@ -272,13 +324,42 @@ export async function fetchGowaQrOrStatus(
   currentPhone: string | null = null,
   options: { forceRefresh?: boolean; minHoldSeconds?: number } = {}
 ): Promise<GowaQrOrStatusResult> {
+  prunePairingSessions();
+  const key = deviceKey(ctx, gowaDeviceId);
+  if (activeCode(key)) {
+    const status = await checkGowaDeviceStatus(ctx, gowaDeviceId, currentPhone);
+    if (status.status === 'CONNECTED') {
+      return { ...status, status: 'CONNECTED', qr_link: null, qr_duration: 0 };
+    }
+    throw new GowaHttpError('Phone-code pairing is active. Finish linking or wait for the retry window before requesting a QR code.', 409);
+  }
+  const pending = qrRequests.get(key);
+  if (pending) return pending;
+  const operation = fetchGowaQrOrStatusInternal(ctx, gowaDeviceId, currentPhone, options);
+  qrRequests.set(key, operation);
+  try {
+    return await operation;
+  } finally {
+    if (qrRequests.get(key) === operation) {
+      qrRequests.delete(key);
+    }
+  }
+}
+
+async function fetchGowaQrOrStatusInternal(
+  ctx: GowaClientContext,
+  gowaDeviceId: string,
+  currentPhone: string | null,
+  options: { forceRefresh?: boolean; minHoldSeconds?: number }
+): Promise<GowaQrOrStatusResult> {
+  const key = deviceKey(ctx, gowaDeviceId);
   const encodedId = encodeURIComponent(gowaDeviceId);
   const holdSeconds = Math.max(MIN_QR_HOLD_SECONDS, options.minHoldSeconds || MIN_QR_HOLD_SECONDS);
 
   // 1. Always check device connection status first without regenerating QR
   const statusRes = await checkGowaDeviceStatus(ctx, gowaDeviceId, currentPhone);
   if (statusRes.status === 'CONNECTED') {
-    qrSessionCache.delete(gowaDeviceId);
+    clearDevicePairing(ctx, gowaDeviceId);
     return {
       status: 'CONNECTED',
       phone_number: statusRes.phone_number,
@@ -288,7 +369,7 @@ export async function fetchGowaQrOrStatus(
   }
 
   // 2. Keep active QR steady for at least 2 minutes so frequent modal mounts/polls never cancel handshake
-  const cached = qrSessionCache.get(gowaDeviceId);
+  const cached = qrSessionCache.get(key);
   if (!options.forceRefresh && cached && Date.now() < cached.expiresAt) {
     const remainingSec = Math.max(1, Math.ceil((cached.expiresAt - Date.now()) / 1000));
     return {
@@ -301,8 +382,10 @@ export async function fetchGowaQrOrStatus(
   let loginResp: Record<string, unknown> | null = null;
   let lastError: unknown = null;
 
-  const tryLoginV10 = async (): Promise<Record<string, unknown>> =>
-    requestGowaJson(ctx, `/devices/${encodedId}/login`, { method: 'GET' });
+  const tryLoginV10 = async (): Promise<Record<string, unknown>> => {
+    qrGuards.set(key, Date.now() + QR_CHANNEL_GUARD_MS + 10_000);
+    return requestGowaJson(ctx, `/devices/${encodedId}/login`, { method: 'GET' });
+  };
 
   try {
     loginResp = await tryLoginV10();
@@ -317,7 +400,10 @@ export async function fetchGowaQrOrStatus(
         msgLower.includes('session already')
       ) {
         const recheck = await checkGowaDeviceStatus(ctx, gowaDeviceId, currentPhone);
-        qrSessionCache.delete(gowaDeviceId);
+        if (recheck.status !== 'CONNECTED') {
+          throw new GowaHttpError('GOWA reports a saved login but the device is not connected yet. Wait for the status check.', 409);
+        }
+        clearDevicePairing(ctx, gowaDeviceId);
         return {
           status: 'CONNECTED',
           phone_number: recheck.phone_number,
@@ -327,13 +413,14 @@ export async function fetchGowaQrOrStatus(
       }
 
       if (err.status === 404 || err.status === 405 || err.status === 501) {
-        await ensureGowaDeviceRegistered(ctx, gowaDeviceId).catch(() => {});
+        await ensureGowaDeviceRegistered(ctx, gowaDeviceId);
         try {
           loginResp = await tryLoginV10();
           lastError = null;
         } catch (retryErr) {
           lastError = retryErr;
           if (retryErr instanceof GowaHttpError && [404, 405, 501].includes(retryErr.status)) {
+            qrGuards.set(key, Date.now() + QR_CHANNEL_GUARD_MS + 10_000);
             loginResp = await requestGowaJson(ctx, '/app/login', {
               method: 'GET',
               headers: { 'X-Device-Id': gowaDeviceId },
@@ -356,7 +443,7 @@ export async function fetchGowaQrOrStatus(
 
   const statusCheck = extractGowaDeviceStatus(loginResp, currentPhone);
   if (statusCheck.connected) {
-    qrSessionCache.delete(gowaDeviceId);
+    clearDevicePairing(ctx, gowaDeviceId);
     return {
       status: 'CONNECTED',
       phone_number: statusCheck.phone,
@@ -377,7 +464,7 @@ export async function fetchGowaQrOrStatus(
   };
 
   if (qrDataUrl) {
-    qrSessionCache.set(gowaDeviceId, {
+    qrSessionCache.set(key, {
       result: out,
       expiresAt: Date.now() + effectiveDuration * 1000,
     });
@@ -390,63 +477,84 @@ export async function requestGowaPairingCode(
   ctx: GowaClientContext,
   gowaDeviceId: string,
   phone: string
-): Promise<{ pair_code: string }> {
+): Promise<PairingResult> {
   const cleanPhone = phone.replace(/[^\d]/g, '');
-  if (cleanPhone.length < 8 || cleanPhone.length > 16) {
+  if (cleanPhone.length < 8 || cleanPhone.length > 15) {
     throw new GowaHttpError('Enter a valid phone number with country code (digits only, e.g. 919876543210).', 400);
   }
 
-  const encodedId = encodeURIComponent(gowaDeviceId);
-  await ensureGowaDeviceRegistered(ctx, gowaDeviceId).catch(() => {});
+  prunePairingSessions();
+  const key = deviceKey(ctx, gowaDeviceId);
+  if (qrRequests.has(key) || (qrGuards.get(key) || 0) > Date.now()) {
+    throw new GowaHttpError('QR pairing is active. Close the QR view and allow about 3 minutes after its last refresh before requesting a phone code.', 409);
+  }
 
-  let resp: Record<string, unknown> | null = null;
-  try {
-    resp = await requestGowaJson(ctx, `/devices/${encodedId}/login/code`, {
+  const cached = activeCode(key);
+  if (cached) {
+    if (cached.phone !== cleanPhone) {
+      throw new GowaHttpError('A pairing request for a different phone is active. Wait before requesting another code.', 409);
+    }
+    if (cached.pending) return cached.pending;
+    const status = await requestGowaJson(ctx, `/devices/${encodeURIComponent(gowaDeviceId)}/status`);
+    if (extractGowaDeviceStatus(status).connected) {
+      clearDevicePairing(ctx, gowaDeviceId);
+      throw new GowaHttpError('This device is already linked.', 409);
+    }
+    if (codeSessions.get(key) !== cached || cached.expiresAt <= Date.now()) {
+      return requestGowaPairingCode(ctx, gowaDeviceId, cleanPhone);
+    }
+    if (cached.code) {
+      return { pair_code: cached.code, reuse_seconds: Math.ceil((cached.expiresAt - Date.now()) / 1000) };
+    }
+    throw new GowaHttpError('The previous pairing request may still be active. Wait before generating another code.', 409);
+  }
+
+  const session: CodeSession = { phone: cleanPhone, expiresAt: Infinity };
+  codeSessions.set(key, session);
+  let attempted = false;
+  const operation = (async (): Promise<PairingResult> => {
+    await ensureGowaDeviceRegistered(ctx, gowaDeviceId);
+    const status = await requestGowaJson(ctx, `/devices/${encodeURIComponent(gowaDeviceId)}/status`);
+    if (extractGowaDeviceStatus(status).connected) {
+      clearDevicePairing(ctx, gowaDeviceId);
+      throw new GowaHttpError('This device is already linked.', 409);
+    }
+    const encodedId = encodeURIComponent(gowaDeviceId);
+    // v10.5 accepts JSON. Do not retry protocol/validation errors or an
+    // ambiguous timeout by starting another handshake or leaking phone in a URL.
+    attempted = true;
+    const resp = await requestGowaJson(ctx, `/devices/${encodedId}/login/code`, {
       method: 'POST',
       body: JSON.stringify({ phone: cleanPhone }),
     });
-  } catch (err) {
-    if (err instanceof GowaHttpError && [400, 404, 405, 422].includes(err.status)) {
-      try {
-        resp = await requestGowaJson(
-          ctx,
-          `/devices/${encodedId}/login/code?phone=${encodeURIComponent(cleanPhone)}`,
-          { method: 'POST' }
-        );
-      } catch {
-        resp = await requestGowaJson(
-          ctx,
-          `/app/login-with-code?phone=${encodeURIComponent(cleanPhone)}`,
-          {
-            method: 'GET',
-            headers: { 'X-Device-Id': gowaDeviceId },
-          }
-        );
-      }
-    } else {
-      throw err;
+    const results = (resp.results && typeof resp.results === 'object' ? resp.results : resp) as Record<string, unknown>;
+    const code = String(results.pair_code || results.pairing_code || '').trim();
+    if (!/^[A-Z0-9]{4}-?[A-Z0-9]{4}$/i.test(code)) throw new GowaHttpError('GOWA did not return a pairing code for this number.', 502);
+    session.code = code;
+    return { pair_code: code, reuse_seconds: PAIRING_REUSE_SECONDS };
+  })();
+  session.pending = operation;
+  try {
+    return await operation;
+  } finally {
+    session.pending = undefined;
+    if (attempted && codeSessions.get(key) === session) {
+      session.expiresAt = Date.now() + PAIRING_REUSE_SECONDS * 1000;
+      const timer = setTimeout(() => {
+        if (codeSessions.get(key) === session) codeSessions.delete(key);
+      }, PAIRING_REUSE_SECONDS * 1000);
+      timer.unref();
+    } else if (codeSessions.get(key) === session) {
+      codeSessions.delete(key);
     }
   }
-
-  const results = (resp?.results && typeof resp.results === 'object' ? resp.results : resp) as Record<
-    string,
-    unknown
-  >;
-  const code = String(
-    results?.pair_code || results?.pairing_code || results?.code || ''
-  ).trim();
-
-  if (!code) {
-    throw new GowaHttpError('GOWA did not return a pairing code for this number.', 502);
-  }
-  return { pair_code: code };
 }
 
 export async function logoutAndDeleteGowaDevice(
   ctx: GowaClientContext,
   gowaDeviceId: string
 ): Promise<void> {
-  qrSessionCache.delete(gowaDeviceId);
+  clearDevicePairing(ctx, gowaDeviceId);
   const encodedId = encodeURIComponent(gowaDeviceId);
   await requestGowaJson(ctx, `/devices/${encodedId}/logout`, { method: 'POST' }).catch(() =>
     requestGowaJson(ctx, '/app/logout', {
@@ -461,11 +569,67 @@ export async function sendGowaTextMessage(
   ctx: GowaClientContext,
   gowaDeviceId: string,
   phone: string,
-  message: string
+  message: string,
+  idempotencyKey?: string
 ): Promise<Record<string, unknown>> {
-  return requestGowaJson(ctx, '/send/message', {
+  const result = await requestGowaJson(ctx, '/send/message', {
     method: 'POST',
-    headers: { 'X-Device-Id': gowaDeviceId },
+    headers: { 'X-Device-Id': gowaDeviceId, ...(idempotencyKey ? {'Idempotency-Key': idempotencyKey} : {}) },
     body: JSON.stringify({ phone, message }),
   });
+  gowaSendMessageId(result);
+  return result;
+}
+
+/** Only signed-event media paths on the operator-configured GOWA origin. */
+export async function fetchGowaVoiceAudio(ctx: GowaClientContext, device: string, audioPath: string): Promise<Buffer> {
+  if (!validAudioPath(audioPath)) throw new Error('Invalid GOWA media path');
+  const fetchFn = ctx.fetchImpl || trackedFetch('gowa_http',process.env.GOWA_TLS_PINS ? pinnedFetch(process.env.GOWA_TLS_PINS.split(',').map(p => p.trim()), process.env.GOWA_TLS_CA_PEM) : fetch);
+  const response = await fetchFn(normalizeGowaBaseUrl(ctx.baseUrl) + '/' + audioPath, {
+    headers: buildGowaHeaders(ctx.basicAuth, {'X-Device-Id':device}),
+    redirect:'error', signal:AbortSignal.timeout(5000),
+  });
+  if (!response.ok || !response.body || Number(response.headers.get('content-length'))>MAX_VOICE_BYTES) {
+    await response.body?.cancel();
+    throw new Error('GOWA audio unavailable or too large');
+  }
+  const reader=response.body.getReader();
+  const chunks: Uint8Array[]=[];
+  let size=0;
+  try {
+    while (true) {
+      const {done,value}=await reader.read();
+      if (done) break;
+      size+=value.byteLength;
+      if (size>MAX_VOICE_BYTES) throw new Error('GOWA audio too large');
+      chunks.push(value);
+    }
+  } finally { await reader.cancel().catch(()=>{}); }
+  const audio=Buffer.concat(chunks);
+  if(audio.subarray(0,4).toString()!=='OggS') throw new Error('Invalid GOWA audio');
+  return audio;
+}
+
+export async function sendGowaMenu(ctx:GowaClientContext, device:string, phone:string,
+  menu:{body:string;buttons:unknown[]}, idempotencyKey:string) {
+  const result=await requestGowaJson(ctx,'/send/interactive',{
+    method:'POST',headers:{'X-Device-Id':device,'Idempotency-Key':idempotencyKey},
+    body:JSON.stringify({phone,body:menu.body,buttons:menu.buttons}),
+  });
+  gowaSendMessageId(result);
+  return result;
+}
+
+/** The pinned GOWA validates native-flow requests before dispatch. Only its
+ * explicit validation error is safe to downgrade; a timeout or ambiguous
+ * acknowledgement stays in REVIEW and is never resent. */
+export async function sendGowaPresentedReply(ctx:GowaClientContext,device:string,phone:string,
+  presentation:{body:string;buttons:unknown[]},idempotencyKey:string) {
+  if(presentation.buttons.length){
+    try {return await sendGowaMenu(ctx,device,phone,presentation,idempotencyKey);}
+    catch(error){
+      if(!(error instanceof GowaHttpError && error.status===400 && error.code==='VALIDATION_ERROR'))throw error;
+    }
+  }
+  return sendGowaTextMessage(ctx,device,phone,presentation.body,idempotencyKey);
 }

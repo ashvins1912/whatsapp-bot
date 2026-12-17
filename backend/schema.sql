@@ -18,8 +18,10 @@ CREATE TABLE IF NOT EXISTS users (
   created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE users ADD COLUMN IF NOT EXISTS supabase_uid TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_supabase_uid ON users (supabase_uid);
+
 CREATE INDEX IF NOT EXISTS idx_users_email ON users (email);
-CREATE INDEX IF NOT EXISTS idx_users_supabase_uid ON users (supabase_uid);
 
 -- 2. Subscriptions (Tiered Limits & Atomic Quota Counters)
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -183,3 +185,62 @@ CREATE TABLE IF NOT EXISTS customer_followups (
 
 CREATE INDEX IF NOT EXISTS idx_customer_followups_user_created
   ON customer_followups (user_id, created_at DESC);
+
+-- Durable inbound delivery ledger; uncertain sends require reconciliation.
+CREATE TABLE IF NOT EXISTS inbound_delivery (
+ device_id TEXT NOT NULL, message_id TEXT NOT NULL,
+ state TEXT NOT NULL CHECK (state IN ('PROCESSING','SENDING','SENT','SKIPPED','REVIEW')),
+ payload_enc TEXT NOT NULL DEFAULT '',
+ reply_enc TEXT NOT NULL DEFAULT '',
+ provider_message_id TEXT,
+ reason_code TEXT,
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ PRIMARY KEY(device_id,message_id)
+);
+
+-- Safe additive upgrades for volumes created on previous releases.
+ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS payload_enc TEXT NOT NULL DEFAULT '';
+ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS reply_enc TEXT NOT NULL DEFAULT '';
+ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS provider_message_id TEXT;
+ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS reason_code TEXT;
+CREATE INDEX IF NOT EXISTS idx_inbound_delivery_history_sent ON inbound_delivery(device_id,updated_at) WHERE state='SENT' AND provider_message_id IS NOT NULL;
+
+-- Enforce ownership invariants even when a privileged system operation writes.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_device_tenant_key ON whatsapp_devices(id,user_id);
+DO $$
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='message_log_device_tenant_fk' AND conrelid='message_logs'::regclass) THEN
+   ALTER TABLE message_logs ADD CONSTRAINT message_log_device_tenant_fk FOREIGN KEY(device_id,user_id) REFERENCES whatsapp_devices(id,user_id);
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='followup_device_tenant_fk' AND conrelid='customer_followups'::regclass) THEN
+   ALTER TABLE customer_followups ADD CONSTRAINT followup_device_tenant_fk FOREIGN KEY(device_id,user_id) REFERENCES whatsapp_devices(id,user_id);
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='rule_device_tenant_fk' AND conrelid='followup_rules'::regclass) THEN
+   ALTER TABLE followup_rules ADD CONSTRAINT rule_device_tenant_fk FOREIGN KEY(device_id,user_id) REFERENCES whatsapp_devices(id,user_id);
+ END IF;
+END $$;
+
+-- PostgreSQL-owned durable queue. Payload is encrypted by the API before insert.
+CREATE TABLE IF NOT EXISTS inbound_jobs (
+ device_id TEXT NOT NULL, message_id TEXT NOT NULL,
+ state TEXT NOT NULL DEFAULT 'QUEUED' CHECK(state IN ('QUEUED','RUNNING','SENT','SKIPPED','REVIEW')),
+ payload_enc TEXT NOT NULL, claim_token UUID,
+ reason_code TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ PRIMARY KEY(device_id,message_id)
+);
+CREATE INDEX IF NOT EXISTS inbound_jobs_pending ON inbound_jobs(created_at) WHERE state='QUEUED';
+CREATE INDEX IF NOT EXISTS inbound_jobs_stale ON inbound_jobs(updated_at) WHERE state='RUNNING';
+
+-- Internal only. No grants to tenant clients, no plaintext sender or menu content.
+CREATE TABLE IF NOT EXISTS voice_menus (
+  device_id UUID NOT NULL REFERENCES whatsapp_devices(id) ON DELETE CASCADE,
+  sender_key TEXT NOT NULL,
+  choices JSONB NOT NULL,
+  token_hash TEXT UNIQUE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used BOOLEAN NOT NULL DEFAULT false,
+  PRIMARY KEY(device_id,sender_key)
+);
+ALTER TABLE voice_menus ENABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS voice_menu_expiry ON voice_menus(expires_at);

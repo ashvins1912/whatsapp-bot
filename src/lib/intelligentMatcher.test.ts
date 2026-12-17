@@ -128,3 +128,54 @@ test('selectScenarioProfile and Jaro-Winkler adapt dynamically to short commands
   const reviewMatch = matchKeywordIntelligent('great product 5 stars feedback', SAMPLE_RULES);
   assert.equal(reviewMatch.inferredIntent, 'review');
 });
+
+test('Unicode case, full-width characters, accents, punctuation and phrase boundaries are normalized',()=>{
+  const rules: KeywordRule[]=[
+    {id:'hello',trigger:'Hello',reply:'welcome',matchType:'contains'},
+    {id:'coffee',trigger:'CAFÉ MENU',reply:'menu',matchType:'contains'},
+    {id:'hi',trigger:'hi',reply:'hi reply',matchType:'contains'},
+    {id:'tamil',trigger:'வணக்கம்',reply:'Tamil response',matchType:'contains'},
+    {id:'chinese',trigger:'你好',reply:'Chinese response',matchType:'exact'},
+    {id:'russian',trigger:'ПРИВЕТ',reply:'Russian response',matchType:'exact'}
+  ];
+  assert.equal(matchKeywordIntelligent('ＨＥＬＬＯ!!!',rules).rule?.id,'hello');
+  assert.equal(matchKeywordIntelligent('can I see the cafe, menu?',rules).rule?.id,'coffee');
+  assert.equal(matchKeywordIntelligent('HI!',rules).rule?.id,'hi');
+  assert.equal(matchKeywordIntelligent('shipping',rules).rule,null);
+  assert.equal(matchKeywordIntelligent('你好！',rules).rule?.id,'chinese');
+  assert.equal(matchKeywordIntelligent('привет',rules).rule?.id,'russian');
+  assert.equal(matchKeywordIntelligent('வணக்கம் நண்பரே',rules).rule?.id,'tamil');
+  assert.equal(matchKeywordIntelligent('谢谢',rules).rule,null);
+});
+test('hybrid fuzzy matching tolerates case, transposition, insertion and elongation without partial phrase hijacking',()=>{
+  const rules: KeywordRule[]=[
+    {id:'p',trigger:'pricing',reply:'cost details',matchType:'contains'},
+    {id:'status',trigger:'order status',reply:'tracking',matchType:'contains'},
+    {id:'g',trigger:'hello',reply:'welcome',matchType:'exact'},
+    {id:'hi',trigger:'hi',reply:'greeting',matchType:'exact'},
+  ];
+  for(const input of ['PRICNG','PrIcNIG','PLEASE PRICIGN DETAILS']) assert.equal(matchKeywordIntelligent(input,rules).rule?.id,'p',input);
+  assert.equal(matchKeywordIntelligent('ORDRE STATS',rules).rule?.id,'status');
+  assert.equal(matchKeywordIntelligent('HELLLOOO!!!',rules).rule?.id,'g');
+  assert.equal(matchKeywordIntelligent('HIIII',rules).rule?.id,'hi');
+  assert.equal(matchKeywordIntelligent('I need help',rules).rule,null);
+  assert.equal(matchKeywordIntelligent('shipping', [{id:'hi',trigger:'hi',reply:'welcome',matchType:'contains'}]).rule,null);
+});
+test('specific commands win, ambiguous alternatives abstain, negated intents do not reply',()=>{
+  const rules: KeywordRule[]=[
+    {id:'a',trigger:'book',reply:'book ordinary',matchType:'contains'},
+    {id:'b',trigger:'book appointment',reply:'book appointment',matchType:'contains'}
+  ];
+  const specific=matchKeywordIntelligent('please BOOK APPOINTMENT',rules);
+  assert.equal(specific.rule?.id,'b');
+  assert.equal(specific.secondaryRule,null);
+  const tie=matchKeywordIntelligent('colur',[
+    {id:'a',trigger:'color',reply:'a',matchType:'contains'},
+    {id:'b',trigger:'colour',reply:'b',matchType:'contains'}
+  ]);
+  // Both spellings are close and have different configured replies: do not choose arbitrarily.
+  assert.equal(tie.rule,null);
+  const negated=matchKeywordIntelligent('not pricing, track order',SAMPLE_RULES);
+  assert.equal(negated.rule?.id,'r3');
+  assert.notEqual(negated.secondaryRule?.id,'r1');
+});

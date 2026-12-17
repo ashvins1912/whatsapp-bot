@@ -1,0 +1,141 @@
+name: Render build checks
+on: [push, pull_request]
+jobs:
+  application:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - name: Mandatory GOWA/n8n JSON and signature contract
+        run: node --test server/gowaWebhook.test.mjs server/voiceReply.test.mjs services/n8n/resolve-encryption-key.test.mjs
+      - name: Local n8n repair helper unit checks
+        run: python3 -m unittest discover -s scripts -p test_repair_n8n_key.py -v
+      - name: Offline corpus report contract
+        run: python3 -m unittest discover -s services/voice -p test_evaluate_corpus.py -v
+      - run: npm run lint
+      - run: npm run build:ui
+      - run: npm run build:api
+      - run: node --import tsx --test server/*.test.ts src/lib/*.test.ts
+  containers:
+    runs-on: ubuntu-latest
+    needs: application
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate actual Compose voice profile and integration settings
+        run: bash scripts/validate-voice-compose.sh
+      - name: Initialize isolated registry configuration
+        run: |
+          export DOCKER_CONFIG="$RUNNER_TEMP/relaywa-docker"
+          mkdir -p "$DOCKER_CONFIG"
+          echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+      - name: Authenticate to Docker Hub when configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
+            printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+          fi
+      - name: Build API image with bounded registry retries
+        run: |
+          for delay in 0 15 45; do
+            sleep "$delay"
+            if docker build -t relaywa-api-ci -f apps/api/Dockerfile .; then exit 0; fi
+          done
+          exit 1
+      - run: docker build -f services/gowa-tls/Dockerfile .
+
+      - run: docker build -t relaywa-n8n-ci -f services/n8n/Dockerfile .
+      - run: docker build -t relaywa-gowa-ci -f services/gowa/Dockerfile .
+      - name: Build pinned offline voice image for isolated integration
+        run: docker build --progress=plain -t relaywa-voice-ci -f services/voice/Dockerfile .
+      - name: Generate Ogg speech fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
+          bash scripts/generate-voice-fixtures.sh "$RUNNER_TEMP/relaywa-speech"
+      - name: Mandatory isolated n8n + PostgreSQL + API runtime acceptance
+        run: |
+          docker pull postgres:16-alpine
+          VOICE_FIXTURES_DIR="$RUNNER_TEMP/relaywa-speech" bash scripts/test-n8n-runtime.sh
+      - name: Verify certificate renewal preserves pin
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          bash scripts/generate-tls-certificate.sh localhost "$tmp/old"
+          bash scripts/check-tls-expiry.sh "$tmp/old/server.crt" 30
+          bash scripts/renew-tls-certificate.sh localhost "$tmp/old" "$tmp/new"
+          cmp "$tmp/old/server.pin" "$tmp/new/server.pin"
+  offline-voice:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build versioned offline voice models
+        run: docker build --progress=plain -t relaywa-voice-ci -f services/voice/Dockerfile .
+      - name: Real FFmpeg and recognizer unit checks with networking disabled
+        run: docker run --rm --network none --mount "type=bind,src=$PWD/services/voice/test_recognizer.py,dst=/app/test_recognizer.py,readonly" relaywa-voice-ci python -m unittest -v
+      - name: Load both Vosk models, validate grammar recognition and reject silence
+        run: |
+          docker run --rm --network none relaywa-voice-ci python -c 'from recognizer import *; models,factory=load_models("/models"); phrases={"en":["help"],"hi":["मदद"]}; results=[]; pcm=bytes(32000); exec("for lang,words in phrases.items():\n assert models[lang].vosk_model_find_word(words[0]) >= 0, lang\n result=recognize_pcm(pcm,lang,words,models[lang],factory)\n assert result[\"unknown\"] or result[\"confidence\"] < .85, result\n results.append(lang)"); print("Offline real-model silence and grammar checks passed:",results)'
+      - name: Generate offline synthetic Hindi and Indian English speech fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
+          bash scripts/generate-voice-fixtures.sh "$RUNNER_TEMP/relaywa-speech"
+      - name: Real Vosk positive synthetic speech and wrong-reply negative control
+        run: |
+          docker run --rm --network none --mount "type=bind,src=$PWD/services/voice/test_real_speech.py,dst=/app/test_real_speech.py,readonly" --mount "type=bind,src=$RUNNER_TEMP/relaywa-speech,dst=/fixtures,readonly" relaywa-voice-ci python /app/test_real_speech.py /fixtures
+      - name: Offline synthetic noise, volume and accent corpus
+        run: |
+          bash scripts/generate-voice-variants.sh "$RUNNER_TEMP/relaywa-speech"
+          docker run --rm --network none --mount "type=bind,src=$PWD/services/voice/evaluate_corpus.py,dst=/app/evaluate_corpus.py,readonly" --mount "type=bind,src=$RUNNER_TEMP/relaywa-speech,dst=/fixtures,readonly" relaywa-voice-ci python /app/evaluate_corpus.py /fixtures /fixtures/variants.json --max-wrong-rate 0 --min-correct-decision-rate .4
+      - name: Authenticated sidecar readiness and HTTP error contract
+        run: |
+          set -euo pipefail
+          docker run -d --name relaywa-voice-test --network none -e VOICE_INTERNAL_SECRET=fixture-voice-secret-32-characters relaywa-voice-ci
+          trap 'docker rm -f relaywa-voice-test >/dev/null' EXIT
+          for i in $(seq 1 60); do
+            if docker exec relaywa-voice-test python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8090/health",timeout=2)' ; then break; fi
+            sleep 2
+          done
+          docker exec relaywa-voice-test python -c 'import urllib.request; assert urllib.request.urlopen("http://127.0.0.1:8090/health").status==200'
+          docker exec relaywa-voice-test python -c 'import urllib.request,urllib.error; r=urllib.request.Request("http://127.0.0.1:8090/recognize",data=b"{}"); exec("try:\n urllib.request.urlopen(r)\nexcept urllib.error.HTTPError as e:\n assert e.code==401\nelse:\n raise AssertionError(\"unauthorized accepted\")")'
+
+  architecture:
+    runs-on: ubuntu-latest
+    needs: application
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: fixture
+          POSTGRES_DB: relaywa_architecture
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d relaywa_architecture"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npm run build:api
+      - name: Real PostgreSQL tenant isolation and durable queue restart acceptance
+        env:
+          RELAYWA_ARCHITECTURE_TEST: '1'
+          ARCHITECTURE_TEST_DATABASE_URL: postgresql://postgres:fixture@127.0.0.1:5432/relaywa_architecture
+        run: node --import tsx tests/integration/architecture-runtime.ts
+
+  local-compose:
+    runs-on: ubuntu-latest
+    needs: application
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fresh local Docker Compose startup and private service checks
+        run: bash scripts/test-local-compose.sh

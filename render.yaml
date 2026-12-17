@@ -1,0 +1,161 @@
+services:
+  - type: web
+    name: relaywa-ui
+    runtime: static
+    buildCommand: npm install --no-audit --no-fund && npm run build:ui
+    staticPublishPath: ./dist
+    envVars:
+      - key: VITE_API_BASE_URL
+        sync: false
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+  - type: web
+    name: relaywa-api
+    runtime: docker
+    region: singapore
+    plan: starter
+    dockerfilePath: ./apps/api/Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: "3000"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: relaywa-db
+          property: connectionString
+      - key: DATABASE_SSL
+        value: "true"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DATA_ENCRYPTION_KEY
+        sync: false
+      - key: ADMIN_BOOTSTRAP_PASSCODE
+        sync: false
+      - key: APP_URL
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: SELF_KEYWORD_REPLIES_ENABLED
+        value: "true"
+      - key: OWNER_COMMANDS_ENABLED
+        value: "false"
+      - key: GOWA_BASE_URL
+        sync: false
+      - key: N8N_INBOUND_URL
+        sync: false
+      - key: INBOUND_QUEUE_ENABLED
+        value: "false"
+      - key: TENANT_RLS_ENABLED
+        value: "false"
+      - key: TENANT_RLS_AUTO_PROVISION
+        value: "false"
+      - key: METRICS_TOKEN
+        generateValue: true
+      - key: GOWA_TLS_REQUIRED
+        value: "true"
+      - key: GOWA_TLS_PINS
+        sync: false
+      - key: GOWA_TLS_CA_PEM
+        sync: false
+      - key: GOWA_BASIC_AUTH
+        fromService:
+          type: pserv
+          name: relaywa-gowa
+          envVarKey: APP_BASIC_AUTH
+      - fromGroup: relaywa-internal
+      - fromGroup: relaywa-gowa-signing
+  - type: pserv
+    name: relaywa-gowa
+    runtime: docker
+    region: singapore
+    plan: starter
+    dockerfilePath: ./services/gowa/Dockerfile
+    disk:
+      name: gowa-storage
+      mountPath: /app/storages
+      sizeGB: 5
+    envVars:
+      - key: PORT
+        value: "3000"
+      - key: APP_BASIC_AUTH
+        sync: false
+      - key: WHATSAPP_WEBHOOK
+        sync: false
+      - key: WHATSAPP_WEBHOOK_EVENTS
+        value: message
+      - key: WHATSAPP_WEBHOOK_INCLUDE_OUTGOING
+        value: "false"
+      - key: WHATSAPP_WEBHOOK_TIMEOUT
+        value: "40s"
+      - key: WHATSAPP_AUTO_DOWNLOAD_MEDIA
+        value: "true"
+      - key: APP_STATICS_REQUIRE_AUTH
+        value: "true"
+      - fromGroup: relaywa-gowa-signing
+  - type: pserv
+    name: relaywa-gowa-tls
+    runtime: docker
+    region: singapore
+    plan: starter
+    dockerfilePath: ./services/gowa-tls/Dockerfile
+    envVars:
+      - key: PORT
+        value: "3443"
+      - key: GOWA_UPSTREAM
+        fromService:
+          type: pserv
+          name: relaywa-gowa
+          property: hostport
+      - key: TLS_CERT_PEM
+        sync: false
+      - key: TLS_KEY_PEM
+        sync: false
+  - type: pserv
+    name: relaywa-n8n
+    runtime: docker
+    region: singapore
+    plan: standard
+    dockerfilePath: ./services/n8n/Dockerfile
+    disk:
+      name: n8n-storage
+      mountPath: /home/node/.n8n
+      sizeGB: 5
+    envVars:
+      - key: PORT
+        value: "5678"
+      - key: N8N_PORT
+        value: "5678"
+      - key: N8N_ENCRYPTION_KEY
+        generateValue: true
+      - key: RELAYWA_N8N_KEY_POLICY
+        value: strict
+      - key: N8N_BLOCK_ENV_ACCESS_IN_NODE
+        value: "false"
+      - key: EXECUTIONS_DATA_SAVE_ON_SUCCESS
+        value: "none"
+      - key: EXECUTIONS_DATA_SAVE_ON_ERROR
+        value: "none"
+      - key: EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS
+        value: "false"
+      - key: N8N_DIAGNOSTICS_ENABLED
+        value: "false"
+      - key: BACKEND_URL
+        sync: false
+      - fromGroup: relaywa-internal
+envVarGroups:
+  - name: relaywa-internal
+    envVars:
+      - key: INTERNAL_N8N_SECRET
+        generateValue: true
+  - name: relaywa-gowa-signing
+    envVars:
+      - key: WHATSAPP_WEBHOOK_SECRET
+        generateValue: true
+databases:
+  - name: relaywa-db
+    region: singapore
+    plan: basic-256mb
+    postgresMajorVersion: "16"
+    ipAllowList: []

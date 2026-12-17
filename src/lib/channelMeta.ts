@@ -40,6 +40,11 @@ export const CHANNEL_META: Record<ChannelType, ChannelMetaInfo> = {
   },
 };
 
+export const voiceModes = ['inherit','off','numbered','keyboard','buttons','list','vosk'] as const;
+export type VoiceMode = typeof voiceModes[number];
+export function isVoiceMode(value: unknown): value is VoiceMode {
+  return voiceModes.some(mode=>mode===value);
+}
 export interface ChannelCredentialsConfig {
   telegram_bot_token?: string;
   telegram_webhook_secret?: string;
@@ -52,6 +57,8 @@ export interface ChannelCredentialsConfig {
   widget_greeting?: string;
   business_mode?: BusinessMode;
   response_language?: BotResponseLanguage;
+  web_mic?: boolean;
+  voice_mode?: VoiceMode;
   interactive_buttons?: boolean;
 }
 
@@ -67,6 +74,8 @@ export interface RedactedChannelSummary {
   widget_greeting: string;
   business_mode: BusinessMode;
   response_language: BotResponseLanguage;
+  voice_mode?: VoiceMode;
+  web_mic?: boolean;
   interactive_buttons: boolean;
 }
 
@@ -83,6 +92,8 @@ export function redactChannelConfig(cfg: ChannelCredentialsConfig): RedactedChan
     widget_greeting: cfg.widget_greeting || 'Hi! How can we help you today?',
     business_mode: isValidBusinessMode(cfg.business_mode) ? cfg.business_mode : 'support',
     response_language: isValidBotResponseLanguage(cfg.response_language) ? cfg.response_language : 'auto',
+    ...(cfg.web_mic===true?{web_mic:true}:{}),
+    ...(isVoiceMode(cfg.voice_mode)?{voice_mode:cfg.voice_mode}:{}),
     interactive_buttons: cfg.interactive_buttons !== false,
   };
 }

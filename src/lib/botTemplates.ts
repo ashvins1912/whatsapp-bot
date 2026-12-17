@@ -1,4 +1,4 @@
-import { matchKeywordRule, type KeywordRule } from './quotaRules';
+import { type KeywordRule } from './quotaRules';
 import type { MessageLogEntry } from './api';
 import {
   analyzeAffectAndBehavior,
@@ -6,6 +6,7 @@ import {
   buildInteractiveOptions,
   buildSmartContextualFallback,
   composeAffectiveScenarioReply,
+  defaultWhatsAppReply,
   type AffectiveAnalysis,
   type BotResponseLanguage,
   type BusinessMode,
@@ -118,6 +119,7 @@ export interface DryRunScenarioOptions {
   responseLanguage?: BotResponseLanguage;
   interactiveButtonsEnabled?: boolean;
   regionalCurrency?: SupportedCurrencyCode;
+  allowDefaultReply?: boolean;
 }
 
 export function simulateBotDryRun(
@@ -142,7 +144,7 @@ export function simulateBotDryRun(
   const responseLanguage = options.responseLanguage || 'auto';
   const interactiveButtonsEnabled = options.interactiveButtonsEnabled !== false;
   const intelligent = matchKeywordIntelligent(trimmed, rules);
-  const matched = intelligent.rule || matchKeywordRule(trimmed, rules);
+  const matched = intelligent.rule;
 
   if (matched) {
     const adapted = composeAffectiveScenarioReply({
@@ -221,6 +223,14 @@ export function simulateBotDryRun(
     };
   }
 
+  if (options.allowDefaultReply) {
+    return { wouldSend:true,route:'welcome',matchedTrigger:null,
+      replyText:defaultWhatsAppReply(baseAffect.targetLanguage),
+      analysis:{...baseAffect,allIntents:intelligent.allIntents,matchAlgorithm:null,
+        algorithmProfile:intelligent.algorithmProfile,matchConfidence:0,matchedTrigger:null,
+        entities:intelligent.entities},interactiveOptions:[] };
+  }
+
   const interactiveOptions = interactiveButtonsEnabled
     ? buildInteractiveOptions({
         businessMode,
@@ -267,7 +277,7 @@ export function simulateBotDryRun(
 // Neutralize CSV formula injection (CWE-1236) and properly quote RFC 4180 cells
 export function escapeCsvCell(value: string): string {
   const raw = String(value ?? '');
-  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  const safe = /^(?:[\t\r\n]|[\s\uFEFF]*[=+\-@])/.test(raw) ? `'${raw}` : raw;
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
