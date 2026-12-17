@@ -110,6 +110,8 @@ export function DeviceConnectCard({
   const [botActive, setBotActive] = useState(false);
   const [businessMode, setBusinessMode] = useState<BusinessMode>('support');
   const [responseLanguage, setResponseLanguage] = useState<BotResponseLanguage>('auto');
+  const [webMic,setWebMic]=useState(false);
+  const [voiceMode,setVoiceMode]=useState<NonNullable<ChannelCredentialsConfig['voice_mode']>>('inherit');
   const [interactiveButtons, setInteractiveButtons] = useState(true);
   const [welcomeMessage, setWelcomeMessage] = useState('');
   const [systemPrompt, setSystemPrompt] = useState('');
@@ -219,6 +221,9 @@ export function DeviceConnectCard({
     setBotActive(device.bot_active);
     setBusinessMode(device.channel_summary?.business_mode || 'support');
     setResponseLanguage(device.channel_summary?.response_language || 'auto');
+    setWebMic(device.channel_summary?.web_mic===true);
+    const configured=device.channel_summary?.voice_mode;
+    setVoiceMode(configured && configured!=='inherit'?configured:'numbered');
     setInteractiveButtons(device.channel_summary?.interactive_buttons !== false);
     setWelcomeMessage(device.welcome_message || '');
     setSystemPrompt(device.system_prompt || '');
@@ -434,6 +439,7 @@ export function DeviceConnectCard({
         business_mode: businessMode,
         response_language: responseLanguage,
         interactive_buttons: interactiveButtons,
+        ...(configDevice.channel_type==='WHATSAPP_GOWA'?{voice_mode:voiceMode,web_mic:webMic}:{}),
       };
       if (configDevice.channel_type === 'TELEGRAM') {
         if (telegramBotToken.trim()) {
@@ -1062,6 +1068,32 @@ export function DeviceConnectCard({
                 </button>
               </div>
 
+              {configDevice.channel_type==='WHATSAPP_GOWA' && (
+                <fieldset className="space-y-2 rounded-xl border border-slate-200 p-4">
+                  <legend className="text-sm font-semibold text-slate-900">WhatsApp voice notes</legend>
+                  <label className="flex items-center gap-2 text-sm font-medium">
+                    <input type="checkbox" role="switch" checked={voiceMode==='vosk'}
+                      onChange={e=>setVoiceMode(e.target.checked?'vosk':'numbered')} />
+                    Use offline speech recognition (Vosk)
+                  </label>
+                  {voiceMode==='vosk' ? <p className="text-xs text-slate-600">Requires the optional server voice service. If disabled on the server, customers receive a numbered menu.</p> :
+                    <label className="block text-sm">Response
+                      <select className="mt-1 block w-full rounded-lg border border-slate-300 bg-white p-2"
+                       value={voiceMode} onChange={e=>setVoiceMode(e.target.value as typeof voiceMode)}>
+                        <option value="numbered">Numbered menu · no speech model</option>
+                        <option value="buttons">Quick replies · experimental</option>
+                        <option value="list">List menu · experimental</option>
+                        <option value="off">Ignore voice notes</option>
+                      </select>
+                    </label>}
+                  {voiceMode==='numbered' && <>
+                    <p className="text-xs text-slate-600">The first nine keywords become numbered choices for 10 minutes. Only a valid selection uses reply quota.</p>
+                    <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={webMic} onChange={e=>setWebMic(e.target.checked)}/> Include optional browser microphone link</label>
+                    {webMic && <p className="text-xs text-slate-600">Requires a public HTTPS voice page and a connected business number. The browser may use online speech recognition.</p>}
+                  </>}
+                  {(voiceMode==='buttons'||voiceMode==='list') && <p className="text-xs text-slate-600">Use price, track or support rules. Rendering depends on WhatsApp. Menu and response each use one message.</p>}
+                </fieldset>
+              )}
               {/* Adaptive Intelligence: Business Mode, Response Language, Interactive Buttons */}
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">

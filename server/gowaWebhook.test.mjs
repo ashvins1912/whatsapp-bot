@@ -178,3 +178,20 @@ test('queue acknowledgement is not reported as a successful provider send',async
   const invalid=()=>Promise.resolve(new Response(JSON.stringify({queued:true,sent:true}),{status:202}));
   await assert.rejects(dispatchToN8n('http://n8n:5678/webhook/gowa-inbound','secret',{},invalid));
 });
+
+test('GOWA metadata and native selection reach n8n without URL or display text',()=>{
+  const id='rw1_'+'a'.repeat(24);
+  for (const [input,expected] of [
+    [{audio:{url:'https://example.invalid/secret'}},{audio_only:true}],
+    [{selection:{kind:'interactive',selected_id:id}},{selection_id:id}],
+    [{interactive_reply:{kind:'native_flow',response_json:JSON.stringify({id})}},{selection_id:id}],
+  ]) {
+    const event=normalizeGowaWebhook({...fixture,payload:{...fixture.payload,...input}},true);
+    assert.equal(event.kind,'message');
+    const {message_text,...base}=normalized;
+    assert.deepEqual(event.body,{...base,...expected});
+    assert.deepEqual(JSON.parse(evaluate(workflow.nodes[1].parameters.jsonBody,{body:event.body})),event.body);
+  }
+  for(const input of [{selection:{kind:'list',selected_id:'unknown'}},{interactive_reply:{kind:'native_flow',response_json:'{'}}])
+    assert.equal(normalizeGowaWebhook({...fixture,payload:{...fixture.payload,...input}},true).kind,'ignored');
+});

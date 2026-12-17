@@ -505,3 +505,13 @@ export async function fetchGowaVoiceAudio(ctx: GowaClientContext, device: string
   if(audio.subarray(0,4).toString()!=='OggS') throw new Error('Invalid GOWA audio');
   return audio;
 }
+
+export async function sendGowaMenu(ctx:GowaClientContext, device:string, phone:string,
+  menu:{body:string;buttons:unknown[]}, idempotencyKey:string) {
+  const result=await requestGowaJson(ctx,'/send/interactive',{
+    method:'POST',headers:{'X-Device-Id':device,'Idempotency-Key':idempotencyKey},
+    body:JSON.stringify({phone,body:menu.body,buttons:menu.buttons}),
+  });
+  gowaSendMessageId(result);
+  return result;
+}

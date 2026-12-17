@@ -230,3 +230,16 @@ CREATE TABLE IF NOT EXISTS inbound_jobs (
 );
 CREATE INDEX IF NOT EXISTS inbound_jobs_pending ON inbound_jobs(created_at) WHERE state='QUEUED';
 CREATE INDEX IF NOT EXISTS inbound_jobs_stale ON inbound_jobs(updated_at) WHERE state='RUNNING';
+
+-- Internal only. No grants to tenant clients, no plaintext sender or menu content.
+CREATE TABLE IF NOT EXISTS voice_menus (
+  device_id UUID NOT NULL REFERENCES whatsapp_devices(id) ON DELETE CASCADE,
+  sender_key TEXT NOT NULL,
+  choices JSONB NOT NULL,
+  token_hash TEXT UNIQUE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used BOOLEAN NOT NULL DEFAULT false,
+  PRIMARY KEY(device_id,sender_key)
+);
+ALTER TABLE voice_menus ENABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS voice_menu_expiry ON voice_menus(expires_at);

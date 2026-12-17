@@ -1,3 +1,4 @@
+import { effectiveVoiceMode } from './services/voiceMenu';
 import { scopedQuery, scopedConnect, tenantRlsEnabled, verifyTenantRole } from './tenantScope';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -256,7 +257,8 @@ function mapDevice(row: Record<string, unknown>): DeviceRecord {
     user_id: String(row.user_id),
     gowa_device_id: String(row.gowa_device_id),
     channel_type: channelType,
-    channel_summary: redactChannelConfig(decConfig),
+    channel_summary: {...redactChannelConfig(decConfig),...(channelType==='WHATSAPP_GOWA'?
+      {voice_mode:effectiveVoiceMode(decConfig.voice_mode,process.env.VOICE_ENABLED==='true')}: {})},
     phone_number: row.phone_number ? String(row.phone_number) : null,
     connection_status: row.connection_status as DeviceConnectionStatus,
     bot_active: Boolean(row.bot_active),
@@ -2172,6 +2174,8 @@ export async function updateDeviceConfig(
     if (isValidBotResponseLanguage(patch.response_language)) {
       merged.response_language = patch.response_language;
     }
+    if (typeof patch.web_mic==='boolean') merged.web_mic=patch.web_mic;
+    if (patch.voice_mode !== undefined) merged.voice_mode = patch.voice_mode;
     if (typeof patch.interactive_buttons === 'boolean') {
       merged.interactive_buttons = patch.interactive_buttons;
     }
@@ -3286,7 +3290,7 @@ export async function claimInboundDelivery(device: string, id: string, sender: s
   const existing = await scopedQuery(pgPool, "SELECT state FROM inbound_delivery WHERE device_id=$1 AND message_id=$2", [device,id]);
   return existing.rows[0]?.state || 'REVIEW';
 }
-export async function transitionInboundDelivery(device: string,id: string,from: string,to: string,providerId?: string,sender?: string,reason?: string): Promise<void> {
+export async function transitionInboundDelivery(device: string,id: string,from: string,to: string,providerId?: string,sender?: string,reason?: string,menu?:MenuSession): Promise<void> {
   if (!pgPool) throw new Error('Durable delivery requires PostgreSQL');
   const sql = 'UPDATE inbound_delivery SET state=$4,provider_message_id=COALESCE($5,provider_message_id),reason_code=COALESCE($6,reason_code),updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state=$3';
   const args = [device,id,from,to,providerId ?? null,reason ?? null];
@@ -3307,6 +3311,14 @@ export async function transitionInboundDelivery(device: string,id: string,from: 
       [device,sender]
     );
     if (logged.rowCount !== 1) throw new Error('Delivery log device missing');
+    if(menu){
+      await client.query("DELETE FROM voice_menus WHERE expires_at < now()-interval '10 minutes'");
+      await client.query(`INSERT INTO voice_menus(device_id,sender_key,choices,token_hash,expires_at)
+        VALUES($1,$2,$3,$4,now()+interval '10 minutes')
+        ON CONFLICT(device_id,sender_key) DO UPDATE SET choices=excluded.choices,used=false,
+        token_hash=excluded.token_hash,expires_at=excluded.expires_at`,[menu.deviceId,menuHash(sender),
+        JSON.stringify(menu.rules.map(ruleHash)),menu.token?sha256Hex(menu.token):null]);
+    }
     await client.query('COMMIT');
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
@@ -3331,7 +3343,7 @@ export async function listDeviceInboundDeliveries(device: string) {
   return result.rows;
 }
 
-export type InboundJobPayload={device:string;id:string;sender:string;message:string;audioPath?:string;currency:string;traceparent?:string};
+export type InboundJobPayload={device:string;id:string;sender:string;message:string;audioPath?:string;audioOnly?:boolean;selectionId?:string;currency:string;traceparent?:string};
 export async function enqueueInboundJob(payload:InboundJobPayload) {
   if(!pgPool)throw Error('PostgreSQL required for queue');
   // Serialize admission, not processing. A global and per-device cap prevents
@@ -3395,4 +3407,54 @@ export async function databaseReady() { if(pgPool) await pgPool.query('SELECT 1'
 export async function listUnresolvedJobs() {
   if(!pgPool)return [];
   return (await pgPool.query("SELECT device_id,message_id,state,reason_code,updated_at FROM inbound_jobs WHERE state='REVIEW' OR (state='RUNNING' AND updated_at<now()-interval '10 minutes') ORDER BY updated_at LIMIT 200")).rows;
+}
+
+export type MenuSession={deviceId:string;rules:KeywordRule[];token?:string};
+function menuHash(value:unknown) {
+  return crypto.createHmac('sha256',fieldKey).update(JSON.stringify(['menu-v1',value])).digest('hex');
+}
+function ruleHash(r:KeywordRule){return menuHash([r.id,r.trigger,r.reply]);}
+
+export async function menuAvailability(deviceId:string,sender:string) {
+  if(!pgPool)throw Error('PostgreSQL required');
+  const result=await pgPool.query(`SELECT s.status,
+    (s.cycle_reset_at<=now() OR s.messages_used_this_cycle<s.monthly_message_limit) AND s.monthly_message_limit>0 AS available,
+    EXISTS(SELECT 1 FROM voice_menus m WHERE m.device_id=d.id AND m.sender_key=$2
+      AND m.expires_at>now()+interval '9 minutes 30 seconds') AS recent
+    FROM whatsapp_devices d JOIN subscriptions s ON d.user_id=s.user_id WHERE d.id=$1 AND d.bot_active`,
+    [deviceId,menuHash(sender)]);
+  const row=result.rows[0];
+  if(!row||row.status!=='ACTIVE')return 'SUBSCRIPTION_INACTIVE';
+  if(!row.available)return 'QUOTA_EXCEEDED';
+  return row.recent?'MENU_COOLDOWN':null;
+}
+
+export async function resolveMenuDigit(device:DeviceRecord,sender:string,digit:string) {
+  if(!pgPool)throw Error('PostgreSQL required');
+  const key=menuHash(sender);
+  const r=await pgPool.query(`SELECT choices,used,expires_at>now() AS active FROM voice_menus
+    WHERE device_id=$1 AND sender_key=$2 AND expires_at>now()-interval '10 minutes'`,[device.id,key]);
+  const session=r.rows[0];
+  if(!session)return undefined;
+  if(!session.active || session.used)return null;
+  const hash=session.choices[Number(digit)-1];
+  const rule=device.keyword_rules.find(r=>ruleHash(r)===hash);
+  if(!rule)return null;
+  const claim=await pgPool.query(`UPDATE voice_menus SET used=true,token_hash=NULL WHERE device_id=$1 AND sender_key=$2
+    AND expires_at>now() AND NOT used AND choices=$3::jsonb RETURNING device_id`,[device.id,key,JSON.stringify(session.choices)]);
+  return claim.rowCount===1?rule:null;
+}
+
+export async function micDestination(token:string) {
+  if(!pgPool||!process.env.VOICE_MIC_ORIGIN||!/^[a-f0-9]{48}$/.test(token))return null;
+  const result=await pgPool.query(`SELECT d.phone_number,d.channel_config FROM voice_menus m
+    JOIN whatsapp_devices d ON m.device_id=d.id JOIN subscriptions s ON s.user_id=d.user_id
+    WHERE m.token_hash=$1 AND m.expires_at>now() AND NOT m.used AND d.bot_active
+      AND d.channel_type='WHATSAPP_GOWA' AND d.connection_status='CONNECTED' AND s.status='ACTIVE'`,[sha256Hex(token)]);
+  const row=result.rows[0];
+  if(!row)return null;
+  const cfg=decryptChannelConfig(row.channel_config);
+  if(!cfg.web_mic || !['numbered','inherit','vosk'].includes(cfg.voice_mode||'inherit'))return null;
+  const phone=String(row.phone_number||'').replace(/^\+/,'');
+  return /^[1-9]\d{6,14}$/.test(phone)?phone:null;
 }

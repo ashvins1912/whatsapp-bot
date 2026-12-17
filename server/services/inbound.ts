@@ -1,16 +1,20 @@
+import { randomBytes } from 'node:crypto';
+import { menuAvailability,resolveMenuDigit,type MenuSession } from '../db';
+import { effectiveVoiceMode, voiceMenu, numberedMenu } from './voiceMenu';
+import { INTERNAL_N8N_SECRET } from '../runtime';
 import { executeChannelReply } from './replies';
 import { recognizeVoice, voiceGrammar } from '../voiceReply.mjs';
 import { deliveryKey, gowaSendMessageId } from '../gowaWebhook.mjs';
 import { claimInboundDelivery, transitionInboundDelivery, prepareInboundSend, consumeMessageQuota, findChannelWithSecretsBySlug, type InboundJobPayload } from '../db';
-import { sendGowaTextMessage, fetchGowaVoiceAudio } from '../gowaClient';
+import { sendGowaMenu, sendGowaTextMessage, fetchGowaVoiceAudio } from '../gowaClient';
 import { GOWA_BASE_URL, VOICE_ENABLED, VOICE_URL, VOICE_INTERNAL_SECRET, getGowaContext } from '../runtime';
 import { type SupportedCurrencyCode } from '../../src/lib/geoCurrency';
 import { traced, trackedFetch } from '../telemetry';
 
 function reply(status:number,body:{sent?:boolean;allowed?:boolean;deduplicated?:boolean;reason?:string;error?:string;state?:string}) {return {status,body};}
 export async function processInbound(payload:InboundJobPayload) {
-  const {device,id,sender,message,audioPath}=payload;
-  const voice=audioPath!==undefined;
+  const {device,id,sender,message,audioPath,selectionId,audioOnly}=payload;
+  const voice=audioPath!==undefined || audioOnly===true;
   if(!GOWA_BASE_URL)return reply(503,{error:'GOWA unavailable'});
   return traced('inbound_process',async()=>{
     let state = 'PROCESSING';
@@ -18,14 +22,51 @@ export async function processInbound(payload:InboundJobPayload) {
     try {
       const channel = await findChannelWithSecretsBySlug(device);
       if (!channel || channel.device.channel_type !== 'WHATSAPP_GOWA') return reply(404,{error:'Unknown WhatsApp device'});
-      const prior = await claimInboundDelivery(device,id,sender,voice ? JSON.stringify({audio_path:audioPath}) : message);
+      const prior = await claimInboundDelivery(device,id,sender,voice ? JSON.stringify({audio_path:audioPath,audio_only:audioOnly}) : selectionId || message);
       if (prior !== 'CLAIMED') {
         if (prior === 'SENT' || prior === 'SKIPPED') return reply(200,{deduplicated:true,sent:prior === 'SENT'});
         return reply(409,{error:'Delivery requires reconciliation',state:prior});
       }
       claimed = true;
       // Voice must never invoke AI or other inferred-intent actions.
-      const result = voice ? await (async () => {
+      const mode=effectiveVoiceMode(channel.secrets.voice_mode,VOICE_ENABLED);
+      const menu=(voice||selectionId) && (mode==='buttons'||mode==='list')
+        ? voiceMenu(channel.device.keyword_rules,mode,device,sender,INTERNAL_N8N_SECRET) : null;
+      const skip=(reason:string)=>({allowed:false as const,reason,deduplicated:false,reply_text:''});
+      let session:MenuSession|undefined;
+      const digit=mode==='numbered' && /^[0-9]$/.test(message)
+        ? await resolveMenuDigit(channel.device,sender,message) : undefined;
+      const result = voice || selectionId || digit!==undefined ? await (async () => {
+        if(digit===null)return skip('MENU_INVALID_OR_EXPIRED');
+        if(digit){
+          const auth=await consumeMessageQuota(device,sender,digit.trigger,deliveryKey(device,id),true,false,digit);
+          return {allowed:auth.allowed,reason:auth.reason||'BLOCKED',deduplicated:!!auth.deduplicated,reply_text:auth.matched_rule?.reply||''};
+        }
+        if (!channel.device.bot_active) return skip('BOT_INACTIVE');
+        if (selectionId) {
+          const selected=menu?.rows.find(r=>r.id===selectionId)?.rule;
+          if(!selected)return skip('MENU_SELECTION_INVALID');
+          const auth=await consumeMessageQuota(device,sender,selected.trigger,deliveryKey(device,id),true,false,selected);
+          return {allowed:auth.allowed,reason:auth.reason||'BLOCKED',deduplicated:!!auth.deduplicated,reply_text:auth.matched_rule?.reply||''};
+        }
+        if(mode==='numbered'){
+          const blocked=await menuAvailability(channel.device.id,sender);
+          if(blocked)return skip(blocked);
+          const origin=process.env.VOICE_MIC_ORIGIN;
+          const token=origin && channel.secrets.web_mic && channel.device.connection_status==='CONNECTED' &&
+            /^\+?[1-9]\d{6,14}$/.test(channel.device.phone_number||'') ? randomBytes(24).toString('hex') : undefined;
+          const numbered=numberedMenu(channel.device.keyword_rules,token?new URL('/speak/'+token,origin).href:undefined);
+          if(!numbered)return skip('MENU_NO_RULES');
+          session={deviceId:channel.device.id,rules:numbered.offered,token};
+          return {allowed:true,reason:'MENU',deduplicated:false,reply_text:numbered.body};
+        }
+        if(mode==='buttons'||mode==='list'){
+          if(!menu)return skip('MENU_NO_RULES');
+          const auth=await consumeMessageQuota(device,sender,'',deliveryKey(device,id),true,true);
+          return {allowed:auth.allowed,reason:auth.reason||'BLOCKED',deduplicated:!!auth.deduplicated,reply_text:menu.body};
+        }
+        if(mode==='off')return skip('VOICE_DISABLED');
+        if(!audioPath)return skip('VOICE_MEDIA_UNAVAILABLE');
         if (!VOICE_ENABLED) return {allowed:false as const,reason:'VOICE_DISABLED',deduplicated:false,reply_text:''};
         if (!channel.device.bot_active) return {allowed:false as const,reason:'BOT_INACTIVE',deduplicated:false,reply_text:''};
         const rules = channel.device.keyword_rules;
@@ -49,8 +90,10 @@ export async function processInbound(payload:InboundJobPayload) {
       }
       await prepareInboundSend(device,id,result.reply_text);
       state = 'SENDING';
-      const sent = await traced("gowa_send",()=>sendGowaTextMessage(getGowaContext(),device,sender,result.reply_text,deliveryKey(device,id)));
-      await transitionInboundDelivery(device,id,state,'SENT',gowaSendMessageId(sent),sender);
+      const sent = voice && menu
+        ? await traced('gowa_menu',()=>sendGowaMenu(getGowaContext(),device,sender,menu,deliveryKey(device,id)))
+        : await traced("gowa_send",()=>sendGowaTextMessage(getGowaContext(),device,sender,result.reply_text,deliveryKey(device,id)));
+      await transitionInboundDelivery(device,id,state,'SENT',gowaSendMessageId(sent),sender,undefined,session);
       return reply(200,{allowed:true,sent:true});
     } catch {
       if (claimed) await transitionInboundDelivery(device,id,state,'REVIEW',undefined,undefined,'DELIVERY_UNCONFIRMED').catch(() => {});

@@ -41,6 +41,12 @@ Meta Cloud API; operate only authorized accounts and verify provider compatibili
 environment, run `python3 scripts/repair-n8n-key.py` and follow the recovery guide.
 The n8n startup imports and publishes the managed workflow by content hash.
 
+### Voice notes without speech models
+
+With `VOICE_ENABLED=false`, active WhatsApp bots now send a free bilingual numbered menu from the first nine saved keywords. A valid digit selects the exact rule once within 10 minutes. Open **Bot configuration → WhatsApp voice notes** to enable optional Vosk, select experimental quick replies or lists, or ignore audio. An optional HTTPS browser mic lets customers dictate, edit and open WhatsApp. Browser recognition may use an online provider.
+
+See [Voice menu setup, privacy and acceptance](docs/voice-menu.md) before upgrading. Existing bots that should stay silent must choose **Ignore voice notes**.
+
 ### Optional voice commands
 
 Set `VOICE_ENABLED=true` and a unique `VOICE_INTERNAL_SECRET` (at least 32

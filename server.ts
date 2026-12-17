@@ -13,6 +13,7 @@ import { initDatabase } from './server/db';
 import { resolveGeoCurrencyContext } from './src/lib/geoCurrency';
 
 import { PORT, GOWA_BASE_URL, allowedOrigins, type RawBodyRequest } from './server/runtime';
+import { registerSpeak } from './server/controllers/speak';
 import { registerAuthRoutes } from './server/controllers/auth';
 import { registerTenantRoutes } from './server/controllers/tenant';
 import { registerDevicesRoutes } from './server/controllers/devices';
@@ -115,6 +116,7 @@ async function startServer() {
   // ============================================================================
 
 
+  registerSpeak(app);
   registerAuthRoutes(app);
   registerTenantRoutes(app, dbInfo);
   registerDevicesRoutes(app);

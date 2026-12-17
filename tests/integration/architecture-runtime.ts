@@ -22,7 +22,7 @@ const env={...process.env, NODE_ENV:'production',DATABASE_URL:database,DATABASE_
   JWT_SECRET:'fixture-jwt-not-production-123456789',DATA_ENCRYPTION_KEY:key,INTERNAL_N8N_SECRET:secret,
   ADMIN_BOOTSTRAP_PASSCODE:'fixture-admin-only', CORS_ALLOWED_ORIGINS:'https://fixture.invalid',
   WHATSAPP_WEBHOOK_SECRET:signing, GOWA_BASIC_AUTH:'fixture:fixture', GOWA_PRIVATE_HOST:'127.0.0.1',
-  GOWA_TLS_REQUIRED:'false',GOWA_TLS_PINS:'',VOICE_ENABLED:'false',GEMINI_API_KEY:'',
+  GOWA_TLS_REQUIRED:'false',GOWA_TLS_PINS:'',VOICE_ENABLED:'false',VOICE_MIC_ORIGIN:'https://voice.example.invalid',GEMINI_API_KEY:'',
   TENANT_RLS_ENABLED:'true',TENANT_RLS_AUTO_PROVISION:'true',INBOUND_QUEUE_ENABLED:'true',
   RELAYWA_SPLIT_DEPLOYMENT:'true',METRICS_TOKEN:'fixture-metrics-token', OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:''};
 const delay=(ms:number)=>new Promise(r=>setTimeout(r,ms));
@@ -35,6 +35,7 @@ const port=await listen(createServer((_req,res)=>res.end()));
 await new Promise<void>((resolve)=>listeners.pop()!.close(()=>resolve()));
 const origin='http://127.0.0.1:'+port;
 let sends=0;
+const menus:any[]=[],texts:string[]=[];
 const traceBatches:any[]=[];
 async function start(){
  api=spawn(process.execPath,['dist-server/server.mjs'],{env:{...env,PORT:String(port)},stdio:'inherit'});
@@ -49,8 +50,8 @@ const auth=(token:string)=>({authorization:'Bearer '+token});
 async function register(name:string){
  const r=await post('/api/auth/register',{name,email:name+'@example.invalid',password:'FixtureOnly!123'});assert.equal(r.status,201);return await r.json() as any;
 }
-function signed(messageId:string,phone='15550000002'){
- const event={event:'message',device_id:'architecture-a',payload:{id:messageId,chat_id:phone+'@s.whatsapp.net',from:phone+'@s.whatsapp.net',is_from_me:false,body:'PRCIE'}};
+function signed(messageId:string,phone='15550000002',fields:Record<string,unknown>={}){
+ const event={event:'message',device_id:'architecture-a',payload:{id:messageId,chat_id:phone+'@s.whatsapp.net',from:phone+'@s.whatsapp.net',is_from_me:false,body:'PRCIE',...fields}};
  const raw=JSON.stringify(event),ts=String(Math.floor(Date.now()/1000));
  return fetch(origin+'/api/webhooks/gowa/inbound',{method:'POST',headers:{'content-type':'application/json','x-webhook-timestamp':ts,
   'x-hub-signature-256':'sha256='+createHmac('sha256',signing).update(raw).digest('hex'),
@@ -59,9 +60,10 @@ function signed(messageId:string,phone='15550000002'){
 try{
  const existing=await pool.query("SELECT to_regclass('public.users') AS users");assert.equal(existing.rows[0].users,null,'Only a fresh database is allowed');
  const gw=await listen(createServer(async(req,res)=>{
-  assert.equal(req.url,'/send/message');assert.equal(req.headers['x-device-id'],'architecture-a');
+  assert.ok(['/send/message','/send/interactive'].includes(req.url!));assert.equal(req.headers['x-device-id'],'architecture-a');
   assert.match(String(req.headers.traceparent),/^00-[a-f0-9]{32}-[a-f0-9]{16}-01$/);
   let b='';for await(const c of req)b+=c;const body=JSON.parse(b);
+  if(req.url==='/send/interactive')menus.push(body);else texts.push(body.message);
   sends++;res.setHeader('content-type','application/json');
   res.end(JSON.stringify(body.phone==='15550000003'?{code:'SUCCESS',results:{}}:{code:'SUCCESS',results:{message_id:'fixture-send-'+sends}}));
  }));
@@ -128,6 +130,55 @@ try{
  assert.equal((await pool.query("SELECT count(*)::int AS n FROM message_logs WHERE status='SENT'")).rows[0].n,2);
  assert.equal((await pool.query('SELECT messages_used_this_cycle AS n FROM subscriptions WHERE user_id=$1',[a.user.id])).rows[0].n,3);
  assert.equal((await pool.query("SELECT count(*)::int AS n FROM inbound_jobs WHERE payload_enc<>''")).rows[0].n,0);
+ const mode=(voice_mode:string)=>fetch(origin+'/api/devices/'+aid+'/config',{method:'PATCH',headers:{...auth(a.token),'content-type':'application/json'},body:JSON.stringify({channel_credentials:{voice_mode}})});
+ assert.equal((await mode('vosk')).status,400);
+ assert.equal((await mode('buttons')).status,200);
+ const note={body:undefined,audio:{url:'https://example.invalid/private-audio'}};
+ assert.equal((await signed('menu-1',undefined,note)).status,202);
+ await poll(()=>state('menu-1'),x=>x==='SENT');
+ assert.equal(menus.length,1);
+ const btn=menus[0].buttons[0];assert.equal(btn.name,'quick_reply');
+ assert.equal(btn.params.display_text,'Price / कीमत');
+ const tap={selection:{kind:'interactive',selected_id:btn.params.id},body:'untrusted display text'};
+ await signed('menu-2',undefined,tap);
+ await poll(()=>state('menu-2'),x=>x==='SENT');
+ assert.equal(texts.at(-1),'Fixture price');
+ await signed('menu-2',undefined,tap);
+ await signed('menu-3','15550000009',tap);
+ await poll(()=>state('menu-3'),x=>x==='SKIPPED');
+ assert.equal((await mode('list')).status,200);
+ await signed('menu-4',undefined,{body:undefined,audio:'statics/media/ignored.ogg'});
+ await poll(()=>state('menu-4'),x=>x==='SENT');
+ const list=menus[1].buttons[0];assert.equal(list.name,'single_select');
+ await signed('menu-5',undefined,{body:undefined,selection:{kind:'list',selected_id:list.params.sections[0].rows[0].id}});
+ await poll(()=>state('menu-5'),x=>x==='SENT');assert.equal(texts.at(-1),'Fixture price');
+ assert.equal((await mode('off')).status,200);
+ await signed('menu-6',undefined,note);await poll(()=>state('menu-6'),x=>x==='SKIPPED');
+ assert.equal(sends,7);
+ assert.equal((await pool.query('SELECT messages_used_this_cycle AS n FROM subscriptions WHERE user_id=$1',[a.user.id])).rows[0].n,7);
+ await pool.query("UPDATE whatsapp_devices SET phone_number='+919999999999' WHERE id=$1",[aid]);
+ const setMenu=await fetch(origin+'/api/devices/'+aid+'/config',{method:'PATCH',headers:{...auth(a.token),'content-type':'application/json'},body:JSON.stringify({channel_credentials:{voice_mode:'numbered',web_mic:true}})});
+ assert.equal(setMenu.status,200);
+ await signed('numbered',undefined,note);await poll(()=>state('numbered'),x=>x==='SENT');
+ const prompt=texts.at(-1)!;
+ assert.match(prompt,/1\. price/);
+ const path=new URL(prompt.split('\n').at(-1)!).pathname;
+ const page=await fetch(origin+path+'?phone=123456789');
+ assert.equal(page.status,200);assert.match(page.headers.get('permissions-policy')||'',/microphone=\(self\)/);
+ const html=await page.text();assert.ok(html.includes('https://wa.me/919999999999?text='));assert.ok(!html.includes('123456789'));
+ assert.equal((await pool.query('SELECT messages_used_this_cycle AS n FROM subscriptions WHERE user_id=$1',[a.user.id])).rows[0].n,7);
+ await stop();await start();
+ await signed('invalid-digit',undefined,{body:'9'});await poll(()=>state('invalid-digit'),x=>x==='SKIPPED');
+ await signed('valid-digit',undefined,{body:'1'});await poll(()=>state('valid-digit'),x=>x==='SENT');
+ assert.equal(texts.at(-1),'Fixture price');
+ assert.equal((await fetch(origin+path)).status,410);
+ await signed('used-digit',undefined,{body:'1'});await poll(()=>state('used-digit'),x=>x==='SKIPPED');
+ await pool.query("UPDATE voice_menus SET used=false, expires_at=now()-interval '1 minute'");
+ await signed('expired-digit',undefined,{body:'1'});await poll(()=>state('expired-digit'),x=>x==='SKIPPED');
+ assert.equal(sends,9);
+ assert.equal((await pool.query('SELECT messages_used_this_cycle AS n FROM subscriptions WHERE user_id=$1',[a.user.id])).rows[0].n,8);
+ console.log('Numbered fallback passed: free prompt, exact choice, expiry, restart, single use and scoped mic destination.');
+ console.log('Voice menu PASS: buttons, list, cross-sender rejection, duplicate tap, quota, disabled mode, no media fetch.');
  console.log('ARCHITECTURE PASS: real PostgreSQL tenant RLS, composite FK, HTTP isolation, durable queue, duplicate/restart/uncertain send, authenticated metrics and propagated trace.');
 }finally{
  await stop();

@@ -1,3 +1,4 @@
+import { selectionFormat } from '../services/voiceMenu';
 import express from 'express';
 import { processInbound } from '../services/inbound';
 import { INBOUND_QUEUE_ENABLED } from '../services/queueWorker';
@@ -31,7 +32,7 @@ export function registerMessagingRoutes(app: express.Express) {
   app.post('/api/webhooks/gowa/inbound', async (req: RawBodyRequest, res) => {
     if (!GOWA_WEBHOOK_SECRET || !N8N_INBOUND_URL) return res.status(503).json({error:'Inbound integration unavailable'});
     if (!verifyGowaWebhook(req.rawBody, req.headers, GOWA_WEBHOOK_SECRET)) return res.status(401).json({error:'Invalid GOWA signature'});
-    const event = normalizeGowaWebhook(req.body);
+    const event = normalizeGowaWebhook(req.body,true);
     if (event.kind === 'ignored') return res.json({ignored:true});
     if (event.kind !== 'message') return res.status(400).json({error:'Invalid GOWA message'});
     try {
@@ -48,12 +49,18 @@ export function registerMessagingRoutes(app: express.Express) {
     const message = String(req.body?.message_text || '').trim();
     const id = String(req.body?.message_id || '').trim();
     const audioPath = req.body?.audio_path;
+    const audioOnly=req.body?.audio_only===true;
+    const selectionId=req.body?.selection_id;
+    if ((req.body?.audio_only!==undefined && !audioOnly) ||
+        (selectionId!==undefined && (typeof selectionId!=='string'||!selectionFormat.test(selectionId))) ||
+        [!!message,audioOnly,audioPath!==undefined,selectionId!==undefined].filter(Boolean).length!==1)
+      return res.status(400).json({error:'Invalid message variant'});
     const voice = audioPath !== undefined;
     if (voice && (message || !validAudioPath(audioPath))) return res.status(400).json({error:'Invalid voice message'});
-    if (!device || device.length > 100 || !/^(?:\+?\d{5,15}|\d{5,20}@lid)$/.test(sender) || (!voice && !message) || message.length > 1000 || !id || id.length > 200) return res.status(400).json({error:'Invalid inbound message'});
+    if (!device || device.length > 100 || !/^(?:\+?\d{5,15}|\d{5,20}@lid)$/.test(sender) || message.length > 1000 || !id || id.length > 200) return res.status(400).json({error:'Invalid inbound message'});
     if (!GOWA_BASE_URL) return res.status(503).json({error:'GOWA unavailable'});
 
-    const payload={device,id,sender,message,...(voice?{audioPath}:{}),currency:resolveRequestCurrency(req),traceparent:currentTraceparent()};
+    const payload={device,id,sender,message,...(voice?{audioPath}:{}),...(audioOnly?{audioOnly}:{}),...(selectionId?{selectionId}:{}),currency:resolveRequestCurrency(req),traceparent:currentTraceparent()};
     if(!INBOUND_QUEUE_ENABLED){
       const result=await processInbound(payload);
       return res.status(result.status).json(result.body);

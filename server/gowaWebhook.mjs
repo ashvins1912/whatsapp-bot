@@ -22,7 +22,7 @@ export function verifyGowaWebhook(raw, headers, secret, now = Date.now()) {
 }
 
 // Only verified one-to-one text or OGG voice messages with a confirmed phone or direct LID JID are eligible.
-export function normalizeGowaWebhook(event) {
+export function normalizeGowaWebhook(event, allowAudioMetadata = false) {
   if (!event || typeof event !== 'object' || typeof event.event !== 'string') return { kind: 'invalid' };
   if (event.event !== 'message') return { kind: 'ignored' };
   const p = event.payload;
@@ -38,14 +38,26 @@ export function normalizeGowaWebhook(event) {
   if (sender && (direct.test(p.chat_id) || (lid.test(p.chat_id) && p.from_lid===p.chat_id))) recipient=sender[1];
   else if (lid.test(p.from) && p.chat_id===p.from) recipient=p.from;
   else return { kind: 'ignored' };
-  const text = typeof p.body === 'string' ? p.body.trim() : '';
-  if (!text && !p.audio) return { kind: 'ignored' };
-  if (!text && !validAudioPath(p.audio)) return { kind: 'invalid' };
+  let choice=p.selection?.selected_id;
+  if (p.selection===undefined && p.interactive_reply!==undefined) {
+    const r=p.interactive_reply;
+    if (r?.kind==='native_flow' && typeof r.response_json==='string' && r.response_json.length<=4096) {
+      try { choice=JSON.parse(r.response_json)?.id; } catch { return {kind:'ignored'}; }
+    } else if (['button','template_button','list'].includes(r?.kind)) choice=r.id;
+    if (typeof choice!=='string' || !/^rw1_[A-Za-z0-9_-]{24}$/.test(choice) || p.audio!==undefined) return {kind:'ignored'};
+  }
+  if (p.selection !== undefined && (!['interactive','list','buttons','template'].includes(p.selection?.kind)
+      || typeof choice!=='string' || !/^rw1_[A-Za-z0-9_-]{24}$/.test(choice) || p.audio!==undefined)) return {kind:'ignored'};
+  // GOWA can emit URL metadata instead of downloading media. Discard the URL here.
+  const audioOnly=allowAudioMetadata && p.audio && typeof p.audio==='object' && typeof p.audio.url==='string' && !!p.audio.url;
+  const text = !choice && !p.audio && typeof p.body === 'string' ? p.body.trim() : '';
+  if (!choice && !text && !p.audio) return { kind: 'ignored' };
+  if (!choice && !text && !audioOnly && !validAudioPath(p.audio)) return { kind: 'invalid' };
   if (typeof event.device_id !== 'string' || !event.device_id.trim() || event.device_id.length > 100
     || event.device_id !== event.device_id.trim() || typeof p.id !== 'string' || !p.id.trim()
     || p.id !== p.id.trim() || p.id.length > 200 || text.length > 1000) return { kind: 'invalid' };
   return { kind: 'message', body: {
-    gowa_device_id: event.device_id, sender_phone: recipient, message_id: p.id, ...(text ? {message_text: text} : {audio_path: p.audio})
+    gowa_device_id: event.device_id, sender_phone: recipient, message_id: p.id, ...(choice ? {selection_id:choice} : text ? {message_text:text} : audioOnly ? {audio_only:true} : {audio_path:p.audio})
   }};
 }
 

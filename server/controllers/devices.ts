@@ -1,3 +1,5 @@
+import { isVoiceMode } from '../../src/lib/channelMeta';
+import { VOICE_ENABLED } from '../runtime';
 import { executeChannelReply } from '../services/replies';
 import 'dotenv/config';
 import fs from 'node:fs';
@@ -342,6 +344,12 @@ export function registerDevicesRoutes(app: express.Express) {
           ? (req.body.channel_credentials as Record<string, unknown>)
           : undefined;
 
+      if(rawCreds?.voice_mode!==undefined && (device.channel_type!=='WHATSAPP_GOWA' || !isVoiceMode(rawCreds.voice_mode))) {
+        return res.status(400).json({error:'Invalid WhatsApp voice mode'});
+      }
+      if(rawCreds?.voice_mode==='vosk' && !VOICE_ENABLED) {
+        return res.status(400).json({error:'Enable the optional voice service before selecting Vosk.'});
+      }
       const channelCredentials: Partial<ChannelCredentialsConfig> | undefined = rawCreds
         ? {
             telegram_bot_token:
@@ -384,6 +392,8 @@ export function registerDevicesRoutes(app: express.Express) {
             response_language: isValidBotResponseLanguage(rawCreds.response_language)
               ? rawCreds.response_language
               : undefined,
+            web_mic:device.channel_type==='WHATSAPP_GOWA' && typeof rawCreds.web_mic==='boolean'?rawCreds.web_mic:undefined,
+            voice_mode:isVoiceMode(rawCreds.voice_mode)?rawCreds.voice_mode:undefined,
             interactive_buttons:
               typeof rawCreds.interactive_buttons === 'boolean' ? rawCreds.interactive_buttons : undefined,
           }
