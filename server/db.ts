@@ -3245,9 +3245,9 @@ export async function recordOutboundFollowupDispatch(params: {
 }
 
 
-export async function claimInboundDelivery(device: string, id: string): Promise<string> {
+export async function claimInboundDelivery(device: string, id: string, sender: string, message: string): Promise<string> {
   if (!pgPool) throw new Error('Durable delivery requires PostgreSQL');
-  const inserted = await pgPool.query("INSERT INTO inbound_delivery(device_id,message_id,state) VALUES($1,$2,'PROCESSING') ON CONFLICT DO NOTHING RETURNING state", [device,id]);
+  const inserted = await pgPool.query("INSERT INTO inbound_delivery(device_id,message_id,state,payload_enc) VALUES($1,$2,'PROCESSING',$3) ON CONFLICT DO NOTHING RETURNING state", [device,id,encryptField(JSON.stringify({sender,message}),fieldKey)]);
   if (inserted.rowCount) return 'CLAIMED';
   const existing = await pgPool.query("SELECT state FROM inbound_delivery WHERE device_id=$1 AND message_id=$2", [device,id]);
   return existing.rows[0]?.state || 'REVIEW';
@@ -3256,4 +3256,15 @@ export async function transitionInboundDelivery(device: string,id: string,from: 
   if (!pgPool) throw new Error('Durable delivery requires PostgreSQL');
   const result = await pgPool.query('UPDATE inbound_delivery SET state=$4,updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state=$3',[device,id,from,to]);
   if (result.rowCount !== 1) throw new Error('Delivery state conflict');
+}
+
+export async function prepareInboundSend(device:string,id:string,reply:string):Promise<void> {
+ if (!pgPool) throw new Error('PostgreSQL required');
+ const result=await pgPool.query("UPDATE inbound_delivery SET state='SENDING',reply_enc=$3,updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state='PROCESSING'",[device,id,encryptField(reply,fieldKey)]);
+ if(result.rowCount!==1) throw new Error('Delivery state conflict');
+}
+export async function listUnresolvedInboundDeliveries() {
+ if (!pgPool) throw new Error('PostgreSQL required');
+ const result=await pgPool.query("SELECT device_id,message_id,state,updated_at FROM inbound_delivery WHERE state='REVIEW' OR (state IN ('PROCESSING','SENDING') AND updated_at < NOW()-INTERVAL '10 minutes') ORDER BY updated_at LIMIT 200");
+ return result.rows;
 }

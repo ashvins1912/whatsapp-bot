@@ -1,2 +1,4 @@
 # Delivery ledger
 PostgreSQL is required for inbound processing. The unique device/message key claims each event before quota consumption. SENDING is persisted before calling GOWA; SENT is recorded only after its successful response. Uncertain outcomes return 409 on replay rather than silently resend. Operators must reconcile PROCESSING, SENDING and REVIEW against provider evidence. This is a durable deduplication ledger, not a transactional outbox: payload persistence, atomic quota/reply creation, reconciliation UI and safe retry remain open. Do not reset states blindly.
+
+Encrypted inbound and reply payloads are now persisted for fresh databases. GET /api/admin/delivery-review exposes unresolved metadata only to authenticated admins. No automatic replay or operator state mutation is enabled; provider reconciliation remains required. Existing databases with the earlier ledger schema require an explicit schema update before using this revision.

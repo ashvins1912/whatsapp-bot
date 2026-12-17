@@ -188,6 +188,8 @@ CREATE INDEX IF NOT EXISTS idx_customer_followups_user_created
 CREATE TABLE IF NOT EXISTS inbound_delivery (
  device_id TEXT NOT NULL, message_id TEXT NOT NULL,
  state TEXT NOT NULL CHECK (state IN ('PROCESSING','SENDING','SENT','SKIPPED','REVIEW')),
+ payload_enc TEXT NOT NULL DEFAULT '',
+ reply_enc TEXT NOT NULL DEFAULT '',
  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
  PRIMARY KEY(device_id,message_id)
 );

@@ -1,4 +1,4 @@
-import { claimInboundDelivery, transitionInboundDelivery } from './server/db';
+import { claimInboundDelivery, transitionInboundDelivery, prepareInboundSend, listUnresolvedInboundDeliveries } from './server/db';
 import 'dotenv/config';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
@@ -3372,6 +3372,11 @@ async function startServer() {
   // Internal n8n Enforcement Endpoint (Protected by x-internal-secret)
   // ============================================================================
 
+  app.get('/api/admin/delivery-review', authMiddleware, adminMiddleware, async (_req, res) => {
+    try { return res.json({deliveries:await listUnresolvedInboundDeliveries()}); }
+    catch { return res.status(503).json({error:'Delivery review unavailable'}); }
+  });
+
   app.post('/api/internal/n8n/process-and-send', internalSecretMiddleware, async (req, res) => {
     const device = String(req.body?.gowa_device_id || '').trim();
     const sender = String(req.body?.sender_phone || '').trim();
@@ -3382,7 +3387,7 @@ async function startServer() {
     let state = 'PROCESSING';
     let claimed = false;
     try {
-      const prior = await claimInboundDelivery(device,id);
+      const prior = await claimInboundDelivery(device,id,sender,message);
       if (prior !== 'CLAIMED') {
         if (prior === 'SENT' || prior === 'SKIPPED') return res.json({deduplicated:true,sent:prior === 'SENT'});
         return res.status(409).json({error:'Delivery requires reconciliation',state:prior});
@@ -3397,7 +3402,7 @@ async function startServer() {
         await transitionInboundDelivery(device,id,state,'SKIPPED');
         return res.json({allowed:result.allowed,sent:false});
       }
-      await transitionInboundDelivery(device,id,state,'SENDING');
+      await prepareInboundSend(device,id,result.reply_text);
       state = 'SENDING';
       await sendGowaTextMessage(getGowaContext(),device,sender,result.reply_text);
       await transitionInboundDelivery(device,id,state,'SENT');
