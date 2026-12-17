@@ -8,6 +8,7 @@ import QRCode from 'qrcode';
 import { GoogleGenAI } from '@google/genai';
 import {
   cancelPlanRequest,
+  claimIdempotencyKey,
   configureFieldEncryptionKey,
   consumeMessageQuota,
   countUserDevices,
@@ -136,6 +137,15 @@ import {
   sanitizePaymentProfile,
   type PaymentModeKey,
 } from './src/lib/commerceFollowup';
+import {
+  OWNER_COMMAND_LABELS,
+  formatAmountWithCurrency,
+  isGroupJid,
+  jidToDigits,
+  ownerCommandErrorText,
+  ownerCommandHelpText,
+  parseOwnerCommand,
+} from './src/lib/ownerCommands';
 
 const PORT = Number(process.env.PORT || 3000);
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
@@ -3418,6 +3428,133 @@ async function startServer() {
     } catch (err) {
       console.error('Internal n8n authorize error:', err);
       return res.status(500).json({ error: 'Internal quota check failed' });
+    }
+  });
+
+  // ============================================================================
+  // Owner Commands (messages the business owner sends from their own linked number)
+  //   Self-chat:      "pay 98765 43210 ₹500 #ORD12"  → payment request to that number
+  //   Customer chat:  "/remind"                      → reminder to that chat's customer
+  // n8n forwards every is_from_me message here; anything that is not a command is ignored.
+  // ============================================================================
+
+  app.post('/api/internal/n8n/owner-command', internalSecretMiddleware, async (req, res) => {
+    const gowaDeviceId = String(req.body?.gowa_device_id || '').trim().slice(0, 100);
+    const chatJid = String(req.body?.chat_jid || '').trim().slice(0, 200);
+    const senderJid = String(req.body?.sender_jid || '').trim().slice(0, 200);
+    const messageText = String(req.body?.message_text || '').trim().slice(0, 1000);
+    const messageId = String(
+      req.headers['x-idempotency-key'] || req.body?.message_id || ''
+    ).trim();
+
+    if (!gowaDeviceId || !chatJid) {
+      return res.status(400).json({ error: 'gowa_device_id and chat_jid are required' });
+    }
+    if (!messageText || isGroupJid(chatJid)) {
+      return res.json({ handled: false, reason: 'IGNORED' });
+    }
+
+    try {
+      const found = await findChannelWithSecretsBySlug(gowaDeviceId);
+      if (!found || found.device.channel_type !== 'WHATSAPP_GOWA') {
+        return res.status(404).json({ error: 'WhatsApp channel not found' });
+      }
+      const device = found.device;
+      const chatDigits = jidToDigits(chatJid);
+      const ownerDigits =
+        jidToDigits(String(req.body?.owner_jid || '')) || String(device.phone_number || '').replace(/\D/g, '');
+      const isSelfChat =
+        (Boolean(ownerDigits) && chatDigits === ownerDigits) ||
+        (Boolean(senderJid) && jidToDigits(senderJid) === chatDigits);
+
+      // A customer chat must be addressed by phone number to send to it.
+      if (!isSelfChat && (!/@s\.whatsapp\.net/i.test(chatJid) || !chatDigits)) {
+        return res.json({ handled: false, reason: 'UNSUPPORTED_CHAT' });
+      }
+
+      const parsed = parseOwnerCommand(messageText, {
+        chat: isSelfChat ? 'self' : 'customer',
+        ownerDigits,
+        chatDigits,
+      });
+      if (parsed.kind === 'not_command') {
+        return res.json({ handled: false, reason: 'NOT_A_COMMAND' });
+      }
+
+      if (messageId && !(await claimIdempotencyKey(`owner-cmd:${gowaDeviceId}:${messageId}`, gowaDeviceId))) {
+        return res.json({ handled: true, deduplicated: true });
+      }
+
+      // Confirmations always go to the owner's "Message yourself" chat, never to the customer.
+      const confirmTo = isSelfChat ? ownerDigits || chatDigits : ownerDigits;
+      const confirm = async (text: string) => {
+        if (!confirmTo || !GOWA_BASE_URL) return false;
+        try {
+          await sendGowaTextMessage(getGowaContext(), gowaDeviceId, confirmTo, text);
+          return true;
+        } catch (err) {
+          console.error('Owner command confirmation failed:', err);
+          return false;
+        }
+      };
+
+      if (parsed.kind === 'error') {
+        await confirm(ownerCommandErrorText(parsed.keyword, parsed.error));
+        return res.json({ handled: true, sent: false, error: parsed.error });
+      }
+
+      const command = parsed.command;
+      if (command.action === 'HELP') {
+        await confirm(ownerCommandHelpText());
+        return res.json({ handled: true, action: 'HELP' });
+      }
+
+      const userId = device.user_id;
+      const profile = await getPaymentProfile(userId);
+      const task = await createCustomerFollowup(userId, {
+        device_id: device.id,
+        trigger_type: command.action,
+        customer_name: '',
+        customer_contact: command.target_phone,
+        order_id: command.order_id,
+        product_name: command.note,
+        amount_display: formatAmountWithCurrency(command.amount_display, profile.default_currency),
+        status: 'SCHEDULED',
+      });
+
+      const label = OWNER_COMMAND_LABELS[command.action];
+      try {
+        const sent = await dispatchFollowupTaskMessage({ userId, taskId: task.id });
+        if (sent.dispatched) {
+          await confirm(`✅ ${label} sent to +${command.target_phone}\n\n${sent.rendered_message}`);
+        } else {
+          await confirm(
+            `⚠️ ${label} for +${command.target_phone} was saved but WhatsApp did not deliver it. Check the device connection, then resend from Orders & Payments.`
+          );
+        }
+        return res.json({
+          handled: true,
+          action: command.action,
+          target_phone: command.target_phone,
+          task_id: task.id,
+          sent: sent.dispatched,
+          remaining_quota: sent.remaining_quota,
+        });
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : '';
+        if (reason === 'QUOTA_EXCEEDED' || reason === 'SUBSCRIPTION_INACTIVE') {
+          await confirm(
+            reason === 'QUOTA_EXCEEDED'
+              ? `⚠️ ${label} not sent: your monthly message limit is used up. Upgrade your plan to send more.`
+              : `⚠️ ${label} not sent: your plan is not active.`
+          );
+          return res.json({ handled: true, sent: false, error: reason, task_id: task.id });
+        }
+        throw err;
+      }
+    } catch (err) {
+      console.error('Owner command error:', err);
+      return res.status(500).json({ error: 'Owner command failed' });
     }
   });
 

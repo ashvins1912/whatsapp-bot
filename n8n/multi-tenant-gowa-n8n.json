@@ -55,6 +55,78 @@
     },
     {
       "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "owner-is-from-me",
+              "leftValue": "={{ $json.body.is_from_me ?? false }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "owner-no-groups",
+              "leftValue": "={{ ($json.body.chat_id || $json.body.from || '') }}",
+              "rightValue": "@g.us",
+              "operator": {
+                "type": "string",
+                "operation": "notContains"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "owner-message-filter",
+      "name": "Owner Message Filter",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [460, 520]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BACKEND_URL }}/api/internal/n8n/owner-command",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-internal-secret",
+              "value": "={{ $env.INTERNAL_N8N_SECRET }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ gowa_device_id: $json.headers['x-device-id'] || $json.body.device_id, chat_jid: $json.body.chat_id || $json.body.from || '', sender_jid: $json.body.sender_id || '', message_id: $json.body.message?.id || $json.body.message_id || '', message_text: $json.body.message?.text || $json.body.message_text || '' }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "owner-command",
+      "name": "Owner Command (Send to Customer)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 520]
+    },
+    {
+      "parameters": {
         "method": "POST",
         "url": "={{ $env.BACKEND_URL }}/api/internal/n8n/authorize-and-reply",
         "sendHeaders": true,
@@ -132,12 +204,19 @@
           "values": [
             {
               "conditions": {
-                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
                 "conditions": [
                   {
                     "leftValue": "={{ $json.route }}",
                     "rightValue": "keyword",
-                    "operator": { "type": "string", "operation": "equals" }
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
                   }
                 ],
                 "combinator": "and"
@@ -147,12 +226,19 @@
             },
             {
               "conditions": {
-                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
                 "conditions": [
                   {
                     "leftValue": "={{ $json.route }}",
                     "rightValue": "ai",
-                    "operator": { "type": "string", "operation": "equals" }
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
                   }
                 ],
                 "combinator": "and"
@@ -268,6 +354,11 @@
             "node": "Loop & Group Filter",
             "type": "main",
             "index": 0
+          },
+          {
+            "node": "Owner Message Filter",
+            "type": "main",
+            "index": 0
           }
         ]
       ]
@@ -350,6 +441,17 @@
         [
           {
             "node": "Send Reply via Tenant Device",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Owner Message Filter": {
+      "main": [
+        [
+          {
+            "node": "Owner Command (Send to Customer)",
             "type": "main",
             "index": 0
           }

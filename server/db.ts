@@ -3244,3 +3244,28 @@ export async function recordOutboundFollowupDispatch(params: {
   }
 }
 
+
+/**
+ * Claim a one-time key (e.g. an owner-command WhatsApp message id) so webhook retries
+ * never send the same customer message twice. Returns false when already claimed.
+ */
+export async function claimIdempotencyKey(key: string, gowaDeviceId: string): Promise<boolean> {
+  const cleanKey = key.trim().slice(0, 128);
+  if (!cleanKey) return true;
+  if (pgPool) {
+    const res = await pgPool.query(
+      `INSERT INTO webhook_idempotency (idempotency_key, gowa_device_id, response_json)
+       VALUES ($1, $2, '{}'::jsonb)
+       ON CONFLICT (idempotency_key) DO NOTHING`,
+      [cleanKey, gowaDeviceId]
+    );
+    return (res.rowCount || 0) > 0;
+  }
+  const res = sqliteDb!
+    .prepare(
+      `INSERT OR IGNORE INTO webhook_idempotency (idempotency_key, gowa_device_id, response_json, created_at)
+       VALUES (?, ?, '{}', ?)`
+    )
+    .run(cleanKey, gowaDeviceId, new Date().toISOString());
+  return Number(res.changes) > 0;
+}
