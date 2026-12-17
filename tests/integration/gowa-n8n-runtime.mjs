@@ -63,3 +63,18 @@ assert.deepEqual(await (await signed(hindi)).json(),{sent:true,deduplicated:fals
 assert.deepEqual(await (await signed(hindi)).json(),{sent:true,deduplicated:true});
 assert.deepEqual(await (await fetch('http://mock-gowa:3000/counts')).json(),{requests:7,accepted:6,keyword:2,fallback:1,lid:1,voiceHi:1,voiceMixed:1});
 console.log('Runtime contract passed: signed ingress, real n8n execution, real English/Hindi OGG recognition, replay, unauthorized, loop/group, false provider acknowledgement.');
+
+// Speech service is available, but the saved device override bypasses it.
+const keyboard=voice('keyboard-1','missing');
+keyboard.device_id='fixture-keyboard';
+assert.deepEqual(await (await signed(keyboard)).json(),{sent:true,deduplicated:false});
+assert.deepEqual(await (await signed(keyboard)).json(),{sent:true,deduplicated:true});
+const urlOnly=voice('keyboard-2','unused');
+urlOnly.device_id='fixture-keyboard';
+urlOnly.payload.audio={url:'https://example.invalid/private-note'};
+assert.deepEqual(await (await signed(urlOnly)).json(),{sent:true,deduplicated:false});
+const typed=payload('keyboard-3','15550000002','PRICIGN');
+typed.device_id='fixture-keyboard';
+assert.deepEqual(await (await signed(typed)).json(),{sent:true,deduplicated:false});
+assert.deepEqual(await (await fetch('http://mock-gowa:3000/counts')).json(),{requests:10,accepted:9,keyword:3,fallback:3,lid:1,voiceHi:1,voiceMixed:1});
+console.log('Keyboard guidance passed through real n8n: missing media, URL-only audio, duplicate and fuzzy text reply.');

@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 import type { KeywordRule } from '../../src/lib/quotaRules';
+import { keywordChatLink } from '../../src/lib/whatsappLinks';
 import type { VoiceMode } from '../../src/lib/channelMeta';
 
 export function effectiveVoiceMode(mode: VoiceMode | undefined, enabled: boolean) {
@@ -38,4 +39,22 @@ export function numberedMenu(rules:KeywordRule[],link?:string) {
     'कृपया 10 मिनट के अंदर विकल्प का नंबर भेजें।',...lines,
     ...(link?['Speak or type / बोलें या लिखें',link]:[])].join('\n');
   return {body,offered};
+}
+
+/** No model, browser route, media fetch or numbered-choice session is needed. */
+export function keyboardGuidance(rules: KeywordRule[], businessPhone?: string) {
+  const offered = rules.filter(r => r.trigger.trim() && r.reply.trim()).slice(0, 9);
+  if (!offered.length) return null;
+  const lines = offered.map((r, i) => {
+    const keyword = r.trigger.replace(/[\r\n\t]+/g, ' ').trim();
+    const link = i < 3 ? keywordChatLink(businessPhone, r.trigger) : null;
+    return '• ' + keyword + (link ? '\n' + link : '');
+  });
+  return [
+    '🎙️ Thanks for your voice note!',
+    'Tap the message field, then the 🎤 microphone on your phone keyboard. Speak, check the text and tap Send.',
+    'कृपया मैसेज बॉक्स खोलें, कीबोर्ड का 🎤 माइक्रोफ़ोन दबाएँ, बोलें और टेक्स्ट भेजें।',
+    'Or type a keyword below (or tap a link and send the pre-filled text):',
+    ...lines,
+  ].join('\n');
 }

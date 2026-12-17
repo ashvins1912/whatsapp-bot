@@ -43,7 +43,9 @@ The n8n startup imports and publishes the managed workflow by content hash.
 
 ### Voice notes without speech models
 
-With `VOICE_ENABLED=false`, active WhatsApp bots now send a free bilingual numbered menu from the first nine saved keywords. A valid digit selects the exact rule once within 10 minutes. Open **Bot configuration → WhatsApp voice notes** to enable optional Vosk, select experimental quick replies or lists, or ignore audio. An optional HTTPS browser mic lets customers dictate, edit and open WhatsApp. Browser recognition may use an online provider.
+With `VOICE_ENABLED=false`, active WhatsApp bots now send a free bilingual numbered menu from the first nine saved keywords. A valid digit selects the exact rule once within 10 minutes. Open **Bot configuration → WhatsApp voice notes** to enable optional Vosk, choose keyboard microphone guidance (no server speech model or extra menu session), select experimental quick replies or lists, or ignore audio. An optional HTTPS browser mic lets customers dictate, edit and open WhatsApp. Browser recognition may use an online provider.
+
+For a simpler option, choose **Keyboard microphone guidance** with Vosk disabled. Customers dictate into their phone keyboard or send a saved keyword via a pre-filled WhatsApp link. The existing n8n workflow handles audio metadata without a new node. Guidance consumes one normal reply quota; numbered prompts remain free. In **Share keyword links and QR codes**, copy a saved keyword link or generate/download its QR locally. No public mic page or external transcription credentials are required.
 
 See [Voice menu setup, privacy and acceptance](docs/voice-menu.md) before upgrading. Existing bots that should stay silent must choose **Ignore voice notes**.
 
