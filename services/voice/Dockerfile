@@ -10,10 +10,10 @@ RUN mkdir /models && cd /models && \
         "https://alphacephei.com/vosk/models/${model}.zip" -o /tmp/model.zip && \
       unzip -q /tmp/model.zip && rm /tmp/model.zip || exit 1; \
     done
-RUN useradd --system --uid 10001 --no-create-home voice
+RUN groupadd --gid 10001 relaywa-voice && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin relaywa-voice
 WORKDIR /app
 COPY services/voice/recognizer.py /app/recognizer.py
-USER 10001
+USER 10001:10001
 EXPOSE 8090
 HEALTHCHECK --interval=30s --timeout=3s --start-period=60s CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2)"]
 CMD ["python", "/app/recognizer.py"]
