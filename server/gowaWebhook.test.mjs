@@ -130,3 +130,10 @@ test('deployment config keeps ingress, workflow route, v10.5 and shared signing 
   assert.ok(read('services/gowa/Dockerfile').includes(':v10.5.0'));
   assert.ok(read('server.ts').includes("app.post('"+GOWA_INGRESS_PATH+"'"));
 });
+
+test('CI registry isolation sets runner-dependent paths within a step',()=>{
+  const ci=read('.github/workflows/render-build.yml');
+  assert.ok(!ci.includes('DOCKER_CONFIG: ${{ runner.temp }}'));
+  assert.ok(ci.includes('DOCKER_CONFIG="$RUNNER_TEMP/relaywa-docker"'));
+  assert.ok(ci.includes('>> "$GITHUB_ENV"'));
+});
