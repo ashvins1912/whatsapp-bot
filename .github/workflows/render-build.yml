@@ -62,12 +62,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build versioned offline voice models
-        run: docker build -t relaywa-voice-ci -f services/voice/Dockerfile .
+        run: docker build --progress=plain -t relaywa-voice-ci -f services/voice/Dockerfile .
       - name: Real FFmpeg and recognizer unit checks with networking disabled
         run: docker run --rm --network none --mount "type=bind,src=$PWD/services/voice/test_recognizer.py,dst=/app/test_recognizer.py,readonly" relaywa-voice-ci python -m unittest -v
       - name: Load both Vosk models, validate grammar recognition and reject silence
         run: |
           docker run --rm --network none relaywa-voice-ci python -c 'from recognizer import *; models,factory=load_models("/models"); phrases={"en":["help"],"hi":["मदद"]}; results=[]; pcm=bytes(32000); exec("for lang,words in phrases.items():\n assert models[lang].vosk_model_find_word(words[0]) >= 0, lang\n result=recognize_pcm(pcm,lang,words,models[lang],factory)\n assert result[\"unknown\"] or result[\"confidence\"] < .85, result\n results.append(lang)"); print("Offline real-model silence and grammar checks passed:",results)'
+      - name: Generate offline synthetic Hindi and Indian English speech fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
+          bash scripts/generate-voice-fixtures.sh "$RUNNER_TEMP/relaywa-speech"
+      - name: Real Vosk positive synthetic speech and wrong-reply negative control
+        run: |
+          docker run --rm --network none --mount "type=bind,src=$PWD/services/voice/test_real_speech.py,dst=/app/test_real_speech.py,readonly" --mount "type=bind,src=$RUNNER_TEMP/relaywa-speech,dst=/fixtures,readonly" relaywa-voice-ci python /app/test_real_speech.py /fixtures
       - name: Authenticated sidecar readiness and HTTP error contract
         run: |
           set -euo pipefail

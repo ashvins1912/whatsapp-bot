@@ -8,6 +8,7 @@ RUN mkdir /models && cd /models && \
     for model in vosk-model-small-en-in-0.4 vosk-model-small-hi-0.22; do \
       curl --fail --location --retry 3 --connect-timeout 15 --max-time 180 \
         "https://alphacephei.com/vosk/models/${model}.zip" -o /tmp/model.zip && \
+      printf "MODEL_ARCHIVE %s " "$model" && sha256sum /tmp/model.zip && \
       unzip -q /tmp/model.zip && rm /tmp/model.zip || exit 1; \
     done
 RUN groupadd --gid 10001 relaywa-voice && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin relaywa-voice
