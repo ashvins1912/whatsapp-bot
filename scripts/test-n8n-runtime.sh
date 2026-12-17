@@ -105,7 +105,7 @@ wait_n8n() {
 }
 start_n8n "$n8n_key" strict
 wait_n8n
-# Read-only real GOWA startup/API check. No pairing, real account or send is attempted.
+# Real GOWA startup/API check with a disposable, unpaired slot. No pairing, real account or send is attempted.
 docker run -d --name "$provider" --network "$net" --network-alias real-gowa \
   -e APP_BASIC_AUTH=fixture:fixture -e WHATSAPP_WEBHOOK=http://relaywa:3000/api/webhooks/gowa/inbound \
   -e WHATSAPP_WEBHOOK_SECRET=fixture-gowa-signing-secret-no-production \
@@ -115,6 +115,23 @@ for i in $(seq 1 45); do
   sleep 2
 done
 docker exec "$api" node -e "const u='http://real-gowa:3000';(async()=>{let h=await fetch(u+'/health');if(!h.ok)throw Error('GOWA health');let r=await fetch(u+'/devices');if(r.status!==401)throw Error('GOWA basic auth not enforced');r=await fetch(u+'/devices',{headers:{Authorization:'Basic '+Buffer.from('fixture:fixture').toString('base64')}});if(!r.ok)throw Error('GOWA authenticated devices');const d=await r.json();if(d.code!=='SUCCESS'||!Array.isArray(d.results?.data))throw Error('GOWA device response contract')})().catch(e=>{console.error(e.message);process.exit(1)})"
+# Validate the exact pinned device discovery contract used to avoid duplicate POST.
+docker exec -i "$api" node --input-type=module - <<'JS'
+import assert from 'node:assert/strict';
+const base='http://real-gowa:3000', id='ci-unpaired-slot';
+const headers={Authorization:'Basic '+Buffer.from('fixture:fixture').toString('base64'),'Content-Type':'application/json'};
+const request=(path,options={})=>fetch(base+path,{headers,signal:AbortSignal.timeout(10000),...options});
+assert.equal((await request('/devices/'+id)).status,404);
+assert.ok((await request('/devices',{method:'POST',body:JSON.stringify({device_id:id})})).ok);
+const slot=await request('/devices/'+id);
+assert.ok(slot.ok);
+assert.equal((await slot.json()).results.id,id);
+const status=await request('/devices/'+id+'/status');
+assert.ok(status.ok);
+const state=(await status.json()).results;
+assert.equal(state.is_logged_in,false);
+console.log('Pinned GOWA missing/created/existing placeholder and unpaired status: PASS');
+JS
 docker exec "$api" node /runtime.mjs
 # Assert actual durable state, quota, and no false SENT log (failure stays REVIEW).
 actual=$(docker exec "$pg" psql -U postgres -d relaywa -At -v ON_ERROR_STOP=1 -c \

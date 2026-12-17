@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { KeywordShareLinks } from './KeywordShareLinks';
 import {
   AtSign,
@@ -93,13 +93,16 @@ export function DeviceConnectCard({
   const [qrDevice, setQrDevice] = useState<WhatsAppDevice | null>(null);
   const [qrImage, setQrImage] = useState<string | null>(null);
   const [qrStatus, setQrStatus] = useState<string>('QR_READY');
-  const [qrMode, setQrMode] = useState<'live' | 'sandbox'>('sandbox');
+  const [qrMode, setQrMode] = useState<'live' | 'sandbox' | null>(null);
   const [qrSecondsLeft, setQrSecondsLeft] = useState<number>(120);
   const [refreshingQr, setRefreshingQr] = useState<boolean>(false);
   const [qrModalError, setQrModalError] = useState<string | null>(null);
-  const [linkMethod, setLinkMethod] = useState<'qr' | 'code'>('qr');
+  const [linkMethod, setLinkMethod] = useState<'qr' | 'code' | null>(null);
   const [pairPhoneInput, setPairPhoneInput] = useState<string>('');
   const [pairCodeResult, setPairCodeResult] = useState<string | null>(null);
+  const [pairSecondsLeft, setPairSecondsLeft] = useState(0);
+  const modalGeneration = useRef(0);
+  const codeRequest = useRef(false);
   const [requestingCode, setRequestingCode] = useState<boolean>(false);
   const [pairingInProgress, setPairingInProgress] = useState(false);
 
@@ -143,19 +146,62 @@ export function DeviceConnectCard({
 
   const allowAdd = canAddDevice(devices.length, maxDevices);
 
-  // Fetch QR code once on modal open and refresh no faster than every 2 minutes (120s),
-  // while checking read-only connection status every 3 seconds without resetting the QR handshake.
+  function openLinkDialog(device: WhatsAppDevice) {
+    modalGeneration.current += 1;
+    codeRequest.current = false;
+    setQrImage(null);
+    setQrMode(null);
+    setQrStatus('QR_READY');
+    setQrModalError(null);
+    setPairCodeResult(null);
+    setPairPhoneInput('');
+    setPairSecondsLeft(0);
+    setRequestingCode(false);
+    setRefreshingQr(false);
+    setLinkMethod(null);
+    setQrSecondsLeft(120);
+    setQrDevice(device);
+  }
+
+  // Read-only status polling works for either method, including no method selected.
   useEffect(() => {
     if (!qrDevice) return;
     let cancelled = false;
-    setQrImage(null);
-    setQrModalError(null);
-    setPairCodeResult(null);
-    setLinkMethod('qr');
-    setQrSecondsLeft(120);
+    let polling = false;
+    async function pollConnectionStatus() {
+      if (!qrDevice || polling || cancelled) return;
+      polling = true;
+      try {
+        const res = await api.getDeviceStatus(qrDevice.id);
+        if (cancelled) return;
+        setQrStatus(res.status);
+        if (res.gowa_mode) setQrMode(res.gowa_mode);
+        if (res.status === 'CONNECTED') {
+          await onRefresh();
+          if (!cancelled) setQrDevice(null);
+        }
+      } catch {
+        // Retry the read-only check; never initiate a login from status polling.
+      } finally {
+        polling = false;
+      }
+    }
+    void pollConnectionStatus();
+    const interval = window.setInterval(pollConnectionStatus, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [qrDevice, onRefresh]);
 
-    async function loadInitialQr(forceRefresh = false) {
-      if (!qrDevice) return;
+  // Only a deliberately selected QR view can start or refresh QR pairing.
+  useEffect(() => {
+    if (!qrDevice || linkMethod !== 'qr') return;
+    let cancelled = false;
+    let pending = false;
+    async function loadQr(forceRefresh = false) {
+      if (!qrDevice || pending || cancelled) return;
+      pending = true;
       try {
         setRefreshingQr(true);
         const res = await api.getDeviceQr(qrDevice.id, forceRefresh);
@@ -163,59 +209,36 @@ export function DeviceConnectCard({
         setQrImage(res.qr_link);
         setQrStatus(res.status);
         if (res.gowa_mode) setQrMode(res.gowa_mode);
-        setQrSecondsLeft(Math.max(120, Number(res.qr_duration || 120)));
+        setQrSecondsLeft(Math.max(1, Number(res.qr_duration || 120)));
         setQrModalError(null);
-
         if (res.status === 'CONNECTED') {
           await onRefresh();
-          if (!cancelled) {
-            setQrDevice(null);
-            setQrImage(null);
-          }
+          if (!cancelled) setQrDevice(null);
         }
       } catch (err) {
-        if (!cancelled) {
-          setQrModalError(err instanceof ApiError ? err.message : 'Failed to load QR code.');
-        }
+        if (!cancelled) setQrModalError(err instanceof ApiError ? err.message : 'Failed to load QR code.');
       } finally {
+        pending = false;
         if (!cancelled) setRefreshingQr(false);
       }
     }
-
-    async function pollConnectionStatus() {
-      if (!qrDevice) return;
-      try {
-        const res = await api.getDeviceStatus(qrDevice.id);
-        if (cancelled) return;
-        setQrStatus(res.status);
-        if (res.gowa_mode) setQrMode(res.gowa_mode);
-
-        if (res.status === 'CONNECTED') {
-          await onRefresh();
-          if (!cancelled) {
-            setQrDevice(null);
-            setQrImage(null);
-          }
-        }
-      } catch {
-        // Keep active QR displayed while transient status checks retry
-      }
-    }
-
-    void loadInitialQr(false);
-    const statusInterval = window.setInterval(pollConnectionStatus, 3000);
-    const qrRefreshInterval = window.setInterval(() => void loadInitialQr(true), 120_000);
+    void loadQr();
+    const qrRefreshInterval = window.setInterval(() => void loadQr(true), 120_000);
     const countdownInterval = window.setInterval(() => {
-      setQrSecondsLeft((prev) => (prev > 1 ? prev - 1 : 120));
+      setQrSecondsLeft((prev) => Math.max(0, prev - 1));
     }, 1000);
-
     return () => {
       cancelled = true;
-      window.clearInterval(statusInterval);
       window.clearInterval(qrRefreshInterval);
       window.clearInterval(countdownInterval);
     };
-  }, [qrDevice, onRefresh]);
+  }, [qrDevice, linkMethod, onRefresh]);
+
+  useEffect(() => {
+    if (!qrDevice || pairSecondsLeft <= 0) return;
+    const timer = window.setTimeout(() => setPairSecondsLeft((prev) => Math.max(0, prev - 1)), 1000);
+    return () => window.clearTimeout(timer);
+  }, [qrDevice, pairSecondsLeft]);
 
   function openConfigDrawer(device: WhatsAppDevice) {
     setConfigDevice(device);
@@ -269,7 +292,7 @@ export function DeviceConnectCard({
       await onRefresh();
 
       if (res.device.channel_type === 'WHATSAPP_GOWA') {
-        setQrDevice(res.device);
+        openLinkDialog(res.device);
       } else if (res.device.channel_type === 'WEB_WIDGET') {
         setWidgetDevice(res.device);
       } else {
@@ -287,42 +310,51 @@ export function DeviceConnectCard({
   }
 
   async function handleManualRefreshQr() {
-    if (!qrDevice) return;
+    if (!qrDevice || linkMethod !== 'qr' || refreshingQr) return;
+    const generation = modalGeneration.current;
     setRefreshingQr(true);
     setQrModalError(null);
     try {
       const res = await api.getDeviceQr(qrDevice.id, true);
+      if (modalGeneration.current !== generation) return;
       setQrImage(res.qr_link);
       setQrStatus(res.status);
       if (res.gowa_mode) setQrMode(res.gowa_mode);
-      setQrSecondsLeft(Math.max(120, Number(res.qr_duration || 120)));
+      setQrSecondsLeft(Math.max(1, Number(res.qr_duration || 120)));
       if (res.status === 'CONNECTED') {
         await onRefresh();
         setQrDevice(null);
         setQrImage(null);
       }
     } catch (err) {
-      setQrModalError(err instanceof ApiError ? err.message : 'Failed to refresh QR code.');
+      if (modalGeneration.current === generation) setQrModalError(err instanceof ApiError ? err.message : 'Failed to refresh QR code.');
     } finally {
-      setRefreshingQr(false);
+      if (modalGeneration.current === generation) setRefreshingQr(false);
     }
   }
 
   async function handleRequestPairingCode(e: FormEvent) {
     e.preventDefault();
-    if (!qrDevice) return;
+    if (!qrDevice || linkMethod !== 'code' || codeRequest.current || pairSecondsLeft > 0) return;
+    const generation = modalGeneration.current;
+    codeRequest.current = true;
     setRequestingCode(true);
     setQrModalError(null);
     setPairCodeResult(null);
     try {
       const res = await api.requestPairingCode(qrDevice.id, pairPhoneInput);
+      if (modalGeneration.current !== generation) return;
       setPairCodeResult(res.pair_code);
+      setPairSecondsLeft(res.reuse_seconds);
     } catch (err) {
-      setQrModalError(
-        err instanceof ApiError ? err.message : 'Failed to generate pairing code.'
-      );
+      if (modalGeneration.current === generation) {
+        setQrModalError(err instanceof ApiError ? err.message : 'Failed to generate pairing code.');
+      }
     } finally {
-      setRequestingCode(false);
+      if (modalGeneration.current === generation) {
+        codeRequest.current = false;
+        setRequestingCode(false);
+      }
     }
   }
 
@@ -778,7 +810,7 @@ export function DeviceConnectCard({
                     {device.channel_type === 'WHATSAPP_GOWA' && !isConnected && (
                       <button
                         type="button"
-                        onClick={() => setQrDevice(device)}
+                        onClick={() => openLinkDialog(device)}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100 whitespace-nowrap cursor-pointer"
                       >
                         <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
@@ -843,7 +875,7 @@ export function DeviceConnectCard({
               </div>
               <button
                 type="button"
-                onClick={() => setQrDevice(null)}
+                onClick={() => { modalGeneration.current += 1; setQrDevice(null); }}
                 aria-label="Close QR scanner"
                 className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
               >
@@ -854,8 +886,10 @@ export function DeviceConnectCard({
             <div className="mt-4 grid grid-cols-2 gap-2 rounded-lg bg-slate-100 p-1">
               <button
                 type="button"
+                disabled={linkMethod === 'qr' || requestingCode || pairSecondsLeft > 0 || refreshingQr}
                 onClick={() => {
                   setLinkMethod('qr');
+                  setQrImage(null);
                   setQrModalError(null);
                 }}
                 className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
@@ -868,6 +902,7 @@ export function DeviceConnectCard({
               </button>
               <button
                 type="button"
+                disabled={linkMethod === 'code' || refreshingQr}
                 onClick={() => {
                   setLinkMethod('code');
                   setQrModalError(null);
@@ -891,7 +926,9 @@ export function DeviceConnectCard({
               </div>
             )}
 
-            {linkMethod === 'qr' ? (
+            {linkMethod === null ? (
+              <p className="mt-4 text-xs text-slate-600">Choose one linking method before starting. If switching from QR to phone code, wait about three minutes after the last QR refresh.</p>
+            ) : linkMethod === 'qr' ? (
               <div className="mt-4 flex flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-50 p-6">
                 {qrImage ? (
                   <img
@@ -941,6 +978,7 @@ export function DeviceConnectCard({
                   </label>
                   <input
                     type="tel"
+                    disabled={requestingCode || pairSecondsLeft > 0}
                     required
                     value={pairPhoneInput}
                     onChange={(e) => setPairPhoneInput(e.target.value)}
@@ -954,16 +992,16 @@ export function DeviceConnectCard({
 
                 <button
                   type="submit"
-                  disabled={requestingCode}
+                  disabled={requestingCode || pairSecondsLeft > 0}
                   className="w-full rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
                 >
-                  {requestingCode ? 'Generating Code...' : 'Get 8-Digit Pairing Code'}
+                  {requestingCode ? 'Generating Code...' : pairSecondsLeft > 0 ? `Retry available in ${pairSecondsLeft}s` : 'Get Pairing Code'}
                 </button>
 
-                {pairCodeResult && (
+                {pairCodeResult && pairSecondsLeft > 0 && (
                   <div className="rounded-lg border border-emerald-200 bg-white p-4 text-center">
                     <div className="text-[11px] font-medium text-slate-500">
-                      Enter this code in WhatsApp → Linked Devices → Link with phone number
+                      Enter this code in WhatsApp → Linked Devices → Link with phone number. Use it promptly; requesting another code can invalidate it.
                     </div>
                     <div className="mt-1.5 font-mono text-2xl font-bold tracking-widest text-emerald-700">
                       {pairCodeResult}

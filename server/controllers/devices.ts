@@ -103,6 +103,7 @@ export function registerDevicesRoutes(app: express.Express) {
   });
 
   app.get('/api/devices/:deviceId/qr', authMiddleware, async (req: AuthedRequest, res) => {
+    res.set('Cache-Control', 'no-store');
     const deviceId = String(req.params.deviceId || '');
     if (!isValidUuid(deviceId)) {
       return res.status(400).json({ error: 'Invalid device identifier' });
@@ -224,6 +225,7 @@ export function registerDevicesRoutes(app: express.Express) {
 
   // Alternative 8-digit phone pairing code login for WhatsApp
   app.post('/api/devices/:deviceId/login-code', authMiddleware, async (req: AuthedRequest, res) => {
+    res.set('Cache-Control', 'no-store');
     const deviceId = String(req.params.deviceId || '');
     if (!isValidUuid(deviceId)) {
       return res.status(400).json({ error: 'Invalid device identifier' });
@@ -245,6 +247,7 @@ export function registerDevicesRoutes(app: express.Express) {
         return res.json({
           device_id: device.id,
           pair_code: result.pair_code,
+          reuse_seconds: result.reuse_seconds,
           gowa_mode: 'live',
         });
       }
@@ -252,11 +255,12 @@ export function registerDevicesRoutes(app: express.Express) {
       return res.json({
         device_id: device.id,
         pair_code: 'DEMO-4829',
+        reuse_seconds: 120,
         gowa_mode: 'sandbox',
       });
     } catch (err: unknown) {
       const e = err as Error & { status?: number };
-      console.error('Pairing code error:', e);
+      console.error('Pairing code request failed', { status: e.status || 502 });
       return res.status(e.status || 502).json({ error: e.message || 'Failed to generate pairing code' });
     }
   });

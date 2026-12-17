@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   checkGowaDeviceStatus,
   extractGowaDeviceStatus,
+  ensureGowaDeviceRegistered,
+  PAIRING_REUSE_SECONDS,
   sendGowaTextMessage,
   fetchGowaVoiceAudio,
   clearGowaQrCache,
@@ -92,7 +94,7 @@ test('fetchGowaQrOrStatus holds QR steady for at least 2 minutes and proxies QR 
   assert.equal(loginCallCount, 2);
 });
 
-test('fetchGowaQrOrStatus auto-registers missing device on GOWA 404, falls back to /app/login, and requests pairing code', async () => {
+test('fetchGowaQrOrStatus auto-registers missing device on GOWA 404 and falls back to /app/login', async () => {
   clearGowaQrCache();
   let registered = false;
   const ctxAutoReg: GowaClientContext = {
@@ -112,6 +114,7 @@ test('fetchGowaQrOrStatus auto-registers missing device on GOWA 404, falls back 
           },
         });
       }
+      if (url.endsWith('/devices/wa-new') && registered) return jsonResponse({results:{id:'wa-new'}});
       if (url.endsWith('/devices') && method === 'POST') {
         registered = true;
         return jsonResponse({ code: 'SUCCESS' }, 201);
@@ -128,8 +131,7 @@ test('fetchGowaQrOrStatus auto-registers missing device on GOWA 404, falls back 
   assert.equal(autoRes.status, 'QR_READY');
   assert.equal(autoRes.qr_link, 'data:image/png;base64,AAAA');
 
-  const pairRes = await requestGowaPairingCode(ctxAutoReg, 'wa-new', '+91 98765-43210');
-  assert.equal(pairRes.pair_code, 'ABCD-1234');
+  await assert.rejects(requestGowaPairingCode(ctxAutoReg, 'wa-new', '+91 98765-43210'), {status:409});
 
   // Legacy GOWA (< v10) fallback
   clearGowaQrCache();
@@ -193,4 +195,133 @@ test('voice media download stays on fixed GOWA host, authenticates and rejects o
                            new Response(new Uint8Array(2*1024*1024+1))]) {
     await assert.rejects(fetchGowaVoiceAudio({...ctx,fetchImpl:async()=>response},'fixture-device','statics/media/test.ogg'));
   }
+});
+
+test('placeholder registration probes the exact slot, coalesces concurrent creates, and never re-creates an existing device', async () => {
+  let creates = 0;
+  let exists = false;
+  const ctx: GowaClientContext = {baseUrl:'http://register-fixture', fetchImpl:async(input,init)=>{
+    const path = new URL(String(input)).pathname;
+    if (path === '/devices/slot' && init?.method === 'GET') return exists
+      ? jsonResponse({results:{id:'slot',state:'disconnected'}})
+      : jsonResponse({message:'device not found'},404);
+    if (path === '/devices' && init?.method === 'POST') {
+      assert.deepEqual(JSON.parse(String(init.body)),{device_id:'slot'});
+      creates++;
+      assert.equal(exists,false,'duplicate create would panic in GOWA');
+      exists = true;
+      return jsonResponse({results:{id:'slot'}});
+    }
+    throw Error('Unexpected request '+path);
+  }};
+  await Promise.all(Array.from({length:5},()=>ensureGowaDeviceRegistered(ctx,'slot')));
+  await ensureGowaDeviceRegistered(ctx,'slot');
+  assert.equal(creates,1);
+});
+
+test('registration never creates after auth or network failure, or swallows an unverified duplicate error', async () => {
+  for (const status of [401,503]) {
+    let calls = 0;
+    const ctx: GowaClientContext = {baseUrl:'http://failed-registration',fetchImpl:async()=>{
+      calls++; return jsonResponse({message:'unavailable'},status);
+    }};
+    await assert.rejects(ensureGowaDeviceRegistered(ctx,'slot'),{status});
+    assert.equal(calls,1);
+  }
+  await assert.rejects(ensureGowaDeviceRegistered({baseUrl:'http://unverified-duplicate',fetchImpl:async(input)=>{
+    return String(input).endsWith('/slot') ? jsonResponse({},404) : jsonResponse({message:'already exists'},409);
+  }},'slot'),{status:409});
+});
+
+test('v10.5 phone pairing sends JSON once, reuses the code on repeat and concurrent requests, blocks QR and different phone', async () => {
+  let requests = 0;
+  let connected = false;
+  let release!: () => void;
+  const hold = new Promise<void>(resolve=>{release=resolve;});
+  const ctx: GowaClientContext = {baseUrl:'http://pair-fixture',fetchImpl:async(input,init)=>{
+    const url = new URL(String(input));
+    assert.equal(url.search,'','phone number must not be sent in URL');
+    if (url.pathname === '/devices/slot') return jsonResponse({results:{id:'slot'}});
+    if (url.pathname === '/devices/slot/status') return jsonResponse({results:{is_connected:true,is_logged_in:connected}});
+    if (url.pathname === '/devices/slot/login/code') {
+      assert.equal(init?.method,'POST');
+      assert.deepEqual(JSON.parse(String(init?.body)),{phone:'919876543210'});
+      requests++;
+      await hold;
+      return jsonResponse({results:{pair_code:'ABCD-1234'}});
+    }
+    assert.fail('Unexpected mutating call '+url.pathname);
+  }};
+  const a = requestGowaPairingCode(ctx,'slot','+91 98765-43210');
+  const b = requestGowaPairingCode(ctx,'slot','919876543210');
+  await assert.rejects(requestGowaPairingCode(ctx,'slot','919876543211'),{status:409});
+  await assert.rejects(fetchGowaQrOrStatus(ctx,'slot',null,{forceRefresh:true}),{status:409});
+  release();
+  const results = await Promise.all([a,b]);
+  assert.deepEqual(results,[{pair_code:'ABCD-1234',reuse_seconds:PAIRING_REUSE_SECONDS},{pair_code:'ABCD-1234',reuse_seconds:PAIRING_REUSE_SECONDS}]);
+  for (let i=0;i<3;i++) assert.equal((await requestGowaPairingCode(ctx,'slot','919876543210')).pair_code,'ABCD-1234');
+  assert.equal(requests,1,'repeat clicks must not invalidate the original pairing ref');
+  connected=true;
+  assert.equal((await checkGowaDeviceStatus(ctx,'slot')).status,'CONNECTED');
+  await assert.rejects(requestGowaPairingCode(ctx,'slot','919876543210'),{status:409});
+  assert.equal(requests,1);
+});
+
+test('ambiguous provider failure is never retried as another phone pairing request', async () => {
+  let requests = 0;
+  const ctx: GowaClientContext = {baseUrl:'http://pair-timeout',fetchImpl:async(input)=>{
+    const url = new URL(String(input));
+    if (url.pathname === '/devices/slot') return jsonResponse({results:{id:'slot'}});
+    if (url.pathname === '/devices/slot/status') return jsonResponse({results:{is_connected:false,is_logged_in:false}});
+    if (url.pathname === '/devices/slot/login/code') {requests++; throw new Error('network timeout after submit');}
+    assert.fail('Unexpected fallback '+url.pathname);
+  }};
+  await assert.rejects(requestGowaPairingCode(ctx,'slot','919876543210'),/network timeout/);
+  await assert.rejects(requestGowaPairingCode(ctx,'slot','919876543210'),{status:409});
+  await assert.rejects(fetchGowaQrOrStatus(ctx,'slot',null,{forceRefresh:true}),{status:409});
+  assert.equal(requests,1);
+});
+
+test('phone pairing cannot interrupt a pending or recently issued QR handshake', async () => {
+  let release!: () => void;
+  const hold = new Promise<void>(resolve=>{release=resolve;});
+  let requests=0;
+  const ctx: GowaClientContext={baseUrl:'http://qr-exclusive',fetchImpl:async(input)=>{
+    const path=new URL(String(input)).pathname;
+    if (path.endsWith('/status')) return jsonResponse({results:{is_connected:false,is_logged_in:false}});
+    if (path.endsWith('/login')) {
+      requests++;
+      await hold;
+      return jsonResponse({results:{qr_link:'data:image/png;base64,AAAA',qr_duration:30}});
+    }
+    assert.fail('Unexpected request '+path);
+  }};
+  const a=fetchGowaQrOrStatus(ctx,'slot');
+  const b=fetchGowaQrOrStatus(ctx,'slot',null,{forceRefresh:true});
+  await assert.rejects(requestGowaPairingCode(ctx,'slot','919876543210'),{status:409});
+  release();
+  await Promise.all([a,b]);
+  await assert.rejects(requestGowaPairingCode(ctx,'slot','919876543210'),{status:409});
+  assert.equal(requests,1);
+});
+
+test('a new code is issued only after the prior reuse guard expires', async (t) => {
+  let now=Date.now(), requests=0;
+  t.mock.method(Date,'now',()=>now);
+  const ctx:GowaClientContext={baseUrl:'http://pair-expiry',fetchImpl:async(input)=>{
+    const path=new URL(String(input)).pathname;
+    if (path==='/devices/slot') return jsonResponse({results:{id:'slot'}});
+    if (path.endsWith('/status')) return jsonResponse({results:{is_connected:false,is_logged_in:false}});
+    if (path.endsWith('/login/code')) return jsonResponse({results:{pair_code:++requests===1?'ABCD-1234':'ABCD-5678'}});
+    assert.fail('Unexpected request '+path);
+  }};
+  assert.equal((await requestGowaPairingCode(ctx,'slot','919876543210')).pair_code,'ABCD-1234');
+  now+=24_000; // original incident: second request was 24 seconds later
+  const repeated=await requestGowaPairingCode(ctx,'slot','919876543210');
+  assert.equal(repeated.pair_code,'ABCD-1234');
+  assert.equal(repeated.reuse_seconds,96);
+  assert.equal(requests,1);
+  now+=96_001;
+  assert.equal((await requestGowaPairingCode(ctx,'slot','919876543210')).pair_code,'ABCD-5678');
+  assert.equal(requests,2);
 });

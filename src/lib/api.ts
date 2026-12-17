@@ -460,7 +460,7 @@ export const api = {
   },
 
   async requestPairingCode(deviceId: string, phone: string) {
-    return request<{ device_id: string; pair_code: string; gowa_mode: 'live' | 'sandbox' }>(
+    return request<{ device_id: string; pair_code: string; reuse_seconds: number; gowa_mode: 'live' | 'sandbox' }>(
       `/api/devices/${encodeURIComponent(deviceId)}/login-code`,
       {
         method: 'POST',
