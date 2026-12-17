@@ -68,7 +68,7 @@ try{
   res.end(JSON.stringify(body.phone==='15550000003'?{code:'SUCCESS',results:{}}:{code:'SUCCESS',results:{message_id:'fixture-send-'+sends}}));
  }));
  const nw=await listen(createServer(async(req,res)=>{
-  assert.equal(req.url,'/webhook/gowa-inbound');
+  assert.equal(req.url,'/webhook/relaywa-managed-gowa-inbound');
   let b='';for await(const c of req)b+=c;
   const data=JSON.parse(b);
   const reply=await post(data.owner_command?'/api/internal/n8n/owner-command':'/api/internal/n8n/process-and-send',data,{'x-internal-secret':String(req.headers['x-internal-secret']),traceparent:String(req.headers.traceparent)});
@@ -78,7 +78,7 @@ try{
   assert.equal(req.url,'/v1/traces');let b='';for await(const chunk of req)b+=chunk;
   traceBatches.push(JSON.parse(b));res.setHeader('content-type','application/json');res.end('{}');
  }));
- Object.assign(env,{OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:'http://127.0.0.1:'+collector+'/v1/traces',GOWA_BASE_URL:'http://127.0.0.1:'+gw,N8N_INBOUND_URL:'http://127.0.0.1:'+nw+'/webhook/gowa-inbound'});
+ Object.assign(env,{OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:'http://127.0.0.1:'+collector+'/v1/traces',GOWA_BASE_URL:'http://127.0.0.1:'+gw,N8N_INBOUND_URL:'http://127.0.0.1:'+nw+'/webhook/relaywa-managed-gowa-inbound'});
  await start();
  const a=await register('fixture-a'),b=await register('fixture-b');
  const devices=await pool.query("INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status,keyword_rules) VALUES($1,'architecture-a',true,'CONNECTED',$3),($2,'architecture-b',true,'CONNECTED',$3) RETURNING id,user_id",[a.user.id,b.user.id,JSON.stringify([{id:'price',trigger:'price',reply:'Fixture price',matchType:'contains'}])]);

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createHmac} from 'node:crypto';
 const api='http://127.0.0.1:3000';
 const webhook=api+'/api/webhooks/gowa/inbound';
-const workflow='http://n8n:5678/webhook/gowa-inbound';
+const workflow='http://n8n:5678/webhook/relaywa-managed-gowa-inbound';
 const secret='fixture-gowa-signing-secret-no-production';
 const payload=(id,phone='15550000002',body='PRICIGN')=>({event:'message',device_id:'fixture-device',
   payload:{id,chat_id:phone.includes('@')?phone:phone+'@s.whatsapp.net',from:phone.includes('@')?phone:phone+'@s.whatsapp.net',is_from_me:false,body}});

@@ -25,7 +25,7 @@ curl -fsS http://127.0.0.1:3000/ | grep -q '<div id="root">'
 curl -fsS http://127.0.0.1:3000/api/health | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["db"]=="postgres" and r["db_ssl"] is False and r["tenant_rls"] is True'
 bash scripts/local-integration-check.sh
 # The production workflow exists and cannot mint an internal credential for a public request.
-code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data '{"gowa_device_id":"fixture","sender_phone":"15550000002","message_text":"price","message_id":"fixture"}' http://127.0.0.1:5678/webhook/gowa-inbound)"
+code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data '{"gowa_device_id":"fixture","sender_phone":"15550000002","message_text":"price","message_id":"fixture"}' http://127.0.0.1:5678/webhook/relaywa-managed-gowa-inbound)"
 test "$code" -ge 400 && test "$code" -ne 404
 test -z "$("${compose[@]}" ps --services --status running | grep -x voice || true)"
 echo "Fresh monolithic Docker Compose UI, API, PostgreSQL, GOWA and n8n startup passed with voice disabled."

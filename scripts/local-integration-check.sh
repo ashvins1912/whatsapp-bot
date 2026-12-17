@@ -11,7 +11,7 @@ import {createHmac} from 'node:crypto';
 const secret=process.env.WHATSAPP_WEBHOOK_SECRET;
 assert.ok(secret,'Missing GOWA signing secret');
 const n8n=new URL(process.env.N8N_INBOUND_URL);
-assert.equal(n8n.pathname,'/webhook/gowa-inbound');
+assert.equal(n8n.pathname,'/webhook/relaywa-managed-gowa-inbound');
 let response=await fetch('http://127.0.0.1:3000/api/health',{signal:AbortSignal.timeout(10000)});
 const health=await response.json();
 assert.ok(response.ok && health.ok && health.db==='postgres' && health.gowa_mode==='live');

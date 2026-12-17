@@ -140,7 +140,7 @@ services:
       ADMIN_BOOTSTRAP_PASSCODE: ${ADMIN_BOOTSTRAP_PASSCODE:-}
       GOWA_BASE_URL: http://gowa:3000
       WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:?Set WHATSAPP_WEBHOOK_SECRET in .env}
-      N8N_INBOUND_URL: http://n8n:5678/webhook/gowa-inbound
+      N8N_INBOUND_URL: http://n8n:5678/webhook/relaywa-managed-gowa-inbound
       GOWA_BASIC_AUTH: ${GOWA_BASIC_AUTH:?Set GOWA_BASIC_AUTH in .env}
       INBOUND_QUEUE_ENABLED: ${INBOUND_QUEUE_ENABLED:-false}
       TENANT_RLS_ENABLED: ${TENANT_RLS_ENABLED:-true}

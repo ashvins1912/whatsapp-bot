@@ -10,13 +10,13 @@ for existing data, delete credentials, or run `docker compose down -v`.
 
 ## Local Docker Compose recovery (preserve all volumes)
 
-Update the existing release branch and rebuild only n8n:
+Update the existing release branch and rebuild the API and n8n together (the internal webhook route has been migrated):
 
 ```bash
 git switch feature/render-microservices-monorepo
 git pull --ff-only
 docker compose stop n8n
-docker compose up -d --no-deps --build --force-recreate n8n
+docker compose up -d --build --force-recreate relaywa n8n
 docker compose ps n8n
 docker compose logs --tail=60 n8n
 ```
@@ -68,3 +68,5 @@ This recovery procedure is for the existing local Compose deployment, not a
 credential rotation or a migration between encryption keys.
 
 See https://docs.n8n.io/hosting/configuration/configuration-examples/encryption-key/.
+
+If the stored key is accepted but the managed workflow cannot publish because a webhook conflicts, see [webhook recovery](n8n-webhook-recovery.md).

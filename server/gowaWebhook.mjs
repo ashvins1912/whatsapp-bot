@@ -1,7 +1,8 @@
 import { validAudioPath } from './voiceReply.mjs';
 import { createHmac, timingSafeEqual, createHash } from 'node:crypto';
 
-export const N8N_PATH = '/webhook/gowa-inbound';
+export const N8N_PATH = '/webhook/relaywa-managed-gowa-inbound';
+const LEGACY_N8N_PATH = '/webhook/gowa-inbound';
 export const GOWA_INGRESS_PATH = '/api/webhooks/gowa/inbound';
 
 function validSignature(value, expected) {
@@ -75,7 +76,9 @@ export function normalizeGowaWebhook(event, allowAudioMetadata = false, allowOwn
 export function validateN8nInboundUrl(value) {
   const url = new URL(value);
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash
-      || url.pathname !== N8N_PATH) throw new Error('Invalid N8N_INBOUND_URL');
+      || (url.pathname !== N8N_PATH && url.pathname !== LEGACY_N8N_PATH)) throw new Error('Invalid N8N_INBOUND_URL');
+  // Never deliver messages or the internal secret to the legacy path, which may belong to an older workflow.
+  url.pathname = N8N_PATH;
   // Only operator-configured fixed destinations are accepted, never event-provided URLs.
   return url.toString();
 }

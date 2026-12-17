@@ -1,6 +1,6 @@
 # Production integration acceptance: GOWA v10.5 / n8n / RelayWA
 ## Deployment contract
-GOWA -> signed ingress `POST /api/webhooks/gowa/inbound` -> published n8n workflow `POST /webhook/gowa-inbound` -> authenticated API `POST /api/internal/n8n/process-and-send` -> GOWA `POST /send/message` -> PostgreSQL provider acknowledgement ledger.
+GOWA -> signed ingress `POST /api/webhooks/gowa/inbound` -> published n8n workflow `POST /webhook/relaywa-managed-gowa-inbound` -> authenticated API `POST /api/internal/n8n/process-and-send` -> GOWA `POST /send/message` -> PostgreSQL provider acknowledgement ledger.
 
 GOWA v10.5 signs exact raw bytes, plus timestamp and body. The API verifies both signatures and a 300-second freshness window before normalizing the event. It ignores self, group, non-message, unsupported media and inconsistent direct-address events; only direct text messages qualify. Complete direct LID JIDs are preserved without treating their numeric user part as a telephone number. The n8n workflow explicitly forwards the caller's shared internal header rather than injecting a privileged secret into unauthenticated requests. All API transport URLs are operator-controlled configuration. The API records SENT only after GOWA returns SUCCESS and a nonempty provider message ID; this proves API acknowledgement, not handset delivery.
 
@@ -10,7 +10,7 @@ GOWA v10.5 signs exact raw bytes, plus timestamp and body. The API verifies both
 | WHATSAPP_WEBHOOK_SECRET (GOWA + API) | Same generated unique secret | Shared relaywa-gowa-signing env group |
 | WHATSAPP_WEBHOOK_EVENTS | message | message |
 | WHATSAPP_WEBHOOK_INCLUDE_OUTGOING | false | false |
-| N8N_INBOUND_URL (API) | http://n8n:5678/webhook/gowa-inbound | http://RENDER-N8N-PRIVATE-HOST:5678/webhook/gowa-inbound (actual private host) |
+| N8N_INBOUND_URL (API) | http://n8n:5678/webhook/relaywa-managed-gowa-inbound | http://RENDER-N8N-PRIVATE-HOST:5678/webhook/relaywa-managed-gowa-inbound (actual private host) |
 | BACKEND_URL (n8n) | http://relaywa:3000, with explicit private-HTTP flag | https://YOUR-API-HOST |
 | INTERNAL_N8N_SECRET (API) | unique shared secret | relaywa-internal env group |
 | N8N_ENCRYPTION_KEY | stable generated secret | generated persistent value |

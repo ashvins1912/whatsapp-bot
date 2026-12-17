@@ -52,7 +52,7 @@ test('rejects malformed fields, missing IDs and oversized text', ()=>{
 });
 test('n8n relay forwards only exact normalized payload and internal header; redirects and timeouts guarded',async()=>{
   const result=await dispatchToN8n('http://n8n:5678'+N8N_PATH,'internal-fixture',normalized,async(url,options)=>{
-    assert.equal(url,'http://n8n:5678/webhook/gowa-inbound');
+    assert.equal(url,'http://n8n:5678/webhook/relaywa-managed-gowa-inbound');
     assert.equal(options.headers['x-internal-secret'],'internal-fixture');
     assert.equal(options.redirect,'error');
     assert.equal(options.method,'POST');
@@ -173,10 +173,10 @@ test('signed GOWA audio payload maps strict relative path and n8n forwards it wi
 
 test('queue acknowledgement is not reported as a successful provider send',async()=>{
   const response=()=>Promise.resolve(new Response(JSON.stringify({queued:true,sent:false,deduplicated:false}),{status:202}));
-  assert.deepEqual(await dispatchToN8n('http://n8n:5678/webhook/gowa-inbound','secret',{},response),
+  assert.deepEqual(await dispatchToN8n('http://n8n:5678/webhook/relaywa-managed-gowa-inbound','secret',{},response),
     {queued:true,sent:false,deduplicated:false});
   const invalid=()=>Promise.resolve(new Response(JSON.stringify({queued:true,sent:true}),{status:202}));
-  await assert.rejects(dispatchToN8n('http://n8n:5678/webhook/gowa-inbound','secret',{},invalid));
+  await assert.rejects(dispatchToN8n('http://n8n:5678/webhook/relaywa-managed-gowa-inbound','secret',{},invalid));
 });
 
 test('GOWA metadata and native selection reach n8n without URL or display text',()=>{
@@ -213,4 +213,15 @@ test('owner commands require explicit enable and verified phone-origin text, nev
   assert.equal(evaluate(http.headerParameters.parameters[0].value,{headers:{}}),'');
   const ack=await dispatchToN8n('http://n8n:5678'+N8N_PATH,'key',result.body,async()=>Response.json({handled:true,allowed:true,sent:true,reason:'OWNER_CUSTOMER_SENT'}));
   assert.deepEqual(ack,{handled:true,sent:true,deduplicated:false,reason:'OWNER_CUSTOMER_SENT'});
+});
+
+
+test('legacy configured n8n route is migrated without forwarding secrets or customer text to the old webhook', async()=>{
+  const legacy='http://n8n:5678/webhook/gowa-inbound';
+  assert.equal(validateN8nInboundUrl(legacy),'http://n8n:5678'+N8N_PATH);
+  assert.deepEqual(await dispatchToN8n(legacy,'fixture',normalized,async(url,options)=>{
+    assert.equal(url,'http://n8n:5678'+N8N_PATH);
+    assert.equal(options.headers['x-internal-secret'],'fixture');
+    return Response.json({sent:true,allowed:true});
+  }),{sent:true,deduplicated:false});
 });

@@ -16,8 +16,7 @@ export const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toStr
 export const INTERNAL_N8N_SECRET = process.env.INTERNAL_N8N_SECRET || crypto.randomBytes(24).toString('hex');
 export const GOWA_BASE_URL = normalizeGowaBaseUrl(process.env.GOWA_BASE_URL || '');
 export const GOWA_WEBHOOK_SECRET = process.env.WHATSAPP_WEBHOOK_SECRET || '';
-export const N8N_INBOUND_URL = process.env.N8N_INBOUND_URL || '';
-if (N8N_INBOUND_URL) validateN8nInboundUrl(N8N_INBOUND_URL);
+export const N8N_INBOUND_URL = process.env.N8N_INBOUND_URL ? validateN8nInboundUrl(process.env.N8N_INBOUND_URL) : '';
 export const GOWA_BASIC_AUTH = (process.env.GOWA_BASIC_AUTH || '').trim();
 export const OWNER_COMMANDS_ENABLED = process.env.OWNER_COMMANDS_ENABLED === 'true';
 export const VOICE_ENABLED = process.env.VOICE_ENABLED === 'true';

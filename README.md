@@ -13,7 +13,7 @@ Meta Cloud API; operate only authorized accounts and verify provider compatibili
 - [Local runtime, durable jobs, observability and tenant isolation](docs/architecture/OPERATIONS.md)
 - [Integration matrix and release evidence](docs/architecture/ACCEPTANCE.md)
 - [Deployment guide](DEPLOYMENT.md), [Render deployment](docs/render-deployment.md)
-- [GOWA/n8n delivery recovery](docs/delivery-recovery.md), [n8n key recovery](docs/n8n-key-recovery.md)
+- [GOWA/n8n delivery recovery](docs/delivery-recovery.md), [n8n key recovery](docs/n8n-key-recovery.md), [n8n webhook conflict recovery](docs/n8n-webhook-recovery.md)
 - [Offline voice acceptance](docs/offline-voice-acceptance.md), [Render voice sidecar](docs/render-voice-service.md)
 - [Production integration acceptance](docs/production-integration-acceptance.md), [Release gates](docs/release-gates.md)
 
@@ -44,7 +44,7 @@ Meta Cloud API; operate only authorized accounts and verify provider compatibili
 
 **Do not delete volumes to repair n8n.** If its persisted key mismatches the
 environment, run `python3 scripts/repair-n8n-key.py` and follow the recovery guide.
-The n8n startup imports and publishes the managed workflow by content hash.
+The n8n startup reconciles only its managed workflow by content hash. For a webhook publication conflict, rebuild both the API and n8n using the [webhook recovery guide](docs/n8n-webhook-recovery.md).
 
 ### Voice notes without speech models
 

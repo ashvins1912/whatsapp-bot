@@ -23,7 +23,7 @@ Preserve .env and all volumes, run `git pull --ff-only`, then `docker compose up
 | --- | --- |
 | UI does not load | docker compose logs --tail 80 relaywa |
 | PostgreSQL unavailable | docker compose ps postgres; check original credentials and disk space |
-| n8n restarting | docker compose logs --tail 80 n8n; check persisted key and workflow import |
+| n8n restarting | docker compose logs --tail 80 n8n; see [webhook conflict recovery](n8n-webhook-recovery.md) and [key recovery](n8n-key-recovery.md) |
 | Webhook not responding | bash scripts/local-integration-check.sh |
 | Pairing not connected | Select the device in the dashboard and review GOWA status |
 | Voice note not answered | Check Bot configuration, saved rules, quota and selected voice mode |

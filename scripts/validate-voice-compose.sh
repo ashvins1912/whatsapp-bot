@@ -20,7 +20,7 @@ assert g["environment"]["WHATSAPP_AUTO_DOWNLOAD_MEDIA"]=="true"
 assert g["environment"]["APP_STATICS_REQUIRE_AUTH"]=="true"
 assert g["environment"]["WHATSAPP_WEBHOOK_TIMEOUT"]=="40s"
 assert g["environment"]["WHATSAPP_WEBHOOK"]=="http://relaywa:3000/api/webhooks/gowa/inbound"
-assert api["environment"]["N8N_INBOUND_URL"]=="http://n8n:5678/webhook/gowa-inbound"
+assert api["environment"]["N8N_INBOUND_URL"]=="http://n8n:5678/webhook/relaywa-managed-gowa-inbound"
 assert n["environment"]["BACKEND_URL"]=="http://relaywa:3000"
 assert n["environment"]["RELAYWA_N8N_KEY_POLICY"]=="preserve-existing"
 print("Compose voice profile and private network, credentials and GOWA/n8n API contract: PASS")

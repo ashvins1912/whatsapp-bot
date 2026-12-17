@@ -67,7 +67,7 @@ docker run -d --name "$api" --network "$net" --network-alias relaywa \
   -e GOWA_BASE_URL=http://mock-gowa:3000 -e GOWA_PRIVATE_HOST=mock-gowa -e GOWA_BASIC_AUTH=fixture:fixture \
   -e OWNER_COMMANDS_ENABLED=true -e VOICE_ENABLED=true -e VOICE_URL=http://voice:8090/recognize \
   -e VOICE_INTERNAL_SECRET=fixture-voice-internal-secret-only \
-  -e N8N_INBOUND_URL=http://n8n:5678/webhook/gowa-inbound "$API_IMAGE" >/dev/null
+  -e N8N_INBOUND_URL=http://n8n:5678/webhook/relaywa-managed-gowa-inbound "$API_IMAGE" >/dev/null
 }
 start_api false
 for i in $(seq 1 60); do
@@ -127,7 +127,7 @@ for i in $(seq 1 90); do
   if docker exec "$api" node -e "fetch('http://n8n:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then break; fi
   sleep 2
 done
-docker exec "$api" node -e "fetch('http://n8n:5678/webhook/gowa-inbound',{method:'POST',headers:{'content-type':'application/json','x-internal-secret':'fixture-internal-secret-no-production'},body:JSON.stringify({gowa_device_id:'fixture-device',sender_phone:'15550000002',message_text:'Hello',message_id:'id-1'})}).then(async r=>{const j=await r.json();if(!r.ok||j.deduplicated!==true||j.sent!==true)process.exit(1)}).catch(()=>process.exit(1))"
+docker exec "$api" node -e "fetch('http://n8n:5678/webhook/relaywa-managed-gowa-inbound',{method:'POST',headers:{'content-type':'application/json','x-internal-secret':'fixture-internal-secret-no-production'},body:JSON.stringify({gowa_device_id:'fixture-device',sender_phone:'15550000002',message_text:'Hello',message_id:'id-1'})}).then(async r=>{const j=await r.json();if(!r.ok||j.deduplicated!==true||j.sent!==true)process.exit(1)}).catch(()=>process.exit(1))"
 # Add a disposable encrypted fixture credential before recreating with a mismatching key.
 # Never use these decrypted export operations on real user credentials.
 docker exec "$n8n" node -e 'require("fs").writeFileSync("/tmp/relaywa-fixture-credential.json",JSON.stringify([{id:"RelayWAFixtureCred",name:"CI fixture credential",type:"httpBasicAuth",data:{user:"synthetic-user",password:"synthetic-password"}}]),{mode:0o600})'
@@ -139,9 +139,11 @@ exit_code="$(timeout 45 docker wait "$n8n")"
 test "$exit_code" != 0
 docker logs "$n8n" 2>&1 | grep -q "does not match persistent n8n settings"
 docker rm "$n8n" >/dev/null
-# Force managed workflow import on the persisted disposable test volume, as in user failure.
+# Seed the exact legacy-path publish conflict while preserving the fixture credential.
 docker run --rm --network none --mount "type=volume,src=$n8n_volume,dst=/home/node/.n8n" \
-  --entrypoint /bin/sh "$N8N_IMAGE" -c 'rm -f /home/node/.n8n/.relaywa-workflow-sha256'
+  --mount "type=bind,src=$PWD/tests/integration/seed-n8n-webhook-conflict.sh,dst=/seed-conflict.sh,readonly" \
+  -e N8N_ENCRYPTION_KEY="$n8n_key" -e RELAYWA_N8N_CONFLICT_FIXTURE=1 -e N8N_DIAGNOSTICS_ENABLED=false \
+  --entrypoint /bin/sh "$N8N_IMAGE" /seed-conflict.sh
 start_n8n "changed-fixture-key-not-production" preserve-existing
 wait_n8n
 docker exec "$n8n" node -e 'require("node:assert/strict").equal(JSON.parse(require("node:fs").readFileSync("/home/node/.n8n/config","utf8")).encryptionKey,"fixture-n8n-encryption-key-not-production")'
@@ -149,7 +151,11 @@ docker exec "$n8n" node -e 'require("node:assert/strict").equal(JSON.parse(requi
 docker exec "$n8n" /bin/sh -c 'set -eu; export N8N_ENCRYPTION_KEY="$(node /opt/relaywa-resolve-encryption-key.mjs)"; n8n export:credentials --all --decrypted --output=/tmp/relaywa-fixture-decrypted.json'
 docker exec "$n8n" node -e 'const a=require("node:assert/strict");const v=JSON.parse(require("node:fs").readFileSync("/tmp/relaywa-fixture-decrypted.json","utf8")).find(c=>c.name==="CI fixture credential");a.ok(v);a.equal(v.data.user,"synthetic-user");a.equal(v.data.password,"synthetic-password")'
 docker exec "$n8n" rm -f /tmp/relaywa-fixture-decrypted.json
-docker exec "$api" node -e "fetch('http://n8n:5678/webhook/gowa-inbound',{method:'POST',headers:{'content-type':'application/json','x-internal-secret':'fixture-internal-secret-no-production'},body:JSON.stringify({gowa_device_id:'fixture-device',sender_phone:'15550000002',message_text:'Hello',message_id:'id-1'})}).then(async r=>{const j=await r.json();if(!r.ok||j.deduplicated!==true||j.sent!==true)process.exit(1)}).catch(()=>process.exit(1))"
+docker exec "$api" node -e "fetch('http://n8n:5678/webhook/relaywa-managed-gowa-inbound',{method:'POST',headers:{'content-type':'application/json','x-internal-secret':'fixture-internal-secret-no-production'},body:JSON.stringify({gowa_device_id:'fixture-device',sender_phone:'15550000002',message_text:'Hello',message_id:'id-1'})}).then(async r=>{const j=await r.json();if(!r.ok||j.deduplicated!==true||j.sent!==true)process.exit(1)}).catch(()=>process.exit(1))"
+# Both routes must be registered after recovery. The legacy workflow still owns its own route.
+docker exec "$api" node -e 'const a=require("node:assert/strict"); fetch("http://n8n:5678/webhook/gowa-inbound",{method:"POST",headers:{"content-type":"application/json"},body:"{}"}).then(async r=>{a.ok(r.ok);a.match(await r.text(),/Workflow was started/i)}).catch(e=>{console.error(e.message);process.exit(1)})'
+docker exec "$n8n" /bin/sh -c 'set -eu; export N8N_ENCRYPTION_KEY="$(node /opt/relaywa-resolve-encryption-key.mjs)"; ids="$(n8n list:workflow --active=true --onlyId)"; printf "%s\n" "$ids" | grep -Fxq RelayWALegacyFixture; printf "%s\n" "$ids" | grep -Fxq RelayWAGowaInbound'
+echo "Persisted duplicate webhook conflict: reserved path recovered, legacy workflow still published, encrypted credential still decrypts."
 echo "Persisted n8n key mismatch: strict rejection, local preservation, workflow reimport and credential decryption passed."
 echo "CI production integration with real offline recognition and synthetic GOWA delivery boundary passed."
 
@@ -160,14 +166,14 @@ for i in $(seq 1 60); do
   if docker exec "$api" node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then break; fi
   sleep 2
 done
-docker exec "$api" node -e 'const a=require("node:assert/strict");fetch("http://n8n:5678/webhook/gowa-inbound",{method:"POST",headers:{"content-type":"application/json","x-internal-secret":"fixture-internal-secret-no-production"},body:JSON.stringify({gowa_device_id:"fixture-device",sender_phone:"15550000002",message_text:"pricing",message_id:"id-queue"})}).then(async r=>{a.ok(r.ok);a.deepEqual(await r.json(),{queued:true,sent:false,deduplicated:false})}).catch(e=>{console.error(e);process.exit(1)})'
+docker exec "$api" node -e 'const a=require("node:assert/strict");fetch("http://n8n:5678/webhook/relaywa-managed-gowa-inbound",{method:"POST",headers:{"content-type":"application/json","x-internal-secret":"fixture-internal-secret-no-production"},body:JSON.stringify({gowa_device_id:"fixture-device",sender_phone:"15550000002",message_text:"pricing",message_id:"id-queue"})}).then(async r=>{a.ok(r.ok);a.deepEqual(await r.json(),{queued:true,sent:false,deduplicated:false})}).catch(e=>{console.error(e);process.exit(1)})'
 for i in $(seq 1 60); do
   state=$(docker exec "$pg" psql -U postgres -d relaywa -At -c "SELECT state FROM inbound_jobs WHERE message_id='id-queue'")
   if [ "$state" = SENT ]; then break; fi
   sleep 1
 done
 test "$state" = SENT
-docker exec "$api" node -e 'const a=require("node:assert/strict");fetch("http://n8n:5678/webhook/gowa-inbound",{method:"POST",headers:{"content-type":"application/json","x-internal-secret":"fixture-internal-secret-no-production"},body:JSON.stringify({gowa_device_id:"fixture-device",sender_phone:"15550000002",message_text:"pricing",message_id:"id-queue"})}).then(async r=>{a.ok(r.ok);a.deepEqual(await r.json(),{sent:true,deduplicated:true})}).catch(e=>{console.error(e);process.exit(1)})'
+docker exec "$api" node -e 'const a=require("node:assert/strict");fetch("http://n8n:5678/webhook/relaywa-managed-gowa-inbound",{method:"POST",headers:{"content-type":"application/json","x-internal-secret":"fixture-internal-secret-no-production"},body:JSON.stringify({gowa_device_id:"fixture-device",sender_phone:"15550000002",message_text:"pricing",message_id:"id-queue"})}).then(async r=>{a.ok(r.ok);a.deepEqual(await r.json(),{sent:true,deduplicated:true})}).catch(e=>{console.error(e);process.exit(1)})'
 actual=$(docker exec "$pg" psql -U postgres -d relaywa -At -c "SELECT count(*) FROM inbound_delivery WHERE message_id='id-queue' AND state='SENT' AND provider_message_id IS NOT NULL")
 test "$actual" = 1
 echo "Real n8n queued acknowledgement, worker confirmation and duplicate gate passed."
