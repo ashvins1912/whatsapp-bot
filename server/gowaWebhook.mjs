@@ -66,6 +66,11 @@ export async function dispatchToN8n(url, secret, body, fetchImpl = fetch) {
   });
   if (!response.ok) throw new Error('n8n execution failed');
   const result = await response.json();
+  // A durable async enqueue acknowledgement must never be represented as SENT.
+  if (result && 'queued' in Object(result)) {
+    if (result.queued !== true || result.sent !== false || typeof result.deduplicated !== 'boolean') throw Error('Invalid queue acknowledgement');
+    return {queued:true,sent:false,deduplicated:result.deduplicated};
+  }
   if (!result || typeof result.sent !== 'boolean'
     || (result.deduplicated !== true && typeof result.allowed !== 'boolean')
     || (result.sent && result.deduplicated !== true && result.allowed !== true)) {

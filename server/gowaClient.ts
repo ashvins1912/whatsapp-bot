@@ -1,3 +1,4 @@
+import { trackedFetch } from './telemetry';
 import { validAudioPath, MAX_VOICE_BYTES } from './voiceReply.mjs';
 import { gowaSendMessageId } from './gowaWebhook.mjs';
 import { pinnedFetch } from './tlsPinning';
@@ -115,7 +116,7 @@ async function requestGowaJson(
   options: { method?: string; body?: string; headers?: Record<string, string> } = {}
 ): Promise<Record<string, unknown>> {
   const baseUrl = normalizeGowaBaseUrl(ctx.baseUrl);
-  const fetchFn = ctx.fetchImpl || (process.env.GOWA_TLS_PINS ? pinnedFetch(process.env.GOWA_TLS_PINS.split(',').map(p => p.trim()), process.env.GOWA_TLS_CA_PEM) : fetch);
+  const fetchFn = ctx.fetchImpl || trackedFetch('gowa_http',process.env.GOWA_TLS_PINS ? pinnedFetch(process.env.GOWA_TLS_PINS.split(',').map(p => p.trim()), process.env.GOWA_TLS_CA_PEM) : fetch);
   const normalizedPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
 
   const res = await fetchFn(`${baseUrl}${normalizedPath}`, {
@@ -182,7 +183,7 @@ async function fetchGowaQrImageAsDataUrl(
   const targetUrl = resolveGowaAssetUrl(ctx.baseUrl, trimmed);
   if (!targetUrl || new URL(targetUrl).origin !== new URL(ctx.baseUrl).origin) return null;
 
-  const fetchFn = ctx.fetchImpl || (process.env.GOWA_TLS_PINS ? pinnedFetch(process.env.GOWA_TLS_PINS.split(',').map(p => p.trim()), process.env.GOWA_TLS_CA_PEM) : fetch);
+  const fetchFn = ctx.fetchImpl || trackedFetch('gowa_http',process.env.GOWA_TLS_PINS ? pinnedFetch(process.env.GOWA_TLS_PINS.split(',').map(p => p.trim()), process.env.GOWA_TLS_CA_PEM) : fetch);
   try {
     const headers: Record<string, string> = {};
     if (ctx.basicAuth?.trim()) {
@@ -479,7 +480,7 @@ export async function sendGowaTextMessage(
 /** Only signed-event media paths on the operator-configured GOWA origin. */
 export async function fetchGowaVoiceAudio(ctx: GowaClientContext, device: string, audioPath: string): Promise<Buffer> {
   if (!validAudioPath(audioPath)) throw new Error('Invalid GOWA media path');
-  const fetchFn = ctx.fetchImpl || (process.env.GOWA_TLS_PINS ? pinnedFetch(process.env.GOWA_TLS_PINS.split(',').map(p => p.trim()), process.env.GOWA_TLS_CA_PEM) : fetch);
+  const fetchFn = ctx.fetchImpl || trackedFetch('gowa_http',process.env.GOWA_TLS_PINS ? pinnedFetch(process.env.GOWA_TLS_PINS.split(',').map(p => p.trim()), process.env.GOWA_TLS_CA_PEM) : fetch);
   const response = await fetchFn(normalizeGowaBaseUrl(ctx.baseUrl) + '/' + audioPath, {
     headers: buildGowaHeaders(ctx.basicAuth, {'X-Device-Id':device}),
     redirect:'error', signal:AbortSignal.timeout(5000),

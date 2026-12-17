@@ -128,7 +128,7 @@ test('deployment config keeps ingress, workflow route, v10.5 and shared signing 
   assert.ok(start.includes('n8n publish:workflow --id=RelayWAGowaInbound'));
   assert.ok(start.includes('sha256sum "$workflow"'));
   assert.ok(read('services/gowa/Dockerfile').includes(':v10.5.0'));
-  assert.ok(read('server.ts').includes("app.post('"+GOWA_INGRESS_PATH+"'"));
+  assert.ok(read('server/controllers/messaging.ts').includes("app.post('"+GOWA_INGRESS_PATH+"'"));
 });
 
 test('CI registry isolation sets runner-dependent paths within a step',()=>{
@@ -169,4 +169,12 @@ test('signed GOWA audio payload maps strict relative path and n8n forwards it wi
   }
   assert.equal(normalizeGowaWebhook({...event,payload:{...event.payload,is_from_me:true}}).kind,'ignored');
   assert.equal(normalizeGowaWebhook({...event,payload:{...event.payload,chat_id:'123@g.us'}}).kind,'ignored');
+});
+
+test('queue acknowledgement is not reported as a successful provider send',async()=>{
+  const response=()=>Promise.resolve(new Response(JSON.stringify({queued:true,sent:false,deduplicated:false}),{status:202}));
+  assert.deepEqual(await dispatchToN8n('http://n8n:5678/webhook/gowa-inbound','secret',{},response),
+    {queued:true,sent:false,deduplicated:false});
+  const invalid=()=>Promise.resolve(new Response(JSON.stringify({queued:true,sent:true}),{status:202}));
+  await assert.rejects(dispatchToN8n('http://n8n:5678/webhook/gowa-inbound','secret',{},invalid));
 });

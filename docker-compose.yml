@@ -86,7 +86,34 @@ services:
     networks:
       - voice_net
 
+  prometheus:
+    profiles: [observability]
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    secrets:
+      - metrics_token
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks:
+      - observability_net
+
+  jaeger:
+    profiles: [observability]
+    image: jaegertracing/all-in-one:1.62.0
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+      MEMORY_MAX_TRACES: 10000
+    ports:
+      - "127.0.0.1:16686:16686"
+    networks:
+      - observability_net
+
   relaywa:
+    stop_grace_period: 45s
     build:
       context: .
       dockerfile: Dockerfile
@@ -111,6 +138,11 @@ services:
       WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:?Set WHATSAPP_WEBHOOK_SECRET in .env}
       N8N_INBOUND_URL: http://n8n:5678/webhook/gowa-inbound
       GOWA_BASIC_AUTH: ${GOWA_BASIC_AUTH:?Set GOWA_BASIC_AUTH in .env}
+      INBOUND_QUEUE_ENABLED: ${INBOUND_QUEUE_ENABLED:-false}
+      TENANT_RLS_ENABLED: ${TENANT_RLS_ENABLED:-true}
+      TENANT_RLS_AUTO_PROVISION: ${TENANT_RLS_AUTO_PROVISION:-true}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}
       VOICE_ENABLED: ${VOICE_ENABLED:-false}
       VOICE_URL: http://voice:8090/recognize
       VOICE_INTERNAL_SECRET: ${VOICE_INTERNAL_SECRET:-}
@@ -131,15 +163,24 @@ services:
     networks:
       - relaywa_net
       - voice_net
+      - observability_net
 
 volumes:
   postgres_data:
   gowa_storage:
   n8n_data:
   relaywa_data:
+  prometheus_data:
 
 networks:
   relaywa_net:
     driver: bridge
   voice_net:
     internal: true
+
+  observability_net:
+    internal: true
+
+secrets:
+  metrics_token:
+    environment: METRICS_TOKEN

@@ -1,0 +1,136 @@
+/** Disposable PostgreSQL and real compiled API; local mock transport only.
+ * Refuses pre-existing application databases. Requires explicit opt-in.
+ */
+import assert from 'node:assert/strict';
+import pg from 'pg';
+import {spawn, type ChildProcess} from 'node:child_process';
+import {createServer,type Server} from 'node:http';
+import {createHmac} from 'node:crypto';
+import {once} from 'node:events';
+
+const database=process.env.ARCHITECTURE_TEST_DATABASE_URL;
+if(process.env.RELAYWA_ARCHITECTURE_TEST!=='1'||!database) throw Error('Explicit disposable database opt-in required');
+const url=new URL(database);
+if(!['localhost','127.0.0.1'].includes(url.hostname)) throw Error('Local disposable PostgreSQL required');
+const pool=new pg.Pool({connectionString:database});
+let api:ChildProcess|undefined;
+const listeners:Server[]=[];
+const key='fixture-encryption-key-32-characters';
+const secret='fixture-internal-secret-not-production';
+const signing='fixture-webhook-signing-not-production';
+const env={...process.env, NODE_ENV:'production',DATABASE_URL:database,DATABASE_SSL:'false',
+  JWT_SECRET:'fixture-jwt-not-production-123456789',DATA_ENCRYPTION_KEY:key,INTERNAL_N8N_SECRET:secret,
+  ADMIN_BOOTSTRAP_PASSCODE:'fixture-admin-only', CORS_ALLOWED_ORIGINS:'https://fixture.invalid',
+  WHATSAPP_WEBHOOK_SECRET:signing, GOWA_BASIC_AUTH:'fixture:fixture', GOWA_PRIVATE_HOST:'127.0.0.1',
+  GOWA_TLS_REQUIRED:'false',GOWA_TLS_PINS:'',VOICE_ENABLED:'false',GEMINI_API_KEY:'',
+  TENANT_RLS_ENABLED:'true',TENANT_RLS_AUTO_PROVISION:'true',INBOUND_QUEUE_ENABLED:'true',
+  RELAYWA_SPLIT_DEPLOYMENT:'true',METRICS_TOKEN:'fixture-metrics-token', OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:''};
+const delay=(ms:number)=>new Promise(r=>setTimeout(r,ms));
+async function poll<T>(fn:()=>Promise<T>,check:(v:T)=>boolean) {
+  for(let i=0;i<120;i++){try{const v=await fn();if(check(v))return v;}catch{}await delay(250);}
+  throw Error('Fixture timed out');
+}
+async function listen(server:Server){server.listen(0,'127.0.0.1');await once(server,'listening');listeners.push(server);return (server.address() as {port:number}).port;}
+const port=await listen(createServer((_req,res)=>res.end()));
+await new Promise<void>((resolve)=>listeners.pop()!.close(()=>resolve()));
+const origin='http://127.0.0.1:'+port;
+let sends=0;
+const traceBatches:any[]=[];
+async function start(){
+ api=spawn(process.execPath,['dist-server/server.mjs'],{env:{...env,PORT:String(port)},stdio:'inherit'});
+ await poll(()=>fetch(origin+'/api/health'),r=>r.ok);
+}
+async function stop(){
+ if(api && api.exitCode===null){const exit=once(api,'exit');api.kill('SIGTERM');await exit;}
+ api=undefined;
+}
+const post=(route:string,body:unknown,headers:Record<string,string>={})=>fetch(origin+route,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body)});
+const auth=(token:string)=>({authorization:'Bearer '+token});
+async function register(name:string){
+ const r=await post('/api/auth/register',{name,email:name+'@example.invalid',password:'FixtureOnly!123'});assert.equal(r.status,201);return await r.json() as any;
+}
+function signed(messageId:string,phone='15550000002'){
+ const event={event:'message',device_id:'architecture-a',payload:{id:messageId,chat_id:phone+'@s.whatsapp.net',from:phone+'@s.whatsapp.net',is_from_me:false,body:'PRCIE'}};
+ const raw=JSON.stringify(event),ts=String(Math.floor(Date.now()/1000));
+ return fetch(origin+'/api/webhooks/gowa/inbound',{method:'POST',headers:{'content-type':'application/json','x-webhook-timestamp':ts,
+  'x-hub-signature-256':'sha256='+createHmac('sha256',signing).update(raw).digest('hex'),
+  'x-webhook-signature-256':'sha256='+createHmac('sha256',signing).update(ts+'.'+raw).digest('hex')},body:raw});
+}
+try{
+ const existing=await pool.query("SELECT to_regclass('public.users') AS users");assert.equal(existing.rows[0].users,null,'Only a fresh database is allowed');
+ const gw=await listen(createServer(async(req,res)=>{
+  assert.equal(req.url,'/send/message');assert.equal(req.headers['x-device-id'],'architecture-a');
+  assert.match(String(req.headers.traceparent),/^00-[a-f0-9]{32}-[a-f0-9]{16}-01$/);
+  let b='';for await(const c of req)b+=c;const body=JSON.parse(b);
+  sends++;res.setHeader('content-type','application/json');
+  res.end(JSON.stringify(body.phone==='15550000003'?{code:'SUCCESS',results:{}}:{code:'SUCCESS',results:{message_id:'fixture-send-'+sends}}));
+ }));
+ const nw=await listen(createServer(async(req,res)=>{
+  assert.equal(req.url,'/webhook/gowa-inbound');
+  let b='';for await(const c of req)b+=c;
+  const reply=await post('/api/internal/n8n/process-and-send',JSON.parse(b),{'x-internal-secret':String(req.headers['x-internal-secret']),traceparent:String(req.headers.traceparent)});
+  res.writeHead(reply.status,{'content-type':'application/json'});res.end(await reply.text());
+ }));
+ const collector=await listen(createServer(async(req,res)=>{
+  assert.equal(req.url,'/v1/traces');let b='';for await(const chunk of req)b+=chunk;
+  traceBatches.push(JSON.parse(b));res.setHeader('content-type','application/json');res.end('{}');
+ }));
+ Object.assign(env,{OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:'http://127.0.0.1:'+collector+'/v1/traces',GOWA_BASE_URL:'http://127.0.0.1:'+gw,N8N_INBOUND_URL:'http://127.0.0.1:'+nw+'/webhook/gowa-inbound'});
+ await start();
+ const a=await register('fixture-a'),b=await register('fixture-b');
+ const devices=await pool.query("INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status,keyword_rules) VALUES($1,'architecture-a',true,'CONNECTED',$3),($2,'architecture-b',true,'CONNECTED',$3) RETURNING id,user_id",[a.user.id,b.user.id,JSON.stringify([{id:'price',trigger:'price',reply:'Fixture price',matchType:'contains'}])]);
+ const aid=devices.rows.find(r=>r.user_id===a.user.id).id,bid=devices.rows.find(r=>r.user_id===b.user.id).id;
+ const my=await fetch(origin+'/api/devices',{headers:auth(a.token)});assert.equal(my.status,200);
+ assert.equal((await my.json() as any).devices.length,1);
+ assert.equal((await fetch(origin+'/api/devices/'+bid+'/inbound-deliveries',{headers:auth(a.token)})).status,404);
+ assert.equal((await fetch(origin+'/api/admin/delivery-review',{headers:auth(a.token)})).status,403);
+ // Direct role controls prove database enforcement even if a repository forgets its WHERE.
+ const c=await pool.connect();
+ try {
+  await c.query('BEGIN');await c.query('SET LOCAL ROLE relaywa_tenant_scope');
+  assert.equal((await c.query('SELECT count(*)::int AS n FROM whatsapp_devices')).rows[0].n,0);
+  await c.query("SELECT set_config('relaywa.tenant_id',$1,true)",[a.user.id]);
+  assert.equal((await c.query('SELECT count(*)::int AS n FROM whatsapp_devices')).rows[0].n,1);
+  assert.equal((await c.query('UPDATE whatsapp_devices SET bot_active=false WHERE id=$1',[bid])).rowCount,0);
+  await assert.rejects(c.query("INSERT INTO whatsapp_devices(user_id,gowa_device_id) VALUES($1,'forged')",[b.user.id]),/row-level security/);
+ }finally{await c.query('ROLLBACK');c.release();}
+ await assert.rejects(pool.query("INSERT INTO message_logs(user_id,device_id,recipient_phone,direction,status) VALUES($1,$2,'fixture','OUTBOUND','SENT')",[a.user.id,bid]),/foreign key/);
+ // Signed ingress through mock n8n and actual API. Duplicate requests may be
+ // queued or already confirmed but must never produce a second send.
+ const results=await Promise.all([signed('architecture-1'),signed('architecture-1')]);
+ assert.ok(results.some(r=>r.status===202));
+ for(const r of results)assert.ok(r.ok);
+ const state=async(id:string)=>(await pool.query("SELECT state FROM inbound_jobs WHERE device_id='architecture-a' AND message_id=$1",[id])).rows[0]?.state;
+ await poll(()=>state('architecture-1'),x=>x==='SENT');assert.equal(sends,1);
+ assert.equal((await signed('architecture-2','15550000003')).status,202);
+ await poll(()=>state('architecture-2'),x=>x==='REVIEW');assert.equal(sends,2);
+ assert.equal((await signed('architecture-2','15550000003')).status,502);
+ const diag=await fetch(origin+'/api/devices/'+aid+'/inbound-deliveries',{headers:auth(a.token)});
+ assert.equal(diag.status,200);assert.equal((await diag.json() as any).jobs.length,2);
+ assert.equal((await fetch(origin+'/api/metrics')).status,401);
+ const metrics=await fetch(origin+'/api/metrics',{headers:auth('fixture-metrics-token')});assert.equal(metrics.status,200);
+ const txt=await metrics.text();assert.match(txt,/relaywa_queue_jobs\{state="SENT"\} 1/);assert.doesNotMatch(txt,/fixture-metrics-token|15550000002|architecture-a/);
+ await poll(async()=>traceBatches.flatMap(b=>b.resourceSpans.flatMap((r:any)=>r.scopeSpans.flatMap((s:any)=>s.spans))),spans=>spans.some((s:any)=>s.name==='queue_job')&&spans.some((s:any)=>s.name==='gowa_http')&&spans.some((s:any)=>s.name==='n8n_dispatch'));
+ const exported=JSON.stringify(traceBatches);
+ assert.doesNotMatch(exported,/fixture-internal-secret|fixture-metrics-token|15550000002|architecture-a|Fixture price/);
+ // Stop API; persist encrypted pending job and stale claimed item, then restart.
+ await stop();
+ process.env.DATA_ENCRYPTION_KEY=key;
+ const {encryptField,getFieldEncryptionKey}=await import('../../server/crypto');
+ const payload={device:'architecture-a',id:'architecture-restart',sender:'15550000002',message:'PRICE',currency:'USD'};
+ const encrypted=encryptField(JSON.stringify(payload),getFieldEncryptionKey(key));
+ await pool.query("INSERT INTO inbound_jobs(device_id,message_id,payload_enc) VALUES('architecture-a','architecture-restart',$1)",[encrypted]);
+ await pool.query("INSERT INTO inbound_jobs(device_id,message_id,payload_enc,state,updated_at) VALUES('architecture-a','architecture-stale','enc:v1:invalid','RUNNING',now()-interval '20 minutes')");
+ await start();
+ await poll(()=>state('architecture-restart'),x=>x==='SENT');
+ await poll(()=>state('architecture-stale'),x=>x==='REVIEW');
+ assert.equal(sends,3);
+ assert.equal((await pool.query("SELECT count(*)::int AS n FROM message_logs WHERE status='SENT'")).rows[0].n,2);
+ assert.equal((await pool.query('SELECT messages_used_this_cycle AS n FROM subscriptions WHERE user_id=$1',[a.user.id])).rows[0].n,3);
+ assert.equal((await pool.query("SELECT count(*)::int AS n FROM inbound_jobs WHERE payload_enc<>''")).rows[0].n,0);
+ console.log('ARCHITECTURE PASS: real PostgreSQL tenant RLS, composite FK, HTTP isolation, durable queue, duplicate/restart/uncertain send, authenticated metrics and propagated trace.');
+}finally{
+ await stop();
+ for(const s of listeners)await new Promise<void>(resolve=>s.close(()=>resolve()));
+ await pool.end();
+}

@@ -1,0 +1,143 @@
+import express from 'express';
+import { processInbound } from '../services/inbound';
+import { INBOUND_QUEUE_ENABLED } from '../services/queueWorker';
+import { enqueueInboundJob, deviceJobSnapshot, listUnresolvedJobs, listUnresolvedInboundDeliveries, listDeviceInboundDeliveries, consumeMessageQuota, findUserDevice, getSubscriptionByUserId } from '../db';
+import { currentTraceparent, trackedFetch } from '../telemetry';
+import { validAudioPath } from '../voiceReply.mjs';
+import { verifyGowaWebhook, normalizeGowaWebhook, dispatchToN8n } from '../gowaWebhook.mjs';
+import { composeAffectiveScenarioReply, type BotResponseLanguage, type BusinessMode } from '../../src/lib/affectiveEngine';
+import { matchKeywordIntelligent } from '../../src/lib/intelligentMatcher';
+import { INTERNAL_N8N_SECRET, GOWA_BASE_URL, GOWA_WEBHOOK_SECRET, N8N_INBOUND_URL, type AuthedRequest, type RawBodyRequest, authMiddleware, adminMiddleware, internalSecretMiddleware, resolveRequestCurrency } from '../runtime';
+
+export function registerMessagingRoutes(app: express.Express) {
+  app.get('/api/admin/delivery-review', authMiddleware, adminMiddleware, async (_req, res) => {
+    try { return res.json({deliveries:await listUnresolvedInboundDeliveries(),jobs:await listUnresolvedJobs()}); }
+    catch { return res.status(503).json({error:'Delivery review unavailable'}); }
+  });
+
+  app.get('/api/devices/:deviceId/inbound-deliveries', authMiddleware, async (req: AuthedRequest,res) => {
+    try {
+      const device=await findUserDevice(req.params.deviceId,req.user!.id);
+      if (!device || device.channel_type!=='WHATSAPP_GOWA') return res.status(404).json({error:'WhatsApp device not found'});
+      const sub=await getSubscriptionByUserId(req.user!.id);
+      return res.json({bot_active:device.bot_active,connection_status:device.connection_status,
+        keyword_count:device.keyword_rules.length,subscription_status:sub?.status,
+        quota_remaining:sub?Math.max(0,sub.monthly_message_limit-sub.messages_used_this_cycle):0,
+        deliveries:await listDeviceInboundDeliveries(device.gowa_device_id),jobs:await deviceJobSnapshot(device.gowa_device_id)});
+    } catch { return res.status(503).json({error:'Inbound diagnostics unavailable'}); }
+  });
+
+  // GOWA sends signed v10 webhooks here; authenticate raw bytes before forwarding.
+  app.post('/api/webhooks/gowa/inbound', async (req: RawBodyRequest, res) => {
+    if (!GOWA_WEBHOOK_SECRET || !N8N_INBOUND_URL) return res.status(503).json({error:'Inbound integration unavailable'});
+    if (!verifyGowaWebhook(req.rawBody, req.headers, GOWA_WEBHOOK_SECRET)) return res.status(401).json({error:'Invalid GOWA signature'});
+    const event = normalizeGowaWebhook(req.body);
+    if (event.kind === 'ignored') return res.json({ignored:true});
+    if (event.kind !== 'message') return res.status(400).json({error:'Invalid GOWA message'});
+    try {
+      const result=await dispatchToN8n(N8N_INBOUND_URL, INTERNAL_N8N_SECRET, event.body, trackedFetch("n8n_dispatch"));
+      return res.status(result.queued?202:200).json(result);
+    } catch {
+      return res.status(502).json({error:'n8n delivery execution not confirmed'});
+    }
+  });
+
+  app.post('/api/internal/n8n/process-and-send', internalSecretMiddleware, async (req, res) => {
+    const device = String(req.body?.gowa_device_id || '').trim();
+    const sender = String(req.body?.sender_phone || '').trim();
+    const message = String(req.body?.message_text || '').trim();
+    const id = String(req.body?.message_id || '').trim();
+    const audioPath = req.body?.audio_path;
+    const voice = audioPath !== undefined;
+    if (voice && (message || !validAudioPath(audioPath))) return res.status(400).json({error:'Invalid voice message'});
+    if (!device || device.length > 100 || !/^(?:\+?\d{5,15}|\d{5,20}@lid)$/.test(sender) || (!voice && !message) || message.length > 1000 || !id || id.length > 200) return res.status(400).json({error:'Invalid inbound message'});
+    if (!GOWA_BASE_URL) return res.status(503).json({error:'GOWA unavailable'});
+
+    const payload={device,id,sender,message,...(voice?{audioPath}:{}),currency:resolveRequestCurrency(req),traceparent:currentTraceparent()};
+    if(!INBOUND_QUEUE_ENABLED){
+      const result=await processInbound(payload);
+      return res.status(result.status).json(result.body);
+    }
+    try {
+      const job=await enqueueInboundJob(payload);
+      if(job.state==='UNKNOWN') return res.status(404).json({error:'Unknown WhatsApp device'});
+      if(job.state==='FULL') return res.status(503).json({error:'Inbound queue capacity exceeded'});
+      if(job.state==='SENT'||job.state==='SKIPPED') return res.json({sent:job.state==='SENT',deduplicated:true});
+      if(job.state==='REVIEW'||job.state==='PROCESSING'||job.state==='SENDING') return res.status(409).json({error:'Delivery requires reconciliation'});
+      return res.status(202).json({queued:true,sent:false,deduplicated:job.duplicate});
+    } catch {return res.status(503).json({error:'Queue unavailable'});}
+  });
+
+  app.post('/api/internal/n8n/authorize-and-reply', internalSecretMiddleware, async (req, res) => {
+    const gowaDeviceId = String(req.body?.gowa_device_id || '').trim().slice(0, 100);
+    const senderPhone = String(req.body?.sender_phone || '').trim().slice(0, 40);
+    const messageText = String(req.body?.message_text || '').trim().slice(0, 1000);
+    const idempotencyKey = String(
+      req.headers['x-idempotency-key'] || req.body?.message_id || req.body?.idempotency_key || ''
+    ).trim();
+
+    if (!gowaDeviceId || !senderPhone || !idempotencyKey) {
+      return res.status(400).json({ error: 'gowa_device_id, sender_phone and message id are required' });
+    }
+
+    try {
+      const result = await consumeMessageQuota(
+        gowaDeviceId,
+        senderPhone,
+        messageText,
+        idempotencyKey || undefined
+      );
+
+      if (!result.allowed) {
+        const statusCode = result.reason === 'QUOTA_EXCEEDED' ? 429 : 200;
+        return res.status(statusCode).json({
+          allowed: false,
+          reason: result.reason,
+          deduplicated: Boolean(result.deduplicated),
+          remaining_quota: result.remaining_quota ?? 0,
+        });
+      }
+
+      const businessMode: BusinessMode = result.business_mode || 'support';
+      const responseLanguage: BotResponseLanguage = result.response_language || 'auto';
+      const interactiveEnabled = result.interactive_buttons !== false;
+      const intelligent = matchKeywordIntelligent(messageText, result.keyword_rules || []);
+      const baseReply = result.matched_rule?.reply || result.welcome_message || '';
+      const scenario = composeAffectiveScenarioReply({
+        incomingText: messageText,
+        baseReply,
+        rules: result.keyword_rules || [],
+        businessMode,
+        responseLanguage,
+        interactiveButtonsEnabled: interactiveEnabled,
+        regionalCurrency: resolveRequestCurrency(req),
+      });
+
+      return res.json({
+        allowed: true,
+        deduplicated: Boolean(result.deduplicated),
+        plan_code: result.plan_code,
+        ai_enabled: result.ai_enabled,
+        welcome_message: result.welcome_message,
+        system_prompt: result.system_prompt,
+        keyword_rules: result.keyword_rules,
+        matched_rule: result.matched_rule,
+        matched_algorithm: intelligent.algorithm,
+        matched_confidence: intelligent.confidence,
+        adapted_reply_text: baseReply ? scenario.replyText : '',
+        affective_analysis: scenario.analysis,
+        interactive_options: scenario.interactiveOptions,
+        business_mode: businessMode,
+        response_language: responseLanguage,
+        remaining_quota: result.remaining_quota,
+        monthly_message_limit: result.monthly_message_limit,
+        messages_used_this_cycle: result.messages_used_this_cycle,
+      });
+    } catch (err) {
+      console.error('Internal n8n authorize error:', err);
+      return res.status(500).json({ error: 'Internal quota check failed' });
+    }
+  });
+
+
+}

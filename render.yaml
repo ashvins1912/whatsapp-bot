@@ -41,6 +41,14 @@ services:
         sync: false
       - key: N8N_INBOUND_URL
         sync: false
+      - key: INBOUND_QUEUE_ENABLED
+        value: "false"
+      - key: TENANT_RLS_ENABLED
+        value: "false"
+      - key: TENANT_RLS_AUTO_PROVISION
+        value: "false"
+      - key: METRICS_TOKEN
+        generateValue: true
       - key: GOWA_TLS_REQUIRED
         value: "true"
       - key: GOWA_TLS_PINS

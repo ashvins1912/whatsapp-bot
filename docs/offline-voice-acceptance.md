@@ -101,3 +101,6 @@ For live verification send configured English and Hindi words, silence/unrelated
 a repeated webhook, an inactive-bot event, and a low-quota event. Confirm one configured
 reply only for authorized commands, no quota usage for unrecognized speech, and no
 incorrect SENT status. Cross-language ambiguity is intentionally fail-closed.
+
+## Expanded corpus evaluation
+Use scripts/generate-voice-variants.sh and services/voice/evaluate_corpus.py with network disabled for controlled synthetic and consented local recordings. See [operator guide](architecture/OPERATIONS.md). Synthetic and human-speech evidence must be kept distinct.

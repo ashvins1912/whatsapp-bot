@@ -55,8 +55,10 @@ docker run -d --name "$gowa" --network "$net" --network-alias mock-gowa \
   --mount "type=bind,src=$PWD/tests/integration/mock-gowa.mjs,dst=/fixture.mjs,readonly" \
   --mount "type=bind,src=$VOICE_FIXTURES_DIR,dst=/fixtures,readonly" \
   --entrypoint node "$API_IMAGE" /fixture.mjs >/dev/null
+start_api() {
 docker run -d --name "$api" --network "$net" --network-alias relaywa \
   --mount "type=bind,src=$PWD/tests/integration/gowa-n8n-runtime.mjs,dst=/runtime.mjs,readonly" \
+  -e INBOUND_QUEUE_ENABLED="$1" -e TENANT_RLS_ENABLED=true -e TENANT_RLS_AUTO_PROVISION=true \
   -e DATABASE_URL=postgresql://postgres:fixture@pg:5432/relaywa -e DATABASE_SSL=false \
   -e JWT_SECRET=fixture-jwt-key-not-production-at-all -e DATA_ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
   -e ADMIN_BOOTSTRAP_PASSCODE=fixture-only -e CORS_ALLOWED_ORIGINS=https://fixture.invalid \
@@ -66,6 +68,8 @@ docker run -d --name "$api" --network "$net" --network-alias relaywa \
   -e VOICE_ENABLED=true -e VOICE_URL=http://voice:8090/recognize \
   -e VOICE_INTERNAL_SECRET=fixture-voice-internal-secret-only \
   -e N8N_INBOUND_URL=http://n8n:5678/webhook/gowa-inbound "$API_IMAGE" >/dev/null
+}
+start_api false
 for i in $(seq 1 60); do
   if docker exec "$api" node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then break; fi
   sleep 2
@@ -147,3 +151,22 @@ docker exec "$n8n" rm -f /tmp/relaywa-fixture-decrypted.json
 docker exec "$api" node -e "fetch('http://n8n:5678/webhook/gowa-inbound',{method:'POST',headers:{'content-type':'application/json','x-internal-secret':'fixture-internal-secret-no-production'},body:JSON.stringify({gowa_device_id:'fixture-device',sender_phone:'15550000002',message_text:'Hello',message_id:'id-1'})}).then(async r=>{const j=await r.json();if(!r.ok||j.deduplicated!==true||j.sent!==true)process.exit(1)}).catch(()=>process.exit(1))"
 echo "Persisted n8n key mismatch: strict rejection, local preservation, workflow reimport and credential decryption passed."
 echo "CI production integration with real offline recognition and synthetic GOWA delivery boundary passed."
+
+# Real n8n queue acknowledgement + provider confirmation through persisted worker.
+docker rm -f "$api" >/dev/null
+start_api true
+for i in $(seq 1 60); do
+  if docker exec "$api" node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then break; fi
+  sleep 2
+done
+docker exec "$api" node -e 'const a=require("node:assert/strict");fetch("http://n8n:5678/webhook/gowa-inbound",{method:"POST",headers:{"content-type":"application/json","x-internal-secret":"fixture-internal-secret-no-production"},body:JSON.stringify({gowa_device_id:"fixture-device",sender_phone:"15550000002",message_text:"pricing",message_id:"id-queue"})}).then(async r=>{a.ok(r.ok);a.deepEqual(await r.json(),{queued:true,sent:false,deduplicated:false})}).catch(e=>{console.error(e);process.exit(1)})'
+for i in $(seq 1 60); do
+  state=$(docker exec "$pg" psql -U postgres -d relaywa -At -c "SELECT state FROM inbound_jobs WHERE message_id='id-queue'")
+  if [ "$state" = SENT ]; then break; fi
+  sleep 1
+done
+test "$state" = SENT
+docker exec "$api" node -e 'const a=require("node:assert/strict");fetch("http://n8n:5678/webhook/gowa-inbound",{method:"POST",headers:{"content-type":"application/json","x-internal-secret":"fixture-internal-secret-no-production"},body:JSON.stringify({gowa_device_id:"fixture-device",sender_phone:"15550000002",message_text:"pricing",message_id:"id-queue"})}).then(async r=>{a.ok(r.ok);a.deepEqual(await r.json(),{sent:true,deduplicated:true})}).catch(e=>{console.error(e);process.exit(1)})'
+actual=$(docker exec "$pg" psql -U postgres -d relaywa -At -c "SELECT count(*) FROM inbound_delivery WHERE message_id='id-queue' AND state='SENT' AND provider_message_id IS NOT NULL")
+test "$actual" = 1
+echo "Real n8n queued acknowledgement, worker confirmation and duplicate gate passed."

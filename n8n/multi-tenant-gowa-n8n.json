@@ -33,6 +33,10 @@
             {
               "name": "Content-Type",
               "value": "application/json"
+            },
+            {
+              "name": "traceparent",
+              "value": "={{ $json.headers['traceparent'] || '' }}"
             }
           ]
         },

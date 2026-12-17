@@ -203,3 +203,30 @@ ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS payload_enc TEXT NOT NULL 
 ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS reply_enc TEXT NOT NULL DEFAULT '';
 ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS provider_message_id TEXT;
 ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS reason_code TEXT;
+
+-- Enforce ownership invariants even when a privileged system operation writes.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_device_tenant_key ON whatsapp_devices(id,user_id);
+DO $$
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='message_log_device_tenant_fk' AND conrelid='message_logs'::regclass) THEN
+   ALTER TABLE message_logs ADD CONSTRAINT message_log_device_tenant_fk FOREIGN KEY(device_id,user_id) REFERENCES whatsapp_devices(id,user_id);
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='followup_device_tenant_fk' AND conrelid='customer_followups'::regclass) THEN
+   ALTER TABLE customer_followups ADD CONSTRAINT followup_device_tenant_fk FOREIGN KEY(device_id,user_id) REFERENCES whatsapp_devices(id,user_id);
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='rule_device_tenant_fk' AND conrelid='followup_rules'::regclass) THEN
+   ALTER TABLE followup_rules ADD CONSTRAINT rule_device_tenant_fk FOREIGN KEY(device_id,user_id) REFERENCES whatsapp_devices(id,user_id);
+ END IF;
+END $$;
+
+-- PostgreSQL-owned durable queue. Payload is encrypted by the API before insert.
+CREATE TABLE IF NOT EXISTS inbound_jobs (
+ device_id TEXT NOT NULL, message_id TEXT NOT NULL,
+ state TEXT NOT NULL DEFAULT 'QUEUED' CHECK(state IN ('QUEUED','RUNNING','SENT','SKIPPED','REVIEW')),
+ payload_enc TEXT NOT NULL, claim_token UUID,
+ reason_code TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ PRIMARY KEY(device_id,message_id)
+);
+CREATE INDEX IF NOT EXISTS inbound_jobs_pending ON inbound_jobs(created_at) WHERE state='QUEUED';
+CREATE INDEX IF NOT EXISTS inbound_jobs_stale ON inbound_jobs(updated_at) WHERE state='RUNNING';

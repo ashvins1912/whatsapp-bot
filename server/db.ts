@@ -1,3 +1,4 @@
+import { scopedQuery, scopedConnect, tenantRlsEnabled, verifyTenantRole } from './tenantScope';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -299,14 +300,20 @@ export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; s
     pgPool = new Pool(config);
     const schemaPath = path.resolve(process.cwd(), 'backend/schema.sql');
     const schemaSql = fs.readFileSync(schemaPath, 'utf8');
-    await pgPool.query(schemaSql);
-    await pgPool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS supabase_uid TEXT UNIQUE;');
-    await pgPool.query('CREATE INDEX IF NOT EXISTS idx_users_supabase_uid ON users (supabase_uid);');
+    await scopedQuery(pgPool, schemaSql);
+    if (tenantRlsEnabled) {
+      if (process.env.TENANT_RLS_AUTO_PROVISION === 'true') {
+        await pgPool.query(fs.readFileSync(path.resolve(process.cwd(), 'backend/tenant-rls.sql'), 'utf8'));
+      }
+      await verifyTenantRole(pgPool);
+    }
+    await scopedQuery(pgPool, 'ALTER TABLE users ADD COLUMN IF NOT EXISTS supabase_uid TEXT UNIQUE;');
+    await scopedQuery(pgPool, 'CREATE INDEX IF NOT EXISTS idx_users_supabase_uid ON users (supabase_uid);');
     if (process.env.NODE_ENV !== 'production') await seedDemoDataPg(pgPool);
     return { engine: 'postgres', sslActive: Boolean(config.ssl) };
   }
 
-  if (process.env.NODE_ENV === 'production') throw new Error('Production requires PostgreSQL');
+  if (process.env.NODE_ENV === 'production' || tenantRlsEnabled) throw new Error('PostgreSQL required');
   const dataDir = path.resolve(process.cwd(), '.data');
   fs.mkdirSync(dataDir, { recursive: true });
   const dbPath = path.join(dataDir, 'relaywa.db');
@@ -742,7 +749,7 @@ async function seedDemoDataSqlite(db: DatabaseSync): Promise<void> {
 
 export async function findUserByEmail(email: string): Promise<UserRecord | null> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       'SELECT id, email, name, role, password_hash, failed_login_attempts, locked_until, created_at FROM users WHERE email = $1 LIMIT 1',
       [email]
     );
@@ -781,7 +788,7 @@ export async function findUserById(
   userId: string
 ): Promise<Omit<UserRecord, 'password_hash' | 'failed_login_attempts' | 'locked_until'> | null> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       'SELECT id, email, name, role, created_at FROM users WHERE id = $1 LIMIT 1',
       [userId]
     );
@@ -816,7 +823,7 @@ export async function recordFailedLoginAttempt(
   const lockIso = new Date(Date.now() + lockMinutes * 60 * 1000).toISOString();
 
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `UPDATE users
        SET failed_login_attempts = failed_login_attempts + 1,
            locked_until = CASE
@@ -856,12 +863,12 @@ export async function recordFailedLoginAttempt(
 export async function resetLoginAttempts(userId: string, upgradedHash?: string): Promise<void> {
   if (pgPool) {
     if (upgradedHash) {
-      await pgPool.query(
+      await scopedQuery(pgPool, 
         'UPDATE users SET failed_login_attempts = 0, locked_until = NULL, password_hash = $2 WHERE id = $1',
         [userId, upgradedHash]
       );
     } else {
-      await pgPool.query(
+      await scopedQuery(pgPool, 
         'UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = $1',
         [userId]
       );
@@ -894,7 +901,7 @@ export async function createUserWithFreeSubscription(
   const resetAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
 
   if (pgPool) {
-    const client = await pgPool.connect();
+    const client = await scopedConnect(pgPool);
     try {
       await client.query('BEGIN');
       const userRes = await client.query(
@@ -987,7 +994,7 @@ export async function upsertSupabaseUser(params: {
   const displayName = (params.name || email.split('@')[0] || 'Workspace User').trim().slice(0, 120);
 
   if (pgPool) {
-    const byUid = await pgPool.query(
+    const byUid = await scopedQuery(pgPool, 
       'SELECT id, email, name, role, created_at FROM users WHERE supabase_uid = $1 LIMIT 1',
       [params.supabaseUid]
     );
@@ -1004,7 +1011,7 @@ export async function upsertSupabaseUser(params: {
       return { user, subscription: sub!, isNew: false };
     }
 
-    const byEmail = await pgPool.query(
+    const byEmail = await scopedQuery(pgPool, 
       'SELECT id, email, name, role, created_at FROM users WHERE email = $1 LIMIT 1',
       [email]
     );
@@ -1013,7 +1020,7 @@ export async function upsertSupabaseUser(params: {
         throw new Error('SUPABASE_EMAIL_UNVERIFIED_CONFLICT');
       }
       const r = byEmail.rows[0];
-      await pgPool.query('UPDATE users SET supabase_uid = $2 WHERE id = $1', [r.id, params.supabaseUid]);
+      await scopedQuery(pgPool, 'UPDATE users SET supabase_uid = $2 WHERE id = $1', [r.id, params.supabaseUid]);
       const user = {
         id: String(r.id),
         email: String(r.email),
@@ -1027,7 +1034,7 @@ export async function upsertSupabaseUser(params: {
 
     const initialPlan = PLAN_DEFINITIONS.FREE;
     const resetAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
-    const client = await pgPool.connect();
+    const client = await scopedConnect(pgPool);
     try {
       await client.query('BEGIN');
       const userRes = await client.query(
@@ -1149,7 +1156,7 @@ export async function upsertSupabaseUser(params: {
 
 export async function hasAnyAdmin(): Promise<boolean> {
   if (pgPool) {
-    const res = await pgPool.query("SELECT 1 FROM users WHERE role = 'ADMIN' LIMIT 1");
+    const res = await scopedQuery(pgPool, "SELECT 1 FROM users WHERE role = 'ADMIN' LIMIT 1");
     return (res.rowCount || 0) > 0;
   }
   const row = sqliteDb!.prepare("SELECT 1 AS found FROM users WHERE role = 'ADMIN' LIMIT 1").get();
@@ -1163,14 +1170,14 @@ export async function createPlanRequest(
 ): Promise<PlanRequestRecord> {
   const now = new Date().toISOString();
   if (pgPool) {
-    const existing = await pgPool.query(
+    const existing = await scopedQuery(pgPool, 
       "SELECT id FROM plan_requests WHERE user_id = $1 AND status = 'PENDING' LIMIT 1",
       [userId]
     );
     if ((existing.rowCount || 0) > 0) {
       throw new Error('PENDING_REQUEST_EXISTS');
     }
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `INSERT INTO plan_requests (user_id, requested_plan, status, user_note)
        VALUES ($1, $2, 'PENDING', $3)
        RETURNING *`,
@@ -1220,7 +1227,7 @@ export async function createPlanRequest(
 
 export async function listUserPlanRequests(userId: string): Promise<PlanRequestRecord[]> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       'SELECT * FROM plan_requests WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20',
       [userId]
     );
@@ -1255,7 +1262,7 @@ export async function listUserPlanRequests(userId: string): Promise<PlanRequestR
 
 export async function cancelPlanRequest(requestId: string, userId: string): Promise<boolean> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       "DELETE FROM plan_requests WHERE id = $1 AND user_id = $2 AND status = 'PENDING'",
       [requestId, userId]
     );
@@ -1269,7 +1276,7 @@ export async function cancelPlanRequest(requestId: string, userId: string): Prom
 
 export async function listAllPlanRequestsForAdmin(): Promise<PlanRequestRecord[]> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `SELECT pr.*, u.email AS user_email, u.name AS user_name,
               s.plan_code AS current_plan, s.messages_used_this_cycle, s.monthly_message_limit,
               (SELECT COUNT(*)::int FROM whatsapp_devices d WHERE d.user_id = u.id) AS device_count
@@ -1339,7 +1346,7 @@ export async function reviewPlanRequest(params: {
   const now = new Date().toISOString();
 
   if (pgPool) {
-    const client = await pgPool.connect();
+    const client = await scopedConnect(pgPool);
     try {
       await client.query('BEGIN');
       const reqRes = await client.query(
@@ -1456,7 +1463,7 @@ export async function listAllTenantsForAdmin(): Promise<
   }>
 > {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `SELECT u.id, u.name, u.email, u.role, u.created_at,
               s.plan_code, s.messages_used_this_cycle, s.monthly_message_limit, s.max_devices,
               (SELECT COUNT(*)::int FROM whatsapp_devices d WHERE d.user_id = u.id) AS device_count
@@ -1522,7 +1529,7 @@ export async function createSessionRecord(params: {
   const refreshHash = sha256Hex(params.refreshToken);
 
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `INSERT INTO user_sessions (user_id, token_jti_hash, refresh_token_hash, ip_hash, user_agent_summary, expires_at)
        VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING *`,
@@ -1587,7 +1594,7 @@ export async function isSessionActiveByJti(jti: string): Promise<boolean> {
   const nowIso = new Date().toISOString();
 
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `UPDATE user_sessions
        SET last_seen_at = NOW()
        WHERE token_jti_hash = $1
@@ -1625,7 +1632,7 @@ export async function rotateRefreshSession(params: {
   const nowIso = new Date().toISOString();
 
   if (pgPool) {
-    const client = await pgPool.connect();
+    const client = await scopedConnect(pgPool);
     try {
       await client.query('BEGIN');
       const res = await client.query(
@@ -1715,7 +1722,7 @@ export async function revokeSessionByJti(jti: string): Promise<void> {
   const jtiHash = sha256Hex(jti);
   const nowIso = new Date().toISOString();
   if (pgPool) {
-    await pgPool.query('UPDATE user_sessions SET revoked_at = NOW() WHERE token_jti_hash = $1', [
+    await scopedQuery(pgPool, 'UPDATE user_sessions SET revoked_at = NOW() WHERE token_jti_hash = $1', [
       jtiHash,
     ]);
     return;
@@ -1734,12 +1741,12 @@ export async function revokeOtherUserSessions(
 
   if (pgPool) {
     const res = currentHash
-      ? await pgPool.query(
+      ? await scopedQuery(pgPool, 
           `UPDATE user_sessions SET revoked_at = NOW()
            WHERE user_id = $1 AND revoked_at IS NULL AND token_jti_hash <> $2`,
           [userId, currentHash]
         )
-      : await pgPool.query(
+      : await scopedQuery(pgPool, 
           `UPDATE user_sessions SET revoked_at = NOW()
            WHERE user_id = $1 AND revoked_at IS NULL`,
           [userId]
@@ -1778,7 +1785,7 @@ export async function listActiveUserSessions(
   const nowIso = new Date().toISOString();
 
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `SELECT id, token_jti_hash, ip_hash, user_agent_summary, created_at, last_seen_at, expires_at
        FROM user_sessions
        WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()
@@ -1824,7 +1831,7 @@ export async function recordSecurityEvent(params: {
 }): Promise<void> {
   const now = new Date().toISOString();
   if (pgPool) {
-    await pgPool.query(
+    await scopedQuery(pgPool, 
       `INSERT INTO security_audit_logs (user_id, event_type, ip_hash, detail)
        VALUES ($1, $2, $3, $4)`,
       [params.userId, params.eventType, params.ipHash, params.detail.slice(0, 240)]
@@ -1848,7 +1855,7 @@ export async function recordSecurityEvent(params: {
 
 export async function listSecurityEvents(userId: string, limit = 50): Promise<SecurityAuditRecord[]> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `SELECT id, user_id, event_type, ip_hash, detail, created_at
        FROM security_audit_logs
        WHERE user_id = $1
@@ -1892,7 +1899,7 @@ export async function listSecurityEvents(userId: string, limit = 50): Promise<Se
 
 export async function getSubscriptionByUserId(userId: string): Promise<SubscriptionRecord | null> {
   if (pgPool) {
-    const res = await pgPool.query('SELECT * FROM subscriptions WHERE user_id = $1 LIMIT 1', [userId]);
+    const res = await scopedQuery(pgPool, 'SELECT * FROM subscriptions WHERE user_id = $1 LIMIT 1', [userId]);
     if (res.rowCount === 0) return null;
     return mapPgSubscription(res.rows[0]);
   }
@@ -1904,7 +1911,7 @@ export async function getSubscriptionByUserId(userId: string): Promise<Subscript
 
 export async function countUserDevices(userId: string): Promise<number> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       'SELECT COUNT(*)::int AS total FROM whatsapp_devices WHERE user_id = $1',
       [userId]
     );
@@ -1924,7 +1931,7 @@ export async function updateSubscriptionPlan(
   const now = new Date().toISOString();
 
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `UPDATE subscriptions
        SET plan_code = $2,
            status = 'ACTIVE',
@@ -1964,7 +1971,7 @@ export async function updateSubscriptionPlan(
 
 export async function listUserDevices(userId: string): Promise<DeviceRecord[]> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `SELECT * FROM whatsapp_devices WHERE user_id = $1 ORDER BY created_at DESC`,
       [userId]
     );
@@ -1981,7 +1988,7 @@ export async function findUserDevice(
   userId: string
 ): Promise<DeviceRecord | null> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       'SELECT * FROM whatsapp_devices WHERE id = $1 AND user_id = $2 LIMIT 1',
       [deviceId, userId]
     );
@@ -1997,7 +2004,7 @@ export async function findChannelWithSecretsBySlug(
   gowaDeviceId: string
 ): Promise<{ device: DeviceRecord; secrets: ChannelCredentialsConfig } | null> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       'SELECT * FROM whatsapp_devices WHERE gowa_device_id = $1 LIMIT 1',
       [gowaDeviceId]
     );
@@ -2029,7 +2036,7 @@ export async function createDeviceRecord(
   const encryptedChannelCfg = encryptField(JSON.stringify(initialConfig), fieldKey);
 
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `INSERT INTO whatsapp_devices (user_id, gowa_device_id, channel_type, channel_config, connection_status, bot_active, keyword_rules)
        VALUES ($1, $2, $3, $4, $5, $6, '[]'::jsonb)
        RETURNING *`,
@@ -2071,7 +2078,7 @@ export async function updateDeviceConnection(
 ): Promise<void> {
   const now = new Date().toISOString();
   if (pgPool) {
-    await pgPool.query(
+    await scopedQuery(pgPool, 
       `UPDATE whatsapp_devices
        SET connection_status = $2,
            phone_number = COALESCE($3, phone_number),
@@ -2114,7 +2121,7 @@ export async function updateDeviceConfig(
   if (config.channel_credentials) {
     let existingSecrets: ChannelCredentialsConfig = {};
     if (pgPool) {
-      const cur = await pgPool.query(
+      const cur = await scopedQuery(pgPool, 
         'SELECT channel_config FROM whatsapp_devices WHERE id = $1 AND user_id = $2 LIMIT 1',
         [deviceId, userId]
       );
@@ -2172,7 +2179,7 @@ export async function updateDeviceConfig(
   }
 
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `UPDATE whatsapp_devices
        SET bot_active = $2,
            welcome_message = $3,
@@ -2229,7 +2236,7 @@ export async function updateDeviceConfig(
 
 export async function deleteDeviceRecord(deviceId: string, userId: string): Promise<boolean> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       'DELETE FROM whatsapp_devices WHERE id = $1 AND user_id = $2',
       [deviceId, userId]
     );
@@ -2243,7 +2250,7 @@ export async function deleteDeviceRecord(deviceId: string, userId: string): Prom
 
 export async function listMessageLogs(userId: string, limit = 100): Promise<MessageLogRecord[]> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `SELECT l.id, l.user_id, l.device_id, d.gowa_device_id, l.recipient_phone, l.direction, l.status, l.message_preview, l.created_at
        FROM message_logs l
        JOIN whatsapp_devices d ON d.id = l.device_id
@@ -2310,7 +2317,7 @@ export async function consumeMessageQuota(
   const legacyIdem = idempotencyKey?.trim().slice(0,128) || '';
 
   if (pgPool) {
-    const client = await pgPool.connect();
+    const client = await scopedConnect(pgPool);
     try {
       await client.query('BEGIN');
 
@@ -2695,7 +2702,7 @@ export async function consumeMessageQuota(
 
 export async function getPaymentProfile(userId: string): Promise<CustomerPaymentProfile> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       'SELECT config_enc, updated_at FROM payment_profiles WHERE user_id = $1 LIMIT 1',
       [userId]
     );
@@ -2737,7 +2744,7 @@ export async function upsertPaymentProfile(
   const now = new Date().toISOString();
 
   if (pgPool) {
-    await pgPool.query(
+    await scopedQuery(pgPool, 
       `INSERT INTO payment_profiles (user_id, config_enc, updated_at)
        VALUES ($1, $2, NOW())
        ON CONFLICT (user_id) DO UPDATE SET config_enc = EXCLUDED.config_enc, updated_at = NOW()`,
@@ -2760,7 +2767,7 @@ export async function upsertPaymentProfile(
 export async function listFollowupRules(userId: string): Promise<FollowupRuleConfig[]> {
   const defaults = createDefaultFollowupRules('');
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       'SELECT id, trigger_type, enabled, device_id, delay_hours, message_template, include_payment_modes, updated_at FROM followup_rules WHERE user_id = $1',
       [userId]
     );
@@ -2824,7 +2831,7 @@ export async function upsertFollowupRule(
   const now = new Date().toISOString();
 
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `INSERT INTO followup_rules (user_id, trigger_type, enabled, device_id, delay_hours, message_template, include_payment_modes, updated_at)
        VALUES ($1, $2, $3, NULLIF($4, '')::uuid, $5, $6, $7, NOW())
        ON CONFLICT (user_id, trigger_type) DO UPDATE
@@ -2930,7 +2937,7 @@ function mapFollowupTask(row: Record<string, unknown>): CustomerFollowupTask {
 
 export async function listCustomerFollowups(userId: string, limit = 60): Promise<CustomerFollowupTask[]> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `SELECT f.*, d.gowa_device_id
        FROM customer_followups f
        LEFT JOIN whatsapp_devices d ON d.id = f.device_id
@@ -2960,7 +2967,7 @@ export async function findCustomerFollowupById(
   userId: string
 ): Promise<CustomerFollowupTask | null> {
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `SELECT f.*, d.gowa_device_id
        FROM customer_followups f
        LEFT JOIN whatsapp_devices d ON d.id = f.device_id
@@ -3013,7 +3020,7 @@ export async function createCustomerFollowup(
   const sentAt = status === 'SENT' ? now : null;
 
   if (pgPool) {
-    const res = await pgPool.query(
+    const res = await scopedQuery(pgPool, 
       `INSERT INTO customer_followups (
          id, user_id, device_id, trigger_type, customer_name, customer_contact, order_id, product_name,
          amount_display, status, custom_payment_note, custom_qr_data_url, custom_payment_link, selected_payment_modes,
@@ -3093,7 +3100,7 @@ export async function updateCustomerFollowupStatus(
   const isSent = params.status === 'SENT';
 
   if (pgPool) {
-    await pgPool.query(
+    await scopedQuery(pgPool, 
       `UPDATE customer_followups
        SET status = $3,
            last_message_sent = COALESCE($4, last_message_sent),
@@ -3141,7 +3148,7 @@ export async function recordCustomerFeedbackByContact(
   const now = new Date().toISOString();
 
   if (pgPool) {
-    await pgPool.query(
+    await scopedQuery(pgPool, 
       `UPDATE customer_followups
        SET status = CASE WHEN status IN ('SENT', 'SCHEDULED') THEN 'REPLIED' ELSE status END,
            customer_feedback = $3
@@ -3170,7 +3177,7 @@ export async function recordCustomerFeedbackByContact(
 
 export async function deleteCustomerFollowup(userId: string, taskId: string): Promise<boolean> {
   if (pgPool) {
-    const res = await pgPool.query('DELETE FROM customer_followups WHERE id = $1 AND user_id = $2', [
+    const res = await scopedQuery(pgPool, 'DELETE FROM customer_followups WHERE id = $1 AND user_id = $2', [
       taskId,
       userId,
     ]);
@@ -3194,7 +3201,7 @@ export async function recordOutboundFollowupDispatch(params: {
   const now = new Date().toISOString();
 
   if (pgPool) {
-    const client = await pgPool.connect();
+    const client = await scopedConnect(pgPool);
     try {
       await client.query('BEGIN');
       const subRes = await client.query(
@@ -3274,9 +3281,9 @@ export async function recordOutboundFollowupDispatch(params: {
 
 export async function claimInboundDelivery(device: string, id: string, sender: string, message: string): Promise<string> {
   if (!pgPool) throw new Error('Durable delivery requires PostgreSQL');
-  const inserted = await pgPool.query("INSERT INTO inbound_delivery(device_id,message_id,state,payload_enc) VALUES($1,$2,'PROCESSING',$3) ON CONFLICT DO NOTHING RETURNING state", [device,id,encryptField(JSON.stringify({sender,message}),fieldKey)]);
+  const inserted = await scopedQuery(pgPool, "INSERT INTO inbound_delivery(device_id,message_id,state,payload_enc) VALUES($1,$2,'PROCESSING',$3) ON CONFLICT DO NOTHING RETURNING state", [device,id,encryptField(JSON.stringify({sender,message}),fieldKey)]);
   if (inserted.rowCount) return 'CLAIMED';
-  const existing = await pgPool.query("SELECT state FROM inbound_delivery WHERE device_id=$1 AND message_id=$2", [device,id]);
+  const existing = await scopedQuery(pgPool, "SELECT state FROM inbound_delivery WHERE device_id=$1 AND message_id=$2", [device,id]);
   return existing.rows[0]?.state || 'REVIEW';
 }
 export async function transitionInboundDelivery(device: string,id: string,from: string,to: string,providerId?: string,sender?: string,reason?: string): Promise<void> {
@@ -3284,12 +3291,12 @@ export async function transitionInboundDelivery(device: string,id: string,from: 
   const sql = 'UPDATE inbound_delivery SET state=$4,provider_message_id=COALESCE($5,provider_message_id),reason_code=COALESCE($6,reason_code),updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state=$3';
   const args = [device,id,from,to,providerId ?? null,reason ?? null];
   if (to !== 'SENT') {
-    const result = await pgPool.query(sql,args);
+    const result = await scopedQuery(pgPool, sql,args);
     if (result.rowCount !== 1) throw new Error('Delivery state conflict');
     return;
   }
   if (!providerId || !sender || from !== 'SENDING') throw new Error('Provider acknowledgement required');
-  const client = await pgPool.connect();
+  const client = await scopedConnect(pgPool);
   try {
     await client.query('BEGIN');
     const result = await client.query(sql,args);
@@ -3309,17 +3316,83 @@ export async function transitionInboundDelivery(device: string,id: string,from: 
 
 export async function prepareInboundSend(device:string,id:string,reply:string):Promise<void> {
  if (!pgPool) throw new Error('PostgreSQL required');
- const result=await pgPool.query("UPDATE inbound_delivery SET state='SENDING',reply_enc=$3,updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state='PROCESSING'",[device,id,encryptField(JSON.stringify({reply}),fieldKey)]);
+ const result=await scopedQuery(pgPool, "UPDATE inbound_delivery SET state='SENDING',reply_enc=$3,updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state='PROCESSING'",[device,id,encryptField(JSON.stringify({reply}),fieldKey)]);
  if(result.rowCount!==1) throw new Error('Delivery state conflict');
 }
 export async function listUnresolvedInboundDeliveries() {
  if (!pgPool) throw new Error('PostgreSQL required');
- const result=await pgPool.query("SELECT device_id,message_id,state,provider_message_id,reason_code,updated_at FROM inbound_delivery WHERE state='REVIEW' OR (state IN ('PROCESSING','SENDING') AND updated_at < NOW()-INTERVAL '10 minutes') ORDER BY updated_at LIMIT 200");
+ const result=await scopedQuery(pgPool, "SELECT device_id,message_id,state,provider_message_id,reason_code,updated_at FROM inbound_delivery WHERE state='REVIEW' OR (state IN ('PROCESSING','SENDING') AND updated_at < NOW()-INTERVAL '10 minutes') ORDER BY updated_at LIMIT 200");
  return result.rows;
 }
 
 export async function listDeviceInboundDeliveries(device: string) {
   if (!pgPool) throw new Error('PostgreSQL required');
-  const result=await pgPool.query('SELECT message_id,state,provider_message_id,reason_code,updated_at FROM inbound_delivery WHERE device_id=$1 ORDER BY updated_at DESC LIMIT 50',[device]);
+  const result=await scopedQuery(pgPool, 'SELECT message_id,state,provider_message_id,reason_code,updated_at FROM inbound_delivery WHERE device_id=$1 ORDER BY updated_at DESC LIMIT 50',[device]);
   return result.rows;
+}
+
+export type InboundJobPayload={device:string;id:string;sender:string;message:string;audioPath?:string;currency:string;traceparent?:string};
+export async function enqueueInboundJob(payload:InboundJobPayload) {
+  if(!pgPool)throw Error('PostgreSQL required for queue');
+  // Serialize admission, not processing. A global and per-device cap prevents
+  // unbounded pending backlog. Existing keys are returned even at capacity.
+  const c=await pgPool.connect();
+  try {
+    await c.query('BEGIN');
+    await c.query('SELECT pg_advisory_xact_lock(48192165)');
+    const d=await c.query("SELECT 1 FROM whatsapp_devices WHERE gowa_device_id=$1 AND channel_type='WHATSAPP_GOWA'",[payload.device]);
+    if(!d.rowCount){await c.query('ROLLBACK');return {state:'UNKNOWN',duplicate:false};}
+    const existing=await c.query('SELECT state FROM inbound_jobs WHERE device_id=$1 AND message_id=$2',[payload.device,payload.id]);
+    if(existing.rowCount){await c.query('COMMIT');return {state:String(existing.rows[0].state),duplicate:true};}
+    const ledger=await c.query('SELECT state FROM inbound_delivery WHERE device_id=$1 AND message_id=$2',[payload.device,payload.id]);
+    if(ledger.rowCount){await c.query('COMMIT');return {state:String(ledger.rows[0].state),duplicate:true};}
+    const capacity=await c.query("SELECT count(*)::int AS total,count(*) FILTER(WHERE device_id=$1)::int AS device FROM inbound_jobs WHERE state IN ('QUEUED','RUNNING')",[payload.device]);
+    if(capacity.rows[0].total>=10000||capacity.rows[0].device>=500){await c.query('ROLLBACK');return {state:'FULL',duplicate:false};}
+    await c.query("INSERT INTO inbound_jobs(device_id,message_id,payload_enc) VALUES($1,$2,$3)",[payload.device,payload.id,encryptField(JSON.stringify(payload),fieldKey)]);
+    await c.query('COMMIT');return {state:'QUEUED',duplicate:false};
+  } catch(e){await c.query('ROLLBACK').catch(()=>{});throw e;}finally{c.release();}
+}
+export async function claimQueuedJob() {
+  if(!pgPool)throw Error('PostgreSQL required for queue');
+  const result=await pgPool.query(`WITH pending AS (
+    SELECT device_id,message_id FROM inbound_jobs WHERE state='QUEUED' ORDER BY created_at,device_id,message_id
+    FOR UPDATE SKIP LOCKED LIMIT 1)
+    UPDATE inbound_jobs j SET state='RUNNING',claim_token=gen_random_uuid(),updated_at=now()
+    FROM pending p WHERE (j.device_id,j.message_id)=(p.device_id,p.message_id)
+    RETURNING j.device_id,j.message_id,j.claim_token,j.payload_enc`);
+  const row=result.rows[0];if(!row)return null;
+  let payload:InboundJobPayload|null=null;
+  try {const decoded=JSON.parse(decryptField(row.payload_enc,fieldKey));
+    if(decoded.device===row.device_id&&decoded.id===row.message_id)payload=decoded;}catch{}
+  return {device:String(row.device_id),id:String(row.message_id),token:String(row.claim_token),payload};
+}
+export async function finishQueuedJob(job:{device:string;id:string;token:string},state:'SENT'|'SKIPPED'|'REVIEW',reason?:string) {
+  if(!pgPool)throw Error('PostgreSQL required for queue');
+  // Remove encrypted content on terminal transition; the existing delivery
+  // ledger preserves its own reconciliation payload independently.
+  const result=await pgPool.query("UPDATE inbound_jobs SET state=$4,reason_code=$5,payload_enc='',updated_at=now() WHERE device_id=$1 AND message_id=$2 AND claim_token=$3 AND state='RUNNING'",[job.device,job.id,job.token,state,reason||null]);
+  if(result.rowCount!==1)throw Error('Queue claim no longer active');
+}
+export async function reviewStaleJobs() {
+  if(!pgPool)return;
+  // Never automatically retry an uncertain send. Resolve only confirmed ledger
+  // states, otherwise require review. This also covers API crash after send.
+  await pgPool.query(`UPDATE inbound_jobs j SET state=COALESCE(
+    (SELECT CASE WHEN d.state IN ('SENT','SKIPPED') THEN d.state ELSE 'REVIEW' END FROM inbound_delivery d WHERE d.device_id=j.device_id AND d.message_id=j.message_id),'REVIEW'),
+    payload_enc='',reason_code='STALE_CLAIM',updated_at=now() WHERE j.state='RUNNING' AND j.updated_at < now()-interval '10 minutes'`);
+}
+export async function queueSnapshot() {
+  if(!pgPool)return [];
+  return (await pgPool.query('SELECT state,count(*)::int AS count FROM inbound_jobs GROUP BY state ORDER BY state')).rows;
+}
+export async function deviceJobSnapshot(device:string) {
+  if(!pgPool)return [];
+  return (await scopedQuery(pgPool,'SELECT message_id,state,reason_code,updated_at FROM inbound_jobs WHERE device_id=$1 ORDER BY created_at DESC LIMIT 50',[device])).rows;
+}
+
+export async function databaseReady() { if(pgPool) await pgPool.query('SELECT 1'); else if(sqliteDb) sqliteDb.prepare('SELECT 1').get(); else throw Error('Database unavailable'); }
+
+export async function listUnresolvedJobs() {
+  if(!pgPool)return [];
+  return (await pgPool.query("SELECT device_id,message_id,state,reason_code,updated_at FROM inbound_jobs WHERE state='REVIEW' OR (state='RUNNING' AND updated_at<now()-interval '10 minutes') ORDER BY updated_at LIMIT 200")).rows;
 }
