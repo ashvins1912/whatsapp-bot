@@ -35,7 +35,7 @@ test('signature rejects missing, wrong, tampered, malformed, stale, and future r
   assert.equal(verifyGowaWebhook(raw,signed,secret,time-301000),false);
   assert.equal(verifyGowaWebhook(raw,signed,'',time),false);
 });
-test('filters outbound loops, group chat even when sender is individual, status, LID-only, media and other events', ()=>{
+test('filters outbound loops, group chat even when sender is individual, status, inconsistent LID, media and other events', ()=>{
   for (const patch of [{is_from_me:true},{chat_id:'123@g.us'},{chat_id:'status@broadcast'},
     {from:'123456789@lid'},{body:''},{body:undefined}]) {
     assert.equal(normalizeGowaWebhook({...fixture,payload:{...fixture.payload,...patch}}).kind,'ignored');
@@ -136,4 +136,21 @@ test('CI registry isolation sets runner-dependent paths within a step',()=>{
   assert.ok(!ci.includes('DOCKER_CONFIG: ${{ runner.temp }}'));
   assert.ok(ci.includes('DOCKER_CONFIG="$RUNNER_TEMP/relaywa-docker"'));
   assert.ok(ci.includes('>> "$GITHUB_ENV"'));
+});
+
+test('direct LID chats retain their complete address; never convert an LID into a phone number',()=>{
+  const lid='123456789012345@lid';
+  const p={...fixture.payload,from:lid,chat_id:lid};
+  const event=normalizeGowaWebhook({...fixture,payload:p});
+  assert.equal(event.kind,'message');
+  assert.equal(event.body.sender_phone,lid);
+  assert.equal(normalizeGowaWebhook({...fixture,payload:{...p,chat_id:'123@g.us'}}).kind,'ignored');
+  assert.equal(normalizeGowaWebhook({...fixture,payload:{...p,chat_id:'15550000002@s.whatsapp.net'}}).kind,'ignored');
+  assert.equal(normalizeGowaWebhook({...fixture,payload:{...fixture.payload,chat_id:lid,from_lid:lid}}).body.sender_phone,'15550000002');
+  assert.equal(normalizeGowaWebhook({...fixture,payload:{...fixture.payload,from:'1234567890123456@s.whatsapp.net'}}).kind,'ignored');
+});
+test('valid skipped response preserves reason without leaking arbitrary provider text',async()=>{
+  const call=(response)=>dispatchToN8n('http://n8n:5678'+N8N_PATH,'key',normalized,async()=>Response.json(response));
+  assert.deepEqual(await call({allowed:false,sent:false,reason:'BOT_INACTIVE'}),{sent:false,deduplicated:false,reason:'BOT_INACTIVE'});
+  assert.deepEqual(await call({allowed:false,sent:false,reason:'private text'}),{sent:false,deduplicated:false});
 });

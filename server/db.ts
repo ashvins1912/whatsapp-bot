@@ -2300,7 +2300,8 @@ export async function consumeMessageQuota(
   senderPhone: string,
   messagePreview = '',
   idempotencyKey?: string,
-  deferOutboundLog = false
+  deferOutboundLog = false,
+  allowDefaultReply = false
 ): Promise<QuotaConsumeResult> {
   const cleanIdem = idempotencyKey?.trim() ? crypto.createHash('sha256').update(JSON.stringify([gowaDeviceId, idempotencyKey.trim()])).digest('hex') : '';
 
@@ -2379,7 +2380,7 @@ export async function consumeMessageQuota(
       }
 
       // Avoid burning Free tier quota when no keyword rule matches and AI/welcome/payment is disabled
-      if (!matchedRule && !subAiEnabled && !decWelcome.trim() && !(isPaymentQuery && hasConfiguredPaymentModes)) {
+      if (!allowDefaultReply && !matchedRule && !subAiEnabled && !decWelcome.trim() && !(isPaymentQuery && hasConfiguredPaymentModes)) {
         await client.query('ROLLBACK');
         return {
           allowed: false,
@@ -2560,7 +2561,7 @@ export async function consumeMessageQuota(
       }
     }
 
-    if (!matchedRule && !subAiEnabled && !decWelcome.trim() && !(isPaymentQuery && hasConfiguredPaymentModes)) {
+    if (!allowDefaultReply && !matchedRule && !subAiEnabled && !decWelcome.trim() && !(isPaymentQuery && hasConfiguredPaymentModes)) {
       db.exec('ROLLBACK');
       return {
         allowed: false,
@@ -3264,10 +3265,10 @@ export async function claimInboundDelivery(device: string, id: string, sender: s
   const existing = await pgPool.query("SELECT state FROM inbound_delivery WHERE device_id=$1 AND message_id=$2", [device,id]);
   return existing.rows[0]?.state || 'REVIEW';
 }
-export async function transitionInboundDelivery(device: string,id: string,from: string,to: string,providerId?: string,sender?: string): Promise<void> {
+export async function transitionInboundDelivery(device: string,id: string,from: string,to: string,providerId?: string,sender?: string,reason?: string): Promise<void> {
   if (!pgPool) throw new Error('Durable delivery requires PostgreSQL');
-  const sql = 'UPDATE inbound_delivery SET state=$4,provider_message_id=COALESCE($5,provider_message_id),updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state=$3';
-  const args = [device,id,from,to,providerId ?? null];
+  const sql = 'UPDATE inbound_delivery SET state=$4,provider_message_id=COALESCE($5,provider_message_id),reason_code=COALESCE($6,reason_code),updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state=$3';
+  const args = [device,id,from,to,providerId ?? null,reason ?? null];
   if (to !== 'SENT') {
     const result = await pgPool.query(sql,args);
     if (result.rowCount !== 1) throw new Error('Delivery state conflict');
@@ -3299,6 +3300,12 @@ export async function prepareInboundSend(device:string,id:string,reply:string):P
 }
 export async function listUnresolvedInboundDeliveries() {
  if (!pgPool) throw new Error('PostgreSQL required');
- const result=await pgPool.query("SELECT device_id,message_id,state,provider_message_id,updated_at FROM inbound_delivery WHERE state='REVIEW' OR (state IN ('PROCESSING','SENDING') AND updated_at < NOW()-INTERVAL '10 minutes') ORDER BY updated_at LIMIT 200");
+ const result=await pgPool.query("SELECT device_id,message_id,state,provider_message_id,reason_code,updated_at FROM inbound_delivery WHERE state='REVIEW' OR (state IN ('PROCESSING','SENDING') AND updated_at < NOW()-INTERVAL '10 minutes') ORDER BY updated_at LIMIT 200");
  return result.rows;
+}
+
+export async function listDeviceInboundDeliveries(device: string) {
+  if (!pgPool) throw new Error('PostgreSQL required');
+  const result=await pgPool.query('SELECT message_id,state,provider_message_id,reason_code,updated_at FROM inbound_delivery WHERE device_id=$1 ORDER BY updated_at DESC LIMIT 50',[device]);
+  return result.rows;
 }

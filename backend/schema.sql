@@ -193,6 +193,7 @@ CREATE TABLE IF NOT EXISTS inbound_delivery (
  payload_enc TEXT NOT NULL DEFAULT '',
  reply_enc TEXT NOT NULL DEFAULT '',
  provider_message_id TEXT,
+ reason_code TEXT,
  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
  PRIMARY KEY(device_id,message_id)
 );
@@ -201,3 +202,4 @@ CREATE TABLE IF NOT EXISTS inbound_delivery (
 ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS payload_enc TEXT NOT NULL DEFAULT '';
 ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS reply_enc TEXT NOT NULL DEFAULT '';
 ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS provider_message_id TEXT;
+ALTER TABLE inbound_delivery ADD COLUMN IF NOT EXISTS reason_code TEXT;

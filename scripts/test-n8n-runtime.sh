@@ -55,7 +55,11 @@ docker exec "$api" node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>pr
 docker exec -i "$pg" psql -U postgres -d relaywa -v ON_ERROR_STOP=1 <<'SQL'
 INSERT INTO users(id,email,password_hash,name) VALUES('01000000-0000-4000-8000-000000000001','fixture@example.invalid','not-a-login','Fixture');
 INSERT INTO subscriptions(user_id) VALUES('01000000-0000-4000-8000-000000000001');
-INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status,welcome_message) VALUES('01000000-0000-4000-8000-000000000001','fixture-device',true,'CONNECTED','Fixture welcome');
+INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status,keyword_rules) VALUES('01000000-0000-4000-8000-000000000001','fixture-device',true,'CONNECTED','[{"id":"fixture-pricing","trigger":"pricing","reply":"Fixture price details","matchType":"contains"}]'::jsonb);
+INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status) VALUES('01000000-0000-4000-8000-000000000001','fixture-off',false,'CONNECTED');
+INSERT INTO users(id,email,password_hash,name) VALUES('01000000-0000-4000-8000-000000000002','limit@example.invalid','not-a-login','Limited Fixture');
+INSERT INTO subscriptions(user_id,monthly_message_limit) VALUES('01000000-0000-4000-8000-000000000002',0);
+INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status) VALUES('01000000-0000-4000-8000-000000000002','fixture-limit',true,'CONNECTED');
 SQL
 docker run -d --name "$n8n" --network "$net" --network-alias n8n \
   -e N8N_ENCRYPTION_KEY=fixture-n8n-encryption-key-not-production -e N8N_DIAGNOSTICS_ENABLED=false \
@@ -80,8 +84,8 @@ docker exec "$api" node -e "const u='http://real-gowa:3000';(async()=>{let h=awa
 docker exec "$api" node /runtime.mjs
 # Assert actual durable state, quota, and no false SENT log (failure stays REVIEW).
 actual=$(docker exec "$pg" psql -U postgres -d relaywa -At -v ON_ERROR_STOP=1 -c \
-  "SELECT state||':'||COALESCE(provider_message_id,'') FROM inbound_delivery ORDER BY message_id; SELECT messages_used_this_cycle FROM subscriptions; SELECT count(*) FROM message_logs WHERE status='SENT'; SELECT count(*) FROM inbound_delivery WHERE payload_enc LIKE 'enc:v1:%' AND reply_enc LIKE 'enc:v1:%';")
-expected=$'SENT:fixture-provider-1\nREVIEW:\n2\n1\n2'
+  "SELECT state||':'||COALESCE(provider_message_id,'') FROM inbound_delivery ORDER BY message_id; SELECT messages_used_this_cycle FROM subscriptions ORDER BY user_id; SELECT count(*) FROM message_logs WHERE status='SENT'; SELECT count(*) FROM inbound_delivery WHERE payload_enc LIKE 'enc:v1:%' AND reply_enc LIKE 'enc:v1:%'; SELECT reason_code FROM inbound_delivery WHERE state='SKIPPED' ORDER BY message_id;")
+expected=$'SENT:fixture-provider-1\nREVIEW:\nSENT:fixture-provider-2\nSENT:fixture-provider-3\nSKIPPED:\nSKIPPED:\n4\n0\n3\n4\nBOT_INACTIVE\nQUOTA_EXCEEDED'
 test "$actual" = "$expected" || { printf 'Unexpected fixture DB state:\n%s\n' "$actual"; exit 1; }
 # Verify persistent volume workflow stays active after restart.
 docker restart "$n8n" >/dev/null

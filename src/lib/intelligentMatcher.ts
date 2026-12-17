@@ -376,30 +376,32 @@ export function analyzeIntentsWithNegation(text: string): {
   substantiveIntents: IntentKey[];
   negatedIntents: IntentKey[];
 } {
-  const clean = transliterateToPhoneticLatin(text);
-  const tokens = clean.split(' ').filter(Boolean);
   const found: IntentKey[] = [];
   const negated = new Set<IntentKey>();
-
-  for (let idx = 0; idx < tokens.length; idx++) {
-    const tok = tokens[idx];
-    let matchedIntent = TOKEN_TO_INTENT.get(tok);
-    if (!matchedIntent) {
-      const sk = phoneticSkeleton(tok);
-      matchedIntent = sk ? SKELETON_TO_INTENT.get(sk) : undefined;
-    }
-    if (matchedIntent) {
-      if (!found.includes(matchedIntent)) {
-        found.push(matchedIntent);
+  // Punctuation and contrast boundaries end a local negation scope.
+  const clauses = text.replace(/\b(?:but|instead|however|lekin)\b/gi, ',').split(/[,;.!?।]+/);
+  for (const clause of clauses) {
+    const tokens = transliterateToPhoneticLatin(clause.replace(/don['’]t/gi,'dont')).split(' ').filter(Boolean);
+    for (let idx = 0; idx < tokens.length; idx++) {
+      const tok = tokens[idx];
+      let matchedIntent = TOKEN_TO_INTENT.get(tok);
+      if (!matchedIntent) {
+        const sk = phoneticSkeleton(tok);
+        matchedIntent = sk ? SKELETON_TO_INTENT.get(sk) : undefined;
       }
-      const prev1 = idx > 0 ? tokens[idx - 1] : '';
-      const prev2 = idx > 1 ? tokens[idx - 2] : '';
-      if (
-        (NEGATION_TOKENS.has(prev1) || NEGATION_TOKENS.has(prev2)) &&
-        matchedIntent !== 'greeting' &&
-        matchedIntent !== 'thanks'
-      ) {
-        negated.add(matchedIntent);
+      if (matchedIntent) {
+        if (!found.includes(matchedIntent)) {
+          found.push(matchedIntent);
+        }
+        const prev1 = idx > 0 ? tokens[idx - 1] : '';
+        const prev2 = idx > 1 ? tokens[idx - 2] : '';
+        if (
+          (NEGATION_TOKENS.has(prev1) || NEGATION_TOKENS.has(prev2)) &&
+          matchedIntent !== 'greeting' &&
+          matchedIntent !== 'thanks'
+        ) {
+          negated.add(matchedIntent);
+        }
       }
     }
   }
@@ -510,22 +512,87 @@ function collapseElongatedToken(tok: string): string {
   return tok.replace(/(.)\1+/g, '$1');
 }
 
+/** Preserve all scripts; normalize case, accents on Latin letters, punctuation and whitespace. */
+export function normalizeMatchingText(value: string): string {
+  return value.normalize('NFKC').toLowerCase().normalize('NFD')
+    .replace(/(\p{Script=Latin})\p{M}+/gu, '$1').normalize('NFC')
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' ');
+}
+
+export function characterNgramDice(a: string, b: string, n = 2): number {
+  const left = Array.from(a), right = Array.from(b);
+  if (!left.length || !right.length) return 0;
+  if (a === b) return 1;
+  if (left.length < n || right.length < n) return 0;
+  const counts = new Map<string, number>();
+  for (let i=0; i<=left.length-n; i++) {
+    const gram=left.slice(i,i+n).join('');
+    counts.set(gram,(counts.get(gram)||0)+1);
+  }
+  let overlap=0;
+  for (let i=0; i<=right.length-n; i++) {
+    const gram=right.slice(i,i+n).join('');
+    const remaining=counts.get(gram)||0;
+    if (remaining>0) { overlap++; counts.set(gram,remaining-1); }
+  }
+  return 2*overlap/(left.length+right.length-2*n+2);
+}
+
+function containsPhrase(message: string, trigger: string): boolean {
+  if (!trigger) return false;
+  if ((' '+message+' ').includes(' '+trigger+' ')) return true;
+  // Scripts which do not normally separate words with spaces require literal character containment.
+  return Array.from(trigger).length>=2 && /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{M}]+$/u.test(trigger)
+    && message.includes(trigger);
+}
+function supportsTransliteration(text: string): boolean {
+  return Array.from(text).every(ch => !/\p{L}/u.test(ch) || /[\p{Script=Latin}\p{Script=Devanagari}\p{Script=Arabic}]/u.test(ch));
+}
+function tokenSimilarity(a: string, b: string): number {
+  if (a === b) return 1;
+  if (!a || !b || a.length > 100 || b.length > 100) return 0;
+  // Length-two commands are deliberately literal except obvious repeated-letter elongation.
+  const ca=collapseElongatedToken(a), cb=collapseElongatedToken(b);
+  if (ca === cb && ca.length >= 2 && (/(.)\1{2,}/u.test(a) || a.length-b.length>1 || b.length-a.length>1 || (a.length!==b.length && ['hi','ok','hey','helo'].includes(ca)))) return 0.95;
+  if (Math.min(a.length,b.length) < 3 || Math.max(a.length,b.length)<4) return 0;
+  const maxLength=Math.max(a.length,b.length);
+  const maxEdits=maxLength<=7?1:2;
+  const dl=damerauLevenshteinSimilarity(a,b);
+  const edits=Math.round((1-dl)*maxLength);
+  if (edits>maxEdits) return 0;
+  const ngram=characterNgramDice(a,b);
+  const jw=jaroWinklerSimilarity(a,b);
+  // Edit-distance gate prevents high prefix-only or n-gram scores from overriding unrelated words.
+  return Math.min(0.95, Math.max(dl, 0.65*dl+0.25*jw+0.10*ngram));
+}
+function phraseSimilarity(message: string, trigger: string, exact: boolean): number {
+  const toks=message.split(' ').filter(Boolean).slice(0,200);
+  const target=trigger.split(' ').filter(Boolean);
+  if (!target.length || (exact && toks.length!==target.length) || toks.length<target.length) return 0;
+  let best=0;
+  const windows=exact?1:toks.length-target.length+1;
+  for (let offset=0; offset<windows; offset++) {
+    const scores=target.map((token,j)=>tokenSimilarity(toks[offset+j],token));
+    // Every phrase token must agree; one good token cannot satisfy a multi-word rule.
+    if (scores.some(score=>score<0.72)) continue;
+    best=Math.max(best,scores.reduce((sum,score)=>sum+score,0)/scores.length);
+  }
+  return best;
+}
+
 export function matchKeywordIntelligent(
   incomingText: string,
   rules: KeywordRule[]
 ): IntelligentMatchResult {
   const language = detectMessageLanguage(incomingText);
-  const rawLower = incomingText.trim().toLowerCase().replace(/^\/+/, '');
+  const rawLower = normalizeMatchingText(incomingText);
   const phoneticMsg = transliterateToPhoneticLatin(incomingText);
   const msgTokens = phoneticMsg.split(' ').filter(Boolean);
-  const filteredMsgTokens = msgTokens.filter((t) => !STOP_WORDS.has(t));
-  const activeTokens = filteredMsgTokens.length > 0 ? filteredMsgTokens : msgTokens;
-  const msgSkeletons = activeTokens.map((t) => phoneticSkeleton(t)).filter(Boolean);
+
   const intentAnalysis = analyzeIntentsWithNegation(incomingText);
-  const msgIntents =
-    intentAnalysis.substantiveIntents.length > 0
-      ? intentAnalysis.substantiveIntents
-      : intentAnalysis.allIntents;
+  const positiveSubstantive = intentAnalysis.substantiveIntents.filter(i=>!intentAnalysis.negatedIntents.includes(i));
+  const msgIntents = positiveSubstantive.length>0 ? positiveSubstantive
+    : intentAnalysis.allIntents.filter(i=>!intentAnalysis.negatedIntents.includes(i));
   const entities = extractCustomerEntities(incomingText);
   const algorithmProfile = selectScenarioProfile(incomingText, language, msgTokens);
 
@@ -545,129 +612,71 @@ export function matchKeywordIntelligent(
     };
   }
 
-  const scoredRules: Array<{ rule: KeywordRule; score: number; algo: MatchAlgorithm }> = [];
+  const scoredRules: Array<{ rule: KeywordRule; score: number; algo: MatchAlgorithm; trigger: string; intents: IntentKey[] }> = [];
 
-  for (const rule of rules) {
-    const rawTrigger = (rule.trigger || '').trim().toLowerCase().replace(/^\/+/, '');
-    if (!rawTrigger) continue;
-    const phoneticTrig = transliterateToPhoneticLatin(rawTrigger);
-    const trigTokens = phoneticTrig.split(' ').filter(Boolean);
-    const trigSkeletons = trigTokens.map((t) => phoneticSkeleton(t)).filter(Boolean);
+  for (const rule of rules.slice(0,50)) {
+    const rawTrigger = normalizeMatchingText(rule.trigger || '');
+    if (!rawTrigger || !rule.reply?.trim()) continue;
+    const exact = rule.matchType === 'exact';
+    const canTransliterate = supportsTransliteration(incomingText) && supportsTransliteration(rule.trigger);
+    const phoneticTrig = canTransliterate ? transliterateToPhoneticLatin(rawTrigger) : '';
     const trigIntents = inferMessageIntents(rawTrigger);
-
-    let score = 0;
-    let algo: MatchAlgorithm | null = null;
-
-    if (rule.matchType === 'exact') {
-      if (rawLower === rawTrigger || (phoneticMsg && phoneticMsg === phoneticTrig)) {
-        score = 1.0;
-        algo = 'exact';
-      } else if (
-        msgTokens.length === trigTokens.length &&
-        msgSkeletons.join(' ') === trigSkeletons.join(' ') &&
-        trigSkeletons.join('').length >= 3
-      ) {
-        score = 0.92;
-        algo = 'phonetic_hinglish';
-      } else {
-        const dlSim = damerauLevenshteinSimilarity(phoneticMsg, phoneticTrig);
-        const jwSim = jaroWinklerSimilarity(collapseElongatedToken(phoneticMsg), phoneticTrig);
-        const bestSim = Math.max(dlSim, jwSim * 0.96);
-        if (bestSim >= 0.84) {
-          score = bestSim;
-          algo = 'fuzzy_levenshtein';
-        }
-      }
+    let score=0;
+    let algo: MatchAlgorithm | null=null;
+    const fullEquality=rawLower===rawTrigger;
+    const negated=trigIntents.length>0 && trigIntents.every(intent=>intentAnalysis.negatedIntents.includes(intent));
+    if (fullEquality) { score=1; algo='exact'; }
+    else if (negated) continue;
+    else if (canTransliterate && phoneticTrig && phoneticMsg && phoneticMsg===phoneticTrig) { score=0.99; algo='exact'; }
+    else if (!exact && (containsPhrase(rawLower,rawTrigger)
+      || (canTransliterate && phoneticTrig && containsPhrase(phoneticMsg,phoneticTrig)))) {
+      score=0.97; algo='substring';
     } else {
-      // 1. Exact or direct substring
-      if (rawLower === rawTrigger || phoneticMsg === phoneticTrig) {
-        score = 1.0;
-        algo = 'exact';
-      } else if (rawLower.includes(rawTrigger) || (phoneticTrig && phoneticMsg.includes(phoneticTrig))) {
-        score = 0.96;
-        algo = 'substring';
-      } else {
-        // 2. Phonetic & Hinglish consonant skeleton matching
-        let phoneticHits = 0;
-        for (const tSk of trigSkeletons) {
-          if (tSk.length < 2) continue;
-          if (
-            msgSkeletons.some(
-              (mSk) =>
-                mSk === tSk ||
-                (mSk.length >= 4 && tSk.length >= 4 && damerauLevenshteinSimilarity(mSk, tSk) >= 0.85)
-            )
-          ) {
-            phoneticHits++;
-          }
-        }
-        if (trigSkeletons.length > 0 && phoneticHits === trigSkeletons.length) {
-          score = algorithmProfile === 'phonetic_multilingual' ? 0.93 : 0.9;
-          algo = 'phonetic_hinglish';
-        }
+      const lexical=phraseSimilarity(rawLower,rawTrigger,exact);
+      const translit=canTransliterate && phoneticMsg && phoneticTrig ? phraseSimilarity(phoneticMsg,phoneticTrig,exact):0;
+      const fuzzy=Math.max(lexical,translit);
+      if (fuzzy>=0.76) { score=fuzzy; algo='fuzzy_levenshtein'; }
 
-        // 3. Semantic cross-lingual intent bridge (adaptive threshold by scenario profile)
-        if (score < 0.89 && trigIntents.length > 0) {
-          const sharedIntent = trigIntents.find((ti) => msgIntents.includes(ti));
-          if (sharedIntent) {
-            // Boost primary substantive intent over secondary intents
-            const intentRank = msgIntents.indexOf(sharedIntent);
-            const rankBoost = intentRank === 0 ? 0.02 : 0;
-            const baseIntentScore =
-              algorithmProfile === 'phonetic_multilingual'
-                ? 0.9
-                : algorithmProfile === 'conversational_multi'
-                  ? 0.88
-                  : 0.85;
-            if (baseIntentScore + rankBoost > score) {
-              score = baseIntentScore + rankBoost;
-              algo = 'semantic_intent';
-            }
-          }
-        }
-
-        // 4. Hybrid Damerau-Levenshtein + Jaro-Winkler typo recovery
-        if (score < 0.84 && trigTokens.length > 0) {
-          let totalBestSim = 0;
-          let matchedTokens = 0;
-          for (const tTok of trigTokens) {
-            if (tTok.length < 4) continue;
-            matchedTokens++;
-            let maxTokSim = 0;
-            for (const mTok of activeTokens) {
-              const collapsedM = collapseElongatedToken(mTok);
-              const dl = damerauLevenshteinSimilarity(mTok, tTok);
-              const dlCollapsed = damerauLevenshteinSimilarity(collapsedM, tTok);
-              const jw = jaroWinklerSimilarity(collapsedM, tTok);
-              const combined = Math.max(dl, dlCollapsed, algorithmProfile === 'typo_noisy' ? jw * 0.94 : jw * 0.9);
-              if (combined > maxTokSim) maxTokSim = combined;
-            }
-            totalBestSim += maxTokSim;
-          }
-          const avgSim = matchedTokens > 0 ? totalBestSim / matchedTokens : 0;
-          if (avgSim >= 0.78 && avgSim > score) {
-            score = avgSim;
-            algo = 'fuzzy_levenshtein';
+      // Only use phonetic skeletons in supported phonetic/multilingual contexts; match contiguous windows.
+      if (canTransliterate && phoneticTrig && phoneticMsg && algorithmProfile==='phonetic_multilingual') {
+        const target=phoneticTrig.split(' ').filter(Boolean);
+        const source=phoneticMsg.split(' ').filter(Boolean);
+        const targetSkeletons=target.map(phoneticSkeleton);
+        const windows=exact?(source.length===target.length?1:0):Math.max(0,source.length-target.length+1);
+        for(let i=0;i<windows;i++){
+          if(targetSkeletons.every((sk,j)=>sk.length>=3 && source[i+j]?.length>=4 && sk===phoneticSkeleton(source[i+j])) && score<0.92) {
+            score=0.92; algo='phonetic_hinglish'; break;
           }
         }
       }
+      if (!exact && score<0.84 && trigIntents.length>0) {
+        const sharedIntent=trigIntents.find(intent=>msgIntents.includes(intent));
+        if(sharedIntent) {
+          const candidate=(algorithmProfile==='phonetic_multilingual'?0.9:algorithmProfile==='conversational_multi'?0.88:0.85)+(msgIntents.indexOf(sharedIntent)===0?0.02:0);
+          if(candidate>score){score=candidate;algo='semantic_intent';}
+        }
+      }
     }
-
-    if (score >= 0.76 && algo) {
-      scoredRules.push({ rule, score, algo });
-    }
+    if (score>=0.76 && algo) scoredRules.push({rule,score,algo,trigger:rawTrigger,intents:trigIntents});
   }
 
-  scoredRules.sort((a, b) => b.score - a.score);
-  const best = scoredRules[0] || null;
-  const secondCandidate =
-    scoredRules.find(
-      (candidate) =>
-        best &&
-        candidate.rule.id !== best.rule.id &&
-        candidate.score >= 0.84 &&
-        candidate.rule.reply.trim() !== best.rule.reply.trim()
-    ) || null;
+  scoredRules.sort((a,b)=>b.score-a.score || b.trigger.length-a.trigger.length || a.rule.id.localeCompare(b.rule.id));
+  let best=scoredRules[0] || null;
+  const competing=scoredRules[1];
+  // A near-tie of nonliteral alternatives with different answers is ambiguous, not a confident reply.
+  const independent=(a:typeof scoredRules[number],b:typeof scoredRules[number])=>{
+    const shared=a.intents.some(intent=>b.intents.includes(intent));
+    if(shared || containsPhrase(a.trigger,b.trigger) || containsPhrase(b.trigger,a.trigger)) return false;
+    const literalA=a.algo==='exact'||a.algo==='substring';
+    const literalB=b.algo==='exact'||b.algo==='substring';
+    return (literalA && literalB) || (a.intents.some(i=>msgIntents.includes(i)) && b.intents.some(i=>msgIntents.includes(i)));
+  };
+  if(best && competing && best.score<0.96 && best.score-competing.score<0.06 &&
+    best.rule.reply.trim()!==competing.rule.reply.trim() && !independent(best,competing)) best=null;
+  const secondCandidate = best ? scoredRules.find(candidate=>
+    candidate.rule.id!==best!.rule.id && candidate.score>=0.84 &&
+    candidate.rule.reply.trim()!==best!.rule.reply.trim() && independent(best!,candidate)
+  ) || null : null;
 
   return {
     rule: best?.rule || null,

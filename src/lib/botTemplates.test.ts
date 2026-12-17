@@ -50,3 +50,13 @@ test('buildLogsCsv produces RFC4180 CSV with header and sanitized rows', () => {
   assert.equal(rows.length, 2);
   assert.ok(rows[1].includes(`"'=HYPERLINK(""http://evil.test"",""click"")"`));
 });
+
+test('WhatsApp dry-run matches active webhook fallback without enabling paid AI or custom greeting',()=>{
+  const rules=BOT_PRESET_TEMPLATES[0].keyword_rules;
+  const hit=simulateBotDryRun('PRICIGN',rules,false,'','',{allowDefaultReply:true});
+  assert.equal(hit.route,'keyword');
+  const miss=simulateBotDryRun('unmatched zebra',rules,false,'','',{allowDefaultReply:true,responseLanguage:'en'});
+  assert.equal(miss.wouldSend,true);
+  assert.equal(miss.route,'welcome');
+  assert.equal(miss.replyText,'Thanks for your message. Could you share a little more about what you need?');
+});

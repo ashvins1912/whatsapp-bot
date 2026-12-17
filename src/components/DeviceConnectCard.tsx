@@ -1623,6 +1623,7 @@ export function DeviceConnectCard({
                       responseLanguage,
                       interactiveButtonsEnabled: interactiveButtons,
                       regionalCurrency: currency,
+                      allowDefaultReply: configDevice?.channel_type === 'WHATSAPP_GOWA',
                     }
                   );
                   return (
@@ -1636,7 +1637,7 @@ export function DeviceConnectCard({
                               : preview.route === 'ai_agent'
                                 ? 'Smart AI Assistant'
                                 : preview.route === 'welcome'
-                                  ? 'Welcome Greeting'
+                                  ? welcomeMessage.trim() ? 'Welcome Greeting' : 'Default acknowledgement'
                                   : 'Suggested Preview'}
                           </strong>
                         </span>
@@ -1645,7 +1646,7 @@ export function DeviceConnectCard({
                             preview.wouldSend ? 'text-emerald-700' : 'text-slate-500'
                           }`}
                         >
-                          {preview.wouldSend ? t('dry_run_would_reply') : t('dry_run_zero_quota')}
+                          {!botActive ? 'Bot is off — preview only' : preview.wouldSend ? t('dry_run_would_reply') : t('dry_run_zero_quota')}
                         </span>
                       </div>
 

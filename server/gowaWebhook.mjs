@@ -20,7 +20,7 @@ export function verifyGowaWebhook(raw, headers, secret, now = Date.now()) {
     && validSignature(headers['x-webhook-signature-256'], freshMac);
 }
 
-// Only verified one-to-one text messages with resolvable phone JIDs are eligible.
+// Only verified one-to-one text messages with a confirmed phone or direct LID JID are eligible.
 export function normalizeGowaWebhook(event) {
   if (!event || typeof event !== 'object' || typeof event.event !== 'string') return { kind: 'invalid' };
   if (event.event !== 'message') return { kind: 'ignored' };
@@ -28,15 +28,21 @@ export function normalizeGowaWebhook(event) {
   if (!p || typeof p !== 'object' || typeof p.is_from_me !== 'boolean') return { kind: 'invalid' };
   if (p.is_from_me) return { kind: 'ignored' };
   if (typeof p.chat_id !== 'string' || typeof p.from !== 'string') return { kind: 'invalid' };
-  const direct = /^(\d{5,20})@s\.whatsapp\.net$/;
+  const direct = /^(\d{5,15})@s\.whatsapp\.net$/;
+  const lid = /^\d{5,20}@lid$/;
   const sender = direct.exec(p.from);
-  if (!direct.test(p.chat_id) || !sender) return { kind: 'ignored' };
+  // The LID user part is NOT a phone number. Pass the complete JID only when
+  // the signed event identifies the same direct LID chat (or a resolved phone sender).
+  let recipient;
+  if (sender && (direct.test(p.chat_id) || (lid.test(p.chat_id) && p.from_lid===p.chat_id))) recipient=sender[1];
+  else if (lid.test(p.from) && p.chat_id===p.from) recipient=p.from;
+  else return { kind: 'ignored' };
   if (typeof p.body !== 'string' || !p.body.trim()) return { kind: 'ignored' };
   if (typeof event.device_id !== 'string' || !event.device_id.trim() || event.device_id.length > 100
     || event.device_id !== event.device_id.trim() || typeof p.id !== 'string' || !p.id.trim()
     || p.id !== p.id.trim() || p.id.length > 200 || p.body.trim().length > 1000) return { kind: 'invalid' };
   return { kind: 'message', body: {
-    gowa_device_id: event.device_id, sender_phone: sender[1], message_text: p.body.trim(), message_id: p.id
+    gowa_device_id: event.device_id, sender_phone: recipient, message_text: p.body.trim(), message_id: p.id
   }};
 }
 
@@ -62,7 +68,8 @@ export async function dispatchToN8n(url, secret, body, fetchImpl = fetch) {
     || (result.sent && result.deduplicated !== true && result.allowed !== true)) {
     throw new Error('Invalid n8n delivery acknowledgement');
   }
-  return { sent: result.sent, deduplicated: result.deduplicated === true };
+  const reason=typeof result.reason==='string' && /^[A-Z0-9_]{1,64}$/.test(result.reason) ? result.reason : undefined;
+  return { sent: result.sent, deduplicated: result.deduplicated === true, ...(reason ? {reason}: {}) };
 }
 
 export function deliveryKey(device, id) {

@@ -5,8 +5,8 @@ const api='http://127.0.0.1:3000';
 const webhook=api+'/api/webhooks/gowa/inbound';
 const workflow='http://n8n:5678/webhook/gowa-inbound';
 const secret='fixture-gowa-signing-secret-no-production';
-const payload=(id,phone='15550000002')=>({event:'message',device_id:'fixture-device',
-  payload:{id,chat_id:phone+'@s.whatsapp.net',from:phone+'@s.whatsapp.net',is_from_me:false,body:'Hello'}});
+const payload=(id,phone='15550000002',body='PRICIGN')=>({event:'message',device_id:'fixture-device',
+  payload:{id,chat_id:phone.includes('@')?phone:phone+'@s.whatsapp.net',from:phone.includes('@')?phone:phone+'@s.whatsapp.net',is_from_me:false,body}});
 const post=(url,body,headers={})=>fetch(url,{method:'POST',headers:{'content-type':'application/json',...headers},body:typeof body==='string'?body:JSON.stringify(body),signal:AbortSignal.timeout(40000)});
 function signed(event,age=0) {
   const raw=JSON.stringify(event), ts=String(Math.floor(Date.now()/1000)-age);
@@ -33,5 +33,15 @@ assert.equal(repeated.status,200);
 assert.deepEqual(await repeated.json(),{sent:true,deduplicated:true});
 assert.equal((await signed(payload('id-2','15550000003'))).status,502);
 assert.equal((await signed(payload('id-2','15550000003'))).status,502);
-assert.deepEqual(await (await fetch('http://mock-gowa:3000/counts')).json(),{requests:2,accepted:1});
+const fallback=await signed(payload('id-3','15550000002','unmatched zebra'));
+assert.equal(fallback.status,200);
+assert.deepEqual(await fallback.json(),{sent:true,deduplicated:false});
+const lid=await signed(payload('id-4','123456789012345@lid','pRiCiNg'));
+assert.equal(lid.status,200);
+assert.deepEqual(await lid.json(),{sent:true,deduplicated:false});
+const inactive=payload('id-5');inactive.device_id='fixture-off';
+assert.deepEqual(await (await signed(inactive)).json(),{sent:false,deduplicated:false,reason:'BOT_INACTIVE'});
+const limited=payload('id-6');limited.device_id='fixture-limit';
+assert.deepEqual(await (await signed(limited)).json(),{sent:false,deduplicated:false,reason:'QUOTA_EXCEEDED'});
+assert.deepEqual(await (await fetch('http://mock-gowa:3000/counts')).json(),{requests:4,accepted:3,keyword:1,fallback:1,lid:1});
 console.log('Runtime contract passed: signed ingress, real n8n execution, replay, unauthorized, loop/group, false provider acknowledgement.');

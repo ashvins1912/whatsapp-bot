@@ -1,5 +1,5 @@
 import { verifyGowaWebhook, normalizeGowaWebhook, validateN8nInboundUrl, dispatchToN8n, deliveryKey, gowaSendMessageId } from './server/gowaWebhook.mjs';
-import { claimInboundDelivery, transitionInboundDelivery, prepareInboundSend, listUnresolvedInboundDeliveries } from './server/db';
+import { claimInboundDelivery, transitionInboundDelivery, prepareInboundSend, listUnresolvedInboundDeliveries, listDeviceInboundDeliveries } from './server/db';
 import 'dotenv/config';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
@@ -112,6 +112,7 @@ import {
   buildInteractiveOptions,
   buildSmartContextualFallback,
   composeAffectiveScenarioReply,
+  defaultWhatsAppReply,
   isValidBotResponseLanguage,
   isValidBusinessMode,
   type AffectiveAnalysis,
@@ -706,6 +707,7 @@ async function executeChannelReply(params: {
   messageText: string;
   idempotencyKey?: string;
   deferOutboundLog?: boolean;
+  allowDefaultReply?: boolean;
   regionalCurrency?: SupportedCurrencyCode;
 }): Promise<
   | {
@@ -734,7 +736,8 @@ async function executeChannelReply(params: {
     params.senderPhone,
     params.messageText,
     params.idempotencyKey,
-    params.deferOutboundLog
+    params.deferOutboundLog,
+    params.allowDefaultReply
   );
 
   const businessMode: BusinessMode = authResult.business_mode || 'support';
@@ -828,7 +831,7 @@ async function executeChannelReply(params: {
     intelligent.inferredIntent === 'review' ||
     /\b([1-5]\s*(?:star|stars|\/5)|loved it|great product|awesome quality)\b/i.test(params.messageText);
 
-  if (isReviewFeedback && authResult.user_id) {
+  if (isReviewFeedback && authResult.user_id && !params.senderPhone.endsWith('@lid')) {
     await recordCustomerFeedbackByContact(authResult.user_id, params.senderPhone, params.messageText).catch(
       () => {}
     );
@@ -952,6 +955,10 @@ async function executeChannelReply(params: {
     finalAnalysis = adapted.analysis;
     interactiveOptions = adapted.interactiveOptions;
     routeUsed = 'welcome';
+  } else if (!replyText && params.allowDefaultReply) {
+    // Acknowledgement only; never invent prices, order state or business hours.
+    replyText=defaultWhatsAppReply(affectBase.targetLanguage);
+    routeUsed='welcome';
   }
 
   return {
@@ -3383,6 +3390,18 @@ async function startServer() {
     catch { return res.status(503).json({error:'Delivery review unavailable'}); }
   });
 
+  app.get('/api/devices/:deviceId/inbound-deliveries', authMiddleware, async (req: AuthedRequest,res) => {
+    try {
+      const device=await findUserDevice(req.params.deviceId,req.user!.id);
+      if (!device || device.channel_type!=='WHATSAPP_GOWA') return res.status(404).json({error:'WhatsApp device not found'});
+      const sub=await getSubscriptionByUserId(req.user!.id);
+      return res.json({bot_active:device.bot_active,connection_status:device.connection_status,
+        keyword_count:device.keyword_rules.length,subscription_status:sub?.status,
+        quota_remaining:sub?Math.max(0,sub.monthly_message_limit-sub.messages_used_this_cycle):0,
+        deliveries:await listDeviceInboundDeliveries(device.gowa_device_id)});
+    } catch { return res.status(503).json({error:'Inbound diagnostics unavailable'}); }
+  });
+
   // GOWA sends signed v10 webhooks here; authenticate raw bytes before forwarding.
   app.post('/api/webhooks/gowa/inbound', async (req: RawBodyRequest, res) => {
     if (!GOWA_WEBHOOK_SECRET || !N8N_INBOUND_URL) return res.status(503).json({error:'Inbound integration unavailable'});
@@ -3402,7 +3421,7 @@ async function startServer() {
     const sender = String(req.body?.sender_phone || '').trim();
     const message = String(req.body?.message_text || '').trim();
     const id = String(req.body?.message_id || '').trim();
-    if (!device || device.length > 100 || !/^\+?\d{5,20}$/.test(sender) || !message || message.length > 1000 || !id || id.length > 200) return res.status(400).json({error:'Invalid inbound message'});
+    if (!device || device.length > 100 || !/^(?:\+?\d{5,15}|\d{5,20}@lid)$/.test(sender) || !message || message.length > 1000 || !id || id.length > 200) return res.status(400).json({error:'Invalid inbound message'});
     if (!GOWA_BASE_URL) return res.status(503).json({error:'GOWA unavailable'});
     let state = 'PROCESSING';
     let claimed = false;
@@ -3415,14 +3434,15 @@ async function startServer() {
         return res.status(409).json({error:'Delivery requires reconciliation',state:prior});
       }
       claimed = true;
-      const result = await executeChannelReply({gowaDeviceId:device,senderPhone:sender,messageText:message,idempotencyKey:deliveryKey(device,id),deferOutboundLog:true,regionalCurrency:resolveRequestCurrency(req)});
+      const result = await executeChannelReply({gowaDeviceId:device,senderPhone:sender,messageText:message,idempotencyKey:deliveryKey(device,id),deferOutboundLog:true,allowDefaultReply:true,regionalCurrency:resolveRequestCurrency(req)});
       if (result.deduplicated) {
-        await transitionInboundDelivery(device,id,state,'REVIEW');
+        await transitionInboundDelivery(device,id,state,'REVIEW',undefined,undefined,'PRIOR_QUOTA_CLAIM');
         return res.status(409).json({error:'Prior quota consumption requires reconciliation'});
       }
       if (!result.allowed || !result.reply_text) {
-        await transitionInboundDelivery(device,id,state,'SKIPPED');
-        return res.json({allowed:result.allowed,sent:false});
+        const reason = result.allowed === false ? result.reason : 'NO_REPLY_GENERATED';
+        await transitionInboundDelivery(device,id,state,'SKIPPED',undefined,undefined,reason);
+        return res.json({allowed:result.allowed,sent:false,reason});
       }
       await prepareInboundSend(device,id,result.reply_text);
       state = 'SENDING';
@@ -3430,7 +3450,7 @@ async function startServer() {
       await transitionInboundDelivery(device,id,state,'SENT',gowaSendMessageId(sent),sender);
       return res.json({allowed:true,sent:true});
     } catch {
-      if (claimed) await transitionInboundDelivery(device,id,state,'REVIEW').catch(() => {});
+      if (claimed) await transitionInboundDelivery(device,id,state,'REVIEW',undefined,undefined,'DELIVERY_UNCONFIRMED').catch(() => {});
       return res.status(502).json({error:'Inbound processing or delivery requires reconciliation'});
     }
   });
