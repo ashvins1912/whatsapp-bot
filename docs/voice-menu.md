@@ -5,6 +5,7 @@ Open a WhatsApp channel's bot configuration. Enable the bot, add keyword rules, 
 | Device response | Behaviour | Reply quota |
 |---|---|---|
 | Numbered menu (default when server speech is off) | Sends the first nine nonempty keyword triggers, in order, with English and Hindi instructions. | Prompt is free. A valid selection uses one normal reply. |
+| Keyboard microphone guidance | Asks customers to dictate into their keyboard or send a configured keyword. Includes up to three pre-filled links for the connected business number. | One normal reply per guidance prompt and one per matched follow-up |
 | Vosk | Uses the optional Hindi/Indian English container. Unknown speech abstains. | One matched reply |
 | Quick replies / list | Experimental GOWA native controls for the first configured price, tracking and support triggers. Includes keywords for typing. | One prompt plus one valid reply |
 | Ignore | Skips audio even when Vosk is available. | None |
@@ -23,6 +24,20 @@ The signed GOWA message travels through the published n8n workflow to process-an
 
 Native GOWA controls use [v10.5.0 interactive requests](https://github.com/aldinokemal/go-whatsapp-web-multidevice/blob/v10.5.0/docs/interactive-messages.md). The selection ID is bound to the sender, gateway, mode and configured rule. Native controls have no numbered-session timeout. Rendering varies by handset. A provider acknowledgement cannot confirm rendering.
 
+## Keyboard microphone guidance and keyword links
+
+For the lowest-complexity voice path, set VOICE_ENABLED=false, select **Keyboard microphone guidance** in the existing bot configuration and save. The numbered menu remains the default and the previous options are preserved. This mode also bypasses recognition when the shared voice service is running for other devices.
+
+When the customer sends audio, the existing signed GOWA webhook and managed n8n workflow forward the audio flag or local path to RelayWA. The API replies with English/Hindi instructions to tap the message field and the keyboard microphone, speak, review the text and tap Send. It offers the first nine configured keyword triggers and links for the first three when the connected device has a valid international number. It never downloads the original recording, calls Vosk, opens a browser microphone page or creates a numbered session. No extra n8n nodes, public API URL or transcription credentials are needed.
+
+Keyboard voice typing is provided by the customer's phone keyboard. Availability, language support and offline/online processing depend on the keyboard/device. See [Gboard voice typing](https://support.google.com/gboard/answer/2781851?hl=en&co=GENIE.Platform%3DAndroid). If the mic is unavailable, type a keyword or open a pre-filled link and send it. The resulting normal text uses your existing case-insensitive keyword matcher, including its fuzzy matching and any configured text-engine behaviour. Speech transcription accuracy is not guaranteed.
+
+The guidance prompt uses one normal outbound reply quota so repeated audio cannot bypass the plan limit. The follow-up uses the usual reply quota. Existing numbered prompts remain free. Both modes obey the bot switch, subscription status and delivery deduplication; an audio guidance prompt requires at least one saved rule.
+
+### Share links on websites, posters or social profiles
+
+In the same bot configuration, open **Share keyword links and QR codes**. Choose a saved rule, copy its link or show/download the QR. Codes are generated locally in the dashboard, without a QR service. The phone is taken from the connected device and the URL contains only the public keyword, never its private reply. For example, a price link has the form `https://wa.me/919999999999?text=price` (example number only). These links are available regardless of voice mode and will continue to work while the number is valid; save rules first, and update distributed links if the number or trigger changes. They open a WhatsApp draft and the customer still taps Send. See [WhatsApp click to chat](https://faq.whatsapp.com/5913398998672934/).
+
 ## Optional browser microphone
 
 Set VOICE_MIC_ORIGIN to the public HTTPS origin of the **API** (for example https://api.example.org), recreate RelayWA and check **Include optional browser microphone link** on the numbered menu. For Render, set the variable on relaywa-api. Without HTTPS configuration or a connected international business number the link is omitted. Do not expose n8n, PostgreSQL or GOWA to publish this page.
@@ -36,3 +51,5 @@ The API serves /speak/<random-token>. Keep access logs private and redact tokens
 3. Verify expiry and changed rules. Confirm ordinary text still works. Check queue mode separately. HTTP 202 only confirms enqueue.
 4. Test mic denial, manual typing, editable results, destination number and explicit Send on an HTTPS-capable handset. Confirm a used link returns 410.
 5. Optionally test native controls on each target client and repeat the Vosk acceptance script in offline mode. CI uses simulated WhatsApp delivery. Record actual device observations separately.
+6. Select Keyboard microphone guidance and send a voice note. Expect one instruction response with the saved keyword links and no media fetch or new menu session. Replay the same webhook and expect no second reply. Send a typed or dictated keyword and verify its configured response. Confirm inactive bots and exhausted quota prevent the guidance send.
+7. Copy an encoded keyword link and scan a downloaded QR on a handset. Verify the linked number and pre-filled message, including non-ASCII keywords. Tap Send to confirm the usual text flow. Keyboard microphone availability and recognition quality require a handset check.

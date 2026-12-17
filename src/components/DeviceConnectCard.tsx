@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { KeywordShareLinks } from './KeywordShareLinks';
 import {
   AtSign,
   Check,
@@ -1081,11 +1082,13 @@ export function DeviceConnectCard({
                       <select className="mt-1 block w-full rounded-lg border border-slate-300 bg-white p-2"
                        value={voiceMode} onChange={e=>setVoiceMode(e.target.value as typeof voiceMode)}>
                         <option value="numbered">Numbered menu · no speech model</option>
+                        <option value="keyboard">Keyboard microphone guidance · no speech model</option>
                         <option value="buttons">Quick replies · experimental</option>
                         <option value="list">List menu · experimental</option>
                         <option value="off">Ignore voice notes</option>
                       </select>
                     </label>}
+                  {voiceMode==='keyboard' && <p className="text-xs text-slate-600">Reply with keyboard dictation instructions and saved keyword links. No server transcription, browser page or menu session. Each guidance message uses one normal reply quota.</p>}
                   {voiceMode==='numbered' && <>
                     <p className="text-xs text-slate-600">The first nine keywords become numbered choices for 10 minutes. Only a valid selection uses reply quota.</p>
                     <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={webMic} onChange={e=>setWebMic(e.target.checked)}/> Include optional browser microphone link</label>
@@ -1093,6 +1096,11 @@ export function DeviceConnectCard({
                   </>}
                   {(voiceMode==='buttons'||voiceMode==='list') && <p className="text-xs text-slate-600">Use price, track or support rules. Rendering depends on WhatsApp. Menu and response each use one message.</p>}
                 </fieldset>
+              )}
+              {configDevice.channel_type==='WHATSAPP_GOWA' && (
+                <KeywordShareLinks key={configDevice.id}
+                  phone={configDevice.connection_status==='CONNECTED'?configDevice.phone_number:undefined}
+                  rules={configDevice.keyword_rules || []} />
               )}
               {/* Adaptive Intelligence: Business Mode, Response Language, Interactive Buttons */}
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-4">

@@ -40,7 +40,7 @@ export const CHANNEL_META: Record<ChannelType, ChannelMetaInfo> = {
   },
 };
 
-export const voiceModes = ['inherit','off','numbered','buttons','list','vosk'] as const;
+export const voiceModes = ['inherit','off','numbered','keyboard','buttons','list','vosk'] as const;
 export type VoiceMode = typeof voiceModes[number];
 export function isVoiceMode(value: unknown): value is VoiceMode {
   return voiceModes.some(mode=>mode===value);

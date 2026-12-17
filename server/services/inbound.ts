@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { menuAvailability,resolveMenuDigit,type MenuSession } from '../db';
-import { effectiveVoiceMode, voiceMenu, numberedMenu } from './voiceMenu';
+import { effectiveVoiceMode, voiceMenu, numberedMenu, keyboardGuidance } from './voiceMenu';
 import { INTERNAL_N8N_SECRET } from '../runtime';
 import { executeChannelReply } from './replies';
 import { recognizeVoice, voiceGrammar } from '../voiceReply.mjs';
@@ -48,6 +48,15 @@ export async function processInbound(payload:InboundJobPayload) {
           if(!selected)return skip('MENU_SELECTION_INVALID');
           const auth=await consumeMessageQuota(device,sender,selected.trigger,deliveryKey(device,id),true,false,selected);
           return {allowed:auth.allowed,reason:auth.reason||'BLOCKED',deduplicated:!!auth.deduplicated,reply_text:auth.matched_rule?.reply||''};
+        }
+        if(mode==='keyboard'){
+          const prompt=keyboardGuidance(channel.device.keyword_rules,
+            channel.device.connection_status==='CONNECTED' ? channel.device.phone_number || undefined : undefined);
+          if(!prompt)return skip('MENU_NO_RULES');
+          // One normal outbound message; use the atomic quota gate and durable delivery ledger.
+          // No numbered session, external speech provider, media request or text-engine invocation.
+          const auth=await consumeMessageQuota(device,sender,'',deliveryKey(device,id),true,true);
+          return {allowed:auth.allowed,reason:auth.reason||'BLOCKED',deduplicated:!!auth.deduplicated,reply_text:prompt};
         }
         if(mode==='numbered'){
           const blocked=await menuAvailability(channel.device.id,sender);

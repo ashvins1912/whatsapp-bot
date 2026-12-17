@@ -2,7 +2,7 @@
 import http from 'node:http';
 import {readFileSync} from 'node:fs';
 let requests=0, accepted=0, keyword=0, fallback=0, lid=0, voiceHi=0, voiceMixed=0;
-const devices=new Set(['fixture-device','fixture-voice-hi']);
+const devices=new Set(['fixture-device','fixture-voice-hi','fixture-keyboard']);
 http.createServer(async (req,res)=>{
   res.setHeader('Content-Type','application/json');
   const reply=(status,body)=>{res.writeHead(status);res.end(JSON.stringify(body));};
@@ -29,7 +29,12 @@ http.createServer(async (req,res)=>{
   try {
     const data=JSON.parse(body);
     if(typeof data.message!=='string'||!data.message.trim()) return reply(400,{});
-    if(req.headers['x-device-id']==='fixture-voice-hi'){
+    if(req.headers['x-device-id']==='fixture-keyboard'){
+      if(data.phone!=='15550000002')return reply(400,{});
+      if(data.message==='Fixture keyboard price')keyword++;
+      else if(data.message.includes('microphone on your phone keyboard')&&data.message.includes('https://wa.me/919999999999?text=pricing'))fallback++;
+      else return reply(400,{});
+    } else if(req.headers['x-device-id']==='fixture-voice-hi'){
       if(data.phone!=='15550000002'||data.message!=='Fixture Hindi price details') return reply(400,{});
       voiceHi++;
     } else if(data.phone==='15550000003') return reply(200,{code:'SUCCESS',results:{}}); // false positive
