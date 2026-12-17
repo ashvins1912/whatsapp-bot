@@ -6,7 +6,7 @@ export const normalizeVoiceCommand = value => String(value ?? '').normalize('NFK
   .toLowerCase().replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
 
 export function validAudioPath(value) {
-  return typeof value === 'string' && /^statics\/media\/[a-zA-Z0-9_-]{1,180}\.ogg$/i.test(value);
+  return typeof value === 'string' && /^statics\/media\/[a-zA-Z0-9_-]{1,180}\.ogg$/i.test(value) && value === value.trim();
 }
 
 function languageFor(phrase) {
@@ -49,10 +49,13 @@ function oneEditApart(a, b) {
 export function selectVoiceRule(rules, candidates) {
   if (!Array.isArray(candidates) || candidates.length > 2) throw new Error('Invalid recognition response');
   const matched = new Map();
+  const languages = new Set();
   for (const c of candidates) {
     if (!c || !['en','hi'].includes(c.language) || typeof c.text !== 'string' ||
         typeof c.confidence !== 'number' || !Number.isFinite(c.confidence) ||
         c.confidence<0 || c.confidence>1 || typeof c.unknown !== 'boolean') throw new Error('Invalid recognition candidate');
+    if (languages.has(c.language)) throw new Error('Duplicate recognition language');
+    languages.add(c.language);
     if (c.unknown || c.confidence<MIN_VOICE_CONFIDENCE || /\[unk\]/i.test(c.text)) continue;
     // A cross-language disagreement is rejected even if one match has higher confidence.
     const text=normalizeVoiceCommand(c.text);

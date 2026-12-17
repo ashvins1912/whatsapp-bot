@@ -32,10 +32,11 @@ test('silence, unknown, low confidence, overlap and conflicting languages fail c
   assert.equal(selectVoiceRule([...rules,{id:'different',trigger:'pricing',reply:'wrong'}],[candidate('pricing')]),null);
   assert.throws(()=>selectVoiceRule(rules,[candidate('pricing',Infinity)]));
   assert.throws(()=>selectVoiceRule(rules,{}));
+  assert.throws(()=>selectVoiceRule(rules,[candidate('pricing'),candidate('pricing')]));
 });
 test('only relative GOWA OGG media and fixed authenticated recognition destinations are accepted',()=>{
   assert.equal(validAudioPath('statics/media/1740000000-a3b9.ogg'),true);
-  for(const p of ['https://evil/a.ogg','/statics/media/a.ogg','statics/media/../a.ogg','statics/media/a.ogg?x=y','statics/media/%2e%2e.ogg','statics/media/a.mp3',{},null]) assert.equal(validAudioPath(p),false);
+  for(const p of ['https://evil/a.ogg','/statics/media/a.ogg','statics/media/../a.ogg','statics/media/a.ogg?x=y','statics/media/%2e%2e.ogg','statics/media/a.mp3','statics/media/a.ogg\n',{},null]) assert.equal(validAudioPath(p),false);
   assert.throws(()=>validateVoiceUrl('http://voice:8090/recognize','weak'));
   assert.throws(()=>validateVoiceUrl('http://user:pass@voice/recognize','x'.repeat(32)));
 });

@@ -47,7 +47,8 @@ if(id){
   response=await fetch(path+'/status',{headers,signal:AbortSignal.timeout(10000)});
   assert.ok(response.ok,'Device status unavailable');
   const result=(await response.json()).results;
-  console.log('Device session connected:',result?.is_connected===true && result?.is_logged_in===true);
+  assert.ok(result?.is_connected===true && result?.is_logged_in===true,'Device is not connected and logged in');
+  console.log('Device session connected: PASS');
   response=await fetch(path+'/webhook',{headers,signal:AbortSignal.timeout(10000)});
   if(response.ok){
     const result=(await response.json()).results;

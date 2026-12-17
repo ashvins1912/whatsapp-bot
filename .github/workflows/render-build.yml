@@ -20,6 +20,8 @@ jobs:
     needs: application
     steps:
       - uses: actions/checkout@v4
+      - name: Validate actual Compose voice profile and integration settings
+        run: bash scripts/validate-voice-compose.sh
       - name: Initialize isolated registry configuration
         run: |
           export DOCKER_CONFIG="$RUNNER_TEMP/relaywa-docker"
@@ -44,10 +46,17 @@ jobs:
 
       - run: docker build -t relaywa-n8n-ci -f services/n8n/Dockerfile .
       - run: docker build -t relaywa-gowa-ci -f services/gowa/Dockerfile .
+      - name: Build pinned offline voice image for isolated integration
+        run: docker build --progress=plain -t relaywa-voice-ci -f services/voice/Dockerfile .
+      - name: Generate Ogg speech fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
+          bash scripts/generate-voice-fixtures.sh "$RUNNER_TEMP/relaywa-speech"
       - name: Mandatory isolated n8n + PostgreSQL + API runtime acceptance
         run: |
           docker pull postgres:16-alpine
-          bash scripts/test-n8n-runtime.sh
+          VOICE_FIXTURES_DIR="$RUNNER_TEMP/relaywa-speech" bash scripts/test-n8n-runtime.sh
       - name: Verify certificate renewal preserves pin
         run: |
           set -euo pipefail

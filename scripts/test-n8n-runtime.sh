@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# CI-only: real API, n8n, PostgreSQL and a synthetic GOWA REST contract.
+# CI-only: real API, n8n, PostgreSQL, Vosk and FFmpeg; synthetic GOWA REST boundary only.
 set -euo pipefail
 : "${API_IMAGE:=relaywa-api-ci}"
 : "${N8N_IMAGE:=relaywa-n8n-ci}"
 : "${POSTGRES_IMAGE:=postgres:16-alpine}"
 : "${GOWA_IMAGE:=relaywa-gowa-ci}"
+: "${VOICE_IMAGE:=relaywa-voice-ci}"
+: "${VOICE_FIXTURES_DIR:?Generate voice fixtures first}"
+for file in pricing kimat silence; do test -s "$VOICE_FIXTURES_DIR/$file.ogg"; done
 prefix="relaywa-test-$$"
 net="$prefix-net"
 pg="$prefix-pg"
@@ -12,14 +15,16 @@ api="$prefix-api"
 n8n="$prefix-n8n"
 gowa="$prefix-gowa"
 provider="$prefix-provider"
+voice="$prefix-voice"
 cleanup() {
   local code=$?
   if [ "$code" -ne 0 ]; then
     # Only synthetic isolated fixture logs; don't use this script with production credentials.
     docker logs "$api" 2>&1 | tail -80 || true
     docker logs "$n8n" 2>&1 | tail -80 || true
+    docker logs "$voice" 2>&1 | tail -40 || true
   fi
-  docker rm -f -v "$n8n" "$api" "$gowa" "$provider" "$pg" >/dev/null 2>&1 || true
+  docker rm -f -v "$n8n" "$api" "$gowa" "$provider" "$voice" "$pg" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -35,8 +40,17 @@ docker exec "$pg" pg_isready -U postgres -d relaywa
 # Exercise migration from the earliest delivery-ledger schema rather than only fresh install.
 docker exec "$pg" psql -U postgres -d relaywa -v ON_ERROR_STOP=1 -c \
   "CREATE TABLE inbound_delivery (device_id text NOT NULL,message_id text NOT NULL,state text NOT NULL CHECK (state IN ('PROCESSING','SENDING','SENT','SKIPPED','REVIEW')),updated_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(device_id,message_id));"
+docker run -d --name "$voice" --network "$net" --network-alias voice \
+  --read-only --tmpfs /tmp:size=16m --memory 1g --cpus 2 \
+  -e VOICE_INTERNAL_SECRET=fixture-voice-internal-secret-only "$VOICE_IMAGE" >/dev/null
+for i in $(seq 1 60); do
+  if docker exec "$voice" python -c 'import urllib.request; assert urllib.request.urlopen("http://127.0.0.1:8090/health",timeout=2).status==200'; then break; fi
+  sleep 2
+done
+docker exec "$voice" python -c 'import urllib.request; assert urllib.request.urlopen("http://127.0.0.1:8090/health",timeout=2).status==200'
 docker run -d --name "$gowa" --network "$net" --network-alias mock-gowa \
   --mount "type=bind,src=$PWD/tests/integration/mock-gowa.mjs,dst=/fixture.mjs,readonly" \
+  --mount "type=bind,src=$VOICE_FIXTURES_DIR,dst=/fixtures,readonly" \
   --entrypoint node "$API_IMAGE" /fixture.mjs >/dev/null
 docker run -d --name "$api" --network "$net" --network-alias relaywa \
   --mount "type=bind,src=$PWD/tests/integration/gowa-n8n-runtime.mjs,dst=/runtime.mjs,readonly" \
@@ -46,7 +60,7 @@ docker run -d --name "$api" --network "$net" --network-alias relaywa \
   -e INTERNAL_N8N_SECRET=fixture-internal-secret-no-production \
   -e WHATSAPP_WEBHOOK_SECRET=fixture-gowa-signing-secret-no-production \
   -e GOWA_BASE_URL=http://mock-gowa:3000 -e GOWA_PRIVATE_HOST=mock-gowa -e GOWA_BASIC_AUTH=fixture:fixture \
-  -e VOICE_ENABLED=true -e VOICE_URL=http://mock-gowa:3000/recognize \
+  -e VOICE_ENABLED=true -e VOICE_URL=http://voice:8090/recognize \
   -e VOICE_INTERNAL_SECRET=fixture-voice-internal-secret-only \
   -e N8N_INBOUND_URL=http://n8n:5678/webhook/gowa-inbound "$API_IMAGE" >/dev/null
 for i in $(seq 1 60); do
@@ -57,7 +71,8 @@ docker exec "$api" node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>pr
 docker exec -i "$pg" psql -U postgres -d relaywa -v ON_ERROR_STOP=1 <<'SQL'
 INSERT INTO users(id,email,password_hash,name) VALUES('01000000-0000-4000-8000-000000000001','fixture@example.invalid','not-a-login','Fixture');
 INSERT INTO subscriptions(user_id) VALUES('01000000-0000-4000-8000-000000000001');
-INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status,keyword_rules) VALUES('01000000-0000-4000-8000-000000000001','fixture-device',true,'CONNECTED','[{"id":"fixture-pricing","trigger":"pricing","reply":"Fixture price details","matchType":"contains"}]'::jsonb);
+INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status,keyword_rules) VALUES('01000000-0000-4000-8000-000000000001','fixture-device',true,'CONNECTED','[{"id":"fixture-pricing","trigger":"pricing","reply":"Fixture price details","matchType":"contains"},{"id":"fixture-mixed-hindi","trigger":"कीमत","reply":"Fixture bilingual Hindi details","matchType":"exact"}]'::jsonb);
+INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status,keyword_rules) VALUES('01000000-0000-4000-8000-000000000001','fixture-voice-hi',true,'CONNECTED','[{"id":"fixture-hindi-pricing","trigger":"कीमत","reply":"Fixture Hindi price details","matchType":"exact"}]'::jsonb);
 INSERT INTO whatsapp_devices(user_id,gowa_device_id,bot_active,connection_status) VALUES('01000000-0000-4000-8000-000000000001','fixture-off',false,'CONNECTED');
 INSERT INTO users(id,email,password_hash,name) VALUES('01000000-0000-4000-8000-000000000002','limit@example.invalid','not-a-login','Limited Fixture');
 INSERT INTO subscriptions(user_id,monthly_message_limit) VALUES('01000000-0000-4000-8000-000000000002',0);
@@ -87,7 +102,7 @@ docker exec "$api" node /runtime.mjs
 # Assert actual durable state, quota, and no false SENT log (failure stays REVIEW).
 actual=$(docker exec "$pg" psql -U postgres -d relaywa -At -v ON_ERROR_STOP=1 -c \
   "SELECT state||':'||COALESCE(provider_message_id,'') FROM inbound_delivery ORDER BY message_id; SELECT messages_used_this_cycle FROM subscriptions ORDER BY user_id; SELECT count(*) FROM message_logs WHERE status='SENT'; SELECT count(*) FROM inbound_delivery WHERE payload_enc LIKE 'enc:v1:%' AND reply_enc LIKE 'enc:v1:%'; SELECT reason_code FROM inbound_delivery WHERE state='SKIPPED' ORDER BY message_id;")
-expected=$'SENT:fixture-provider-1\nREVIEW:\nSENT:fixture-provider-2\nSENT:fixture-provider-3\nSKIPPED:\nSKIPPED:\nSENT:fixture-provider-4\nSKIPPED:\nREVIEW:\n5\n0\n4\n5\nBOT_INACTIVE\nQUOTA_EXCEEDED\nVOICE_NO_MATCH'
+expected=$'SENT:fixture-provider-1\nREVIEW:\nSENT:fixture-provider-2\nSENT:fixture-provider-3\nSKIPPED:\nSKIPPED:\nSENT:fixture-provider-4\nSKIPPED:\nREVIEW:\nSENT:fixture-provider-6\nSENT:fixture-provider-5\n7\n0\n6\n7\nBOT_INACTIVE\nQUOTA_EXCEEDED\nVOICE_NO_MATCH'
 test "$actual" = "$expected" || { printf 'Unexpected fixture DB state:\n%s\n' "$actual"; exit 1; }
 # Verify persistent volume workflow stays active after restart.
 docker restart "$n8n" >/dev/null
@@ -96,4 +111,4 @@ for i in $(seq 1 90); do
   sleep 2
 done
 docker exec "$api" node -e "fetch('http://n8n:5678/webhook/gowa-inbound',{method:'POST',headers:{'content-type':'application/json','x-internal-secret':'fixture-internal-secret-no-production'},body:JSON.stringify({gowa_device_id:'fixture-device',sender_phone:'15550000002',message_text:'Hello',message_id:'id-1'})}).then(async r=>{const j=await r.json();if(!r.ok||j.deduplicated!==true||j.sent!==true)process.exit(1)}).catch(()=>process.exit(1))"
-echo "Synthetic CI production integration and restart gates passed."
+echo "CI production integration with real offline recognition and synthetic GOWA delivery boundary passed."

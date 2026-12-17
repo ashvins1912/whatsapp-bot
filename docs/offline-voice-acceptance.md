@@ -20,15 +20,22 @@ constraints and confidence thresholds reduce but cannot eliminate false recognit
    and allow enough time for synchronous inbound processing. n8n automatically imports and
    publishes changed workflow JSON; do not edit the managed workflow in place.
 6. In RelayWA, pair/verify device, enable bot, ensure active subscription and quota, and
-   add rules such as "pricing", "track order", "मदद". Use separate English/Hindi rules
+   add rules such as "pricing", "track order", "कीमत". Use separate English/Hindi rules
    where needed. Send voice notes from a second WhatsApp account, not the paired account.
    No URL, audio bytes, or voice transcript is sent to a cloud LLM.
 
-Voice mode is opt-in and currently supported by the local Compose profile, not the
-existing split Render blueprint. Existing text behavior is unchanged when disabled.
-The voice sidecar has a 1 GiB memory cap and 2 CPU limit; measure resources on your
-architecture. Models are versioned but archives do not have independently verified
-checksums in this change. Build-time downloads need internet; runtime does not.
+Voice mode is opt-in. Existing text behavior is unchanged when disabled.
+The local voice sidecar has a 1 GiB memory cap and 2 CPU limit. Verify resources
+on each target architecture. For optional Render private-service deployment, see
+[render-voice-service.md](render-voice-service.md). No paid service is automatically
+provisioned by the existing blueprint.
+
+Model archives are SHA-256 pinned in `services/voice/models.sha256` and verified
+before extraction. Digests were observed on two independent GitHub CI downloads
+from the official HTTPS Vosk model URLs ([push #31](https://github.com/ashvins1912/whatsapp-bot/actions/runs/49985150039)
+and [PR #32](https://github.com/ashvins1912/whatsapp-bot/actions/runs/49985154691)).
+This is a reproducible repository integrity pin, not an independently signed
+publisher digest. Build-time downloads need internet; runtime does not.
 
 ## Matching and limits
 
@@ -59,10 +66,36 @@ checksums in this change. Build-time downloads need internet; runtime does not.
 | Case, fuzzy and multilingual rule isolation | Node deterministic selector tests |
 | PCM conversion / invalid/overlong clips | Real FFmpeg unit tests |
 | Speech confidence / unknown / segments | Injected recognizer unit tests |
-| GOWA → n8n → API → quota → send → ledger | Isolated Docker integration test with synthetic speech boundary and provider; replay and failed download |
-| Real models and HTTP readiness | Mandatory offline-voice CI job: both model loads, grammar silence test and auth negative control, runtime with network disabled |
+| GOWA → n8n → API → quota → send → ledger | Isolated Docker integration: real generated Ogg/Opus, real FFmpeg and Vosk, synthetic GOWA provider API; bilingual and device-scoped replay, quota, silence and failed download |
+| Real models and HTTP readiness | Mandatory offline-voice CI job: both model loads, synthetic positive speech and silence, wrong-reply/auth negative controls, runtime with network disabled |
 | Real spoken Hindi/English commands, varied accents, noise, user local pairing | **Required local live acceptance**; real GOWA sends and receives, ledger reason codes, no duplicate or wrong reply |
 | Independent speech precision/recall, throughput and platform resources | **Pending measured deployment acceptance**; collect labeled real audio, negatives/noise, per-language confusion matrix, latency and RSS; no preclaimed accuracy |
+
+### Local acceptance commands
+
+```bash
+bash scripts/voice-local-check.sh
+bash scripts/voice-live-acceptance.sh <staging-gowa-device-id>
+```
+
+The first runs a read-only API-to-sidecar test using synthetic silence, including
+real bilingual recognition, auth and invalid-media rejection. The second requires
+a dedicated authorized staging device with configured pricing and कीमत rules,
+and an operator using a second handset. It verifies the exact number of new
+ledger events, provider receipt presence, quota deltas and operator-confirmed reply
+or no reply. The checker never sends WhatsApp messages itself or prints bodies,
+transcripts or credentials. Concurrent traffic or subscription resets invalidate
+the bounded check. Do not use a busy production device.
+
+### Accuracy boundaries
+
+The first synthetic speech probe accepted 3 of 4 English and 2 of 4 Hindi
+utterances correctly, abstaining on synthetic help and both synthetic मदद variants.
+No wrong high-confidence reply was accepted in those eight cases; this is not a
+statistically representative human-language accuracy estimate. Keep the
+confidence threshold, and use real recorded speech to measure false-negative,
+false-positive and confusion rates. Configuring additional verified aliases or
+multiword phrases can improve coverage without relaxing fail-closed behavior.
 
 For live verification send configured English and Hindi words, silence/unrelated speech,
 a repeated webhook, an inactive-bot event, and a low-quota event. Confirm one configured

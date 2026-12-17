@@ -75,6 +75,12 @@ services:
         value: message
       - key: WHATSAPP_WEBHOOK_INCLUDE_OUTGOING
         value: "false"
+      - key: WHATSAPP_WEBHOOK_TIMEOUT
+        value: "40s"
+      - key: WHATSAPP_AUTO_DOWNLOAD_MEDIA
+        value: "true"
+      - key: APP_STATICS_REQUIRE_AUTH
+        value: "true"
       - fromGroup: relaywa-gowa-signing
   - type: pserv
     name: relaywa-gowa-tls

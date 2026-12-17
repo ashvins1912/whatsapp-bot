@@ -22,6 +22,8 @@ def main(folder):
             got = recognize_pcm(pcm, lang, grammar, models[lang], factory)
             print(json.dumps({"fixture": name, "expected": expected, **got}, ensure_ascii=False), flush=True)
             accepted = not got["unknown"] and got["confidence"] >= 0.85
+            if name in {"pricing", "kimat"}:
+                assert accepted, f"Required speech command abstained: {name}"
             if accepted:
                 assert got["text"] == expected, f"Wrong high-confidence reply: {name}"
                 positives += 1
