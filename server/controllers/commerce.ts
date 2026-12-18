@@ -1,17 +1,57 @@
 import 'dotenv/config';
 import express from 'express';
-import { createCustomerFollowup, deleteCustomerFollowup, findChannelWithSecretsBySlug, findCustomerFollowupById, findUserDevice, getPaymentProfile, listCustomerFollowups, listFollowupRules, reserveOutboundFollowupQuota, recordOutboundFollowupResult, updateCustomerFollowupStatus, upsertFollowupRule, upsertPaymentProfile } from '../db';
+import {
+  cancelPendingOwnerConfirmations,
+  createCustomerFollowup,
+  deleteCustomerFollowup,
+  findChannelWithSecretsBySlug,
+  findCustomerFollowupById,
+  findUserDevice,
+  getPaymentProfile,
+  listCustomerFollowups,
+  listFollowupRules,
+  listPendingOwnerConfirmations,
+  recordOutboundFollowupResult,
+  reserveOutboundFollowupQuota,
+  updateCustomerFollowupStatus,
+  updatePendingOwnerConfirmationAmount,
+  upsertFollowupRule,
+  upsertPaymentProfile,
+} from '../db';
 import { constantTimeEqualStrings } from '../crypto';
-import { sendGowaTextMessage } from '../gowaClient';
+import { sendGowaPresentedReply } from '../gowaClient';
 import { isValidUuid } from '../../src/lib/securityRules';
-import { formatPaymentInstructionsText, isSafeHttpUrl, isValidFollowupStatus, isValidFollowupTrigger, isValidQrImageDataUrl, normalizeEcommerceWebhookPayload, renderFollowupTemplate, sanitizePaymentProfile, type PaymentModeKey } from '../../src/lib/commerceFollowup';
-
-import { GOWA_BASE_URL, type AuthedRequest, getGowaContext, authMiddleware } from '../runtime';
+import {
+  formatPaymentInstructionsText,
+  getEnabledPaymentModes,
+  isSafeHttpUrl,
+  isValidFollowupStatus,
+  isValidFollowupTrigger,
+  isValidQrImageDataUrl,
+  normalizeEcommerceWebhookPayload,
+  renderFollowupTemplate,
+  sanitizePaymentProfile,
+  type CustomerFollowupTask,
+  type PaymentModeKey,
+} from '../../src/lib/commerceFollowup';
+import {
+  buildOwnerBatchConfirmationPrompt,
+  formatAmountWithCurrency,
+  parseOwnerCommandChain,
+} from '../../src/lib/ownerCommands';
+import {
+  operationSelectionId,
+  stripLinksFromMessageText,
+  type ButtonOperationKind,
+  type QuickReplyButton,
+} from '../services/replyPresentation';
+import { GOWA_BASE_URL, INTERNAL_N8N_SECRET, type AuthedRequest, getGowaContext, authMiddleware } from '../runtime';
 
 export async function dispatchFollowupTaskMessage(params: {
     userId: string;
     taskId: string;
     idempotencyKey?: string;
+    allowOfflinePreview?: boolean;
   }): Promise<{
     task: Awaited<ReturnType<typeof findCustomerFollowupById>>;
     rendered_message: string;
@@ -45,10 +85,11 @@ export async function dispatchFollowupTaskMessage(params: {
           custom_payment_note: task.custom_payment_note || undefined,
           selected_payment_modes:
             task.selected_payment_modes.length > 0 ? task.selected_payment_modes : undefined,
+          omitLinksInText: true,
         })
       : '';
 
-    const rendered = renderFollowupTemplate({
+    const renderedRaw = renderFollowupTemplate({
       template: matchingRule?.message_template || 'Hi {customer}, update for order #{order_id} ({product}).',
       customerName: task.customer_name,
       orderId: task.order_id,
@@ -56,12 +97,95 @@ export async function dispatchFollowupTaskMessage(params: {
       amountDisplay: task.amount_display,
       paymentInstructions,
     });
+    const rendered = stripLinksFromMessageText(renderedRaw);
 
-    if (!device || device.connection_status !== 'CONNECTED') throw new Error('DEVICE_NOT_CONNECTED');
+    const buildFollowupButtons = (
+      gowaDeviceId: string,
+      recipientPhone: string
+    ): QuickReplyButton[] => {
+      const scope = {
+        device: gowaDeviceId,
+        sender: recipientPhone.replace(/^\+/, ''),
+        key: INTERNAL_N8N_SECRET,
+      };
+      const out: QuickReplyButton[] = [];
+      if (shouldIncludePayment) {
+        const enabledModes = getEnabledPaymentModes(profile, {
+          custom_qr_data_url: task.custom_qr_data_url || undefined,
+          selected_payment_modes:
+            task.selected_payment_modes.length > 0 ? task.selected_payment_modes : undefined,
+        }).filter((m) => m !== 'payment_link');
+
+        for (const mode of enabledModes.slice(0, 2)) {
+          const mapping: Record<
+            Exclude<PaymentModeKey, 'payment_link'>,
+            { kind: ButtonOperationKind; label: string }
+          > = {
+            upi: { kind: 'pay_upi', label: 'Pay with UPI' },
+            qr_code: { kind: 'pay_qr', label: 'Get QR Code' },
+            bank_transfer: { kind: 'pay_bank', label: 'Bank Details' },
+            cod: { kind: 'pay_cod', label: 'Pay on Delivery' },
+          };
+          const info = mapping[mode];
+          out.push({
+            name: 'quick_reply',
+            params: {
+              display_text: info.label,
+              id: operationSelectionId(scope, { kind: info.kind, taskId: task.id }),
+            },
+          });
+        }
+        out.push({
+          name: 'quick_reply',
+          params: {
+            display_text: 'Payment Done',
+            id: operationSelectionId(scope, { kind: 'followup_paid', taskId: task.id }),
+          },
+        });
+      } else {
+        out.push(
+          {
+            name: 'quick_reply',
+            params: {
+              display_text: 'All Good',
+              id: operationSelectionId(scope, { kind: 'followup_confirm_ok', taskId: task.id }),
+            },
+          },
+          {
+            name: 'quick_reply',
+            params: {
+              display_text: 'Need Help',
+              id: operationSelectionId(scope, { kind: 'followup_need_help', taskId: task.id }),
+            },
+          }
+        );
+      }
+      return out.slice(0, 3);
+    };
+
+    const isConnected = Boolean(device && device.connection_status === 'CONNECTED');
+    if (!isConnected && !params.allowOfflinePreview) {
+      throw new Error('DEVICE_NOT_CONNECTED');
+    }
+
+    const effectiveQr = task.custom_qr_data_url || (profile.qr_enabled ? profile.qr_image_data_url : '');
+    if (!isConnected && params.allowOfflinePreview) {
+      const updatedTask = await updateCustomerFollowupStatus(params.userId, task.id, {
+        status: 'SENT',
+        last_message_sent: rendered,
+      });
+      return {
+        task: updatedTask,
+        rendered_message: rendered,
+        dispatched: false,
+        qr_included: Boolean(shouldIncludePayment && effectiveQr),
+        remaining_quota: 0,
+      };
+    }
+
     const quotaRes = await reserveOutboundFollowupQuota({
       userId: params.userId,
       deviceId: task.device_id,
-
     });
 
     if (!quotaRes.ok) {
@@ -69,16 +193,20 @@ export async function dispatchFollowupTaskMessage(params: {
     }
 
     let dispatched = false;
-    const effectiveQr = task.custom_qr_data_url || (profile.qr_enabled ? profile.qr_image_data_url : '');
     if (device) {
       const channelLookup = await findChannelWithSecretsBySlug(device.gowa_device_id);
       if (device.channel_type === 'WHATSAPP_GOWA' && GOWA_BASE_URL) {
         try {
-          await sendGowaTextMessage(
+          const interactiveEnabled = channelLookup?.secrets.interactive_buttons !== false;
+          const buttons = interactiveEnabled
+            ? buildFollowupButtons(device.gowa_device_id, task.customer_contact)
+            : [];
+          await sendGowaPresentedReply(
             getGowaContext(),
             device.gowa_device_id,
             task.customer_contact,
-            rendered, params.idempotencyKey
+            { body: rendered, buttons },
+            params.idempotencyKey || `followup:${task.id}`
           );
           dispatched = true;
         } catch {
@@ -90,12 +218,26 @@ export async function dispatchFollowupTaskMessage(params: {
         /^\d+$/.test(task.customer_contact.trim())
       ) {
         try {
+          const buttons = buildFollowupButtons(device.gowa_device_id, task.customer_contact);
+          const replyMarkup =
+            buttons.length > 0
+              ? {
+                  reply_markup: {
+                    inline_keyboard: [
+                      buttons.map((b) => ({
+                        text: b.params.display_text,
+                        callback_data: b.params.display_text,
+                      })),
+                    ],
+                  },
+                }
+              : {};
           const tgResp = await fetch(
             `https://api.telegram.org/bot${channelLookup.secrets.telegram_bot_token.trim()}/sendMessage`,
             {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ chat_id: task.customer_contact.trim(), text: rendered }),
+              body: JSON.stringify({ chat_id: task.customer_contact.trim(), text: rendered, ...replyMarkup }),
               signal: AbortSignal.timeout(8000),
             }
           );
@@ -107,12 +249,18 @@ export async function dispatchFollowupTaskMessage(params: {
     }
 
     await recordOutboundFollowupResult({
-      userId: params.userId, deviceId: task.device_id, recipientContact: task.customer_contact, sent: dispatched, message:rendered
+      userId: params.userId,
+      deviceId: task.device_id,
+      recipientContact: task.customer_contact,
+      sent: dispatched,
+      message: rendered,
     });
-    const updatedTask = dispatched ? await updateCustomerFollowupStatus(params.userId, task.id, {
-      status: 'SENT',
-      last_message_sent: rendered,
-    }) : task;
+    const updatedTask = dispatched
+      ? await updateCustomerFollowupStatus(params.userId, task.id, {
+          status: 'SENT',
+          last_message_sent: rendered,
+        })
+      : task;
 
     return {
       task: updatedTask,
@@ -260,6 +408,7 @@ export function registerCommerceRoutes(app: express.Express) {
         const sentRes = await dispatchFollowupTaskMessage({
           userId: req.user!.id,
           taskId: task.id,
+          allowOfflinePreview: true,
         });
         return res.status(201).json(sentRes);
       }
@@ -284,6 +433,7 @@ export function registerCommerceRoutes(app: express.Express) {
       const sentRes = await dispatchFollowupTaskMessage({
         userId: req.user!.id,
         taskId,
+        allowOfflinePreview: true,
       });
       return res.json(sentRes);
     } catch (err) {
@@ -296,6 +446,237 @@ export function registerCommerceRoutes(app: express.Express) {
       }
       console.error('Send followup task error:', err);
       return res.status(500).json({ error: 'Could not send customer follow-up' });
+    }
+  });
+
+  // Self-Message / Chained Batch Command Runner (supports single or multi-line extraction + confirmation queue)
+  app.post('/api/followups/self-command', authMiddleware, async (req: AuthedRequest, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const deviceId = String(body.device_id || '').trim();
+    const rawMessage = String(body.raw_message || '').trim();
+    const defaultDialDigits = String(body.default_dial_digits || '').replace(/\D/g, '').slice(0, 4);
+    const confirmOverrideReq =
+      body.confirm_mode_override === 'always' ||
+      body.confirm_mode_override === 'smart' ||
+      body.confirm_mode_override === 'never'
+        ? body.confirm_mode_override
+        : undefined;
+
+    if (!isValidUuid(deviceId)) {
+      return res.status(400).json({ error: 'Please select a messaging channel first.' });
+    }
+    if (!rawMessage || rawMessage.length > 2000) {
+      return res.status(400).json({ error: 'Enter a message between 1 and 2000 characters.' });
+    }
+
+    try {
+      const dev = await findUserDevice(deviceId, req.user!.id);
+      if (!dev) {
+        return res.status(404).json({ error: 'Selected channel was not found.' });
+      }
+
+      const ownerDigits =
+        dev.phone_number?.replace(/^\+/, '') ||
+        (defaultDialDigits ? `${defaultDialDigits}0000000000` : '');
+      const chain = parseOwnerCommandChain(rawMessage, {
+        chat: 'self',
+        ownerDigits,
+      });
+
+      if (chain.kind === 'not_command') {
+        return res.json({
+          kind: 'not_command',
+          error: 'No valid customer mobile number was found. Include a 10-digit number or +country code.',
+        });
+      }
+      if (chain.kind === 'error') {
+        return res.json({
+          kind: 'error',
+          error: chain.help_prompt,
+        });
+      }
+      if (chain.kind === 'help') {
+        return res.json({ kind: 'help' });
+      }
+
+      const profile = await getPaymentProfile(req.user!.id);
+      const effectiveMode =
+        chain.confirm_override || confirmOverrideReq || profile.owner_confirm_mode || 'smart';
+      const needsConfirmation =
+        effectiveMode === 'always' ||
+        (effectiveMode === 'smart' &&
+          (chain.commands.length > 1 || chain.commands.some((c) => c.inferred_action)));
+
+      const confirmationPrompt = buildOwnerBatchConfirmationPrompt(
+        chain.commands,
+        profile.default_currency
+      );
+
+      if (needsConfirmation) {
+        const queuedTasks: CustomerFollowupTask[] = [];
+        for (const cmd of chain.commands) {
+          const created = await createCustomerFollowup(req.user!.id, {
+            device_id: dev.id,
+            trigger_type: cmd.action === 'HELP' ? 'PAYMENT_REQUEST' : cmd.action,
+            customer_name: 'Customer',
+            customer_contact: cmd.target_phone.startsWith('+')
+              ? cmd.target_phone
+              : `+${cmd.target_phone}`,
+            order_id: cmd.order_id || `ORD-${Math.floor(1000 + Math.random() * 9000)}`,
+            product_name: cmd.note || 'Payment Reminder',
+            amount_display: formatAmountWithCurrency(cmd.amount_display, profile.default_currency),
+            status: 'PENDING_CONFIRMATION',
+          });
+          queuedTasks.push(created);
+        }
+
+        let selfPromptDispatched = false;
+        const ownerPhone = dev.phone_number?.replace(/^\+/, '') || '';
+        if (
+          dev.channel_type === 'WHATSAPP_GOWA' &&
+          dev.connection_status === 'CONNECTED' &&
+          ownerPhone &&
+          GOWA_BASE_URL
+        ) {
+          try {
+            const scope = {
+              device: dev.gowa_device_id,
+              sender: ownerPhone,
+              key: INTERNAL_N8N_SECRET,
+            };
+            await sendGowaPresentedReply(
+              getGowaContext(),
+              dev.gowa_device_id,
+              ownerPhone,
+              {
+                body: stripLinksFromMessageText(confirmationPrompt),
+                buttons: [
+                  {
+                    name: 'quick_reply',
+                    params: {
+                      display_text: 'Confirm & Send',
+                      id: operationSelectionId(scope, { kind: 'owner_confirm' }),
+                    },
+                  },
+                  {
+                    name: 'quick_reply',
+                    params: {
+                      display_text: 'Cancel',
+                      id: operationSelectionId(scope, { kind: 'owner_cancel' }),
+                    },
+                  },
+                ],
+              },
+              `owner-self-cmd:${Date.now()}`
+            );
+            selfPromptDispatched = true;
+          } catch {
+            selfPromptDispatched = false;
+          }
+        }
+
+        return res.status(201).json({
+          kind: 'confirmation_required',
+          tasks: queuedTasks,
+          confirmation_prompt: confirmationPrompt,
+          self_prompt_dispatched: selfPromptDispatched,
+        });
+      }
+
+      const sentTasks: CustomerFollowupTask[] = [];
+      let dispatchedCount = 0;
+      for (const cmd of chain.commands) {
+        const created = await createCustomerFollowup(req.user!.id, {
+          device_id: dev.id,
+          trigger_type: cmd.action === 'HELP' ? 'PAYMENT_REQUEST' : cmd.action,
+          customer_name: 'Customer',
+          customer_contact: cmd.target_phone.startsWith('+')
+            ? cmd.target_phone
+            : `+${cmd.target_phone}`,
+          order_id: cmd.order_id || `ORD-${Math.floor(1000 + Math.random() * 9000)}`,
+          product_name: cmd.note || 'Payment Reminder',
+          amount_display: formatAmountWithCurrency(cmd.amount_display, profile.default_currency),
+          status: 'SCHEDULED',
+        });
+        const sentRes = await dispatchFollowupTaskMessage({
+          userId: req.user!.id,
+          taskId: created.id,
+          allowOfflinePreview: true,
+        });
+        if (sentRes.dispatched) dispatchedCount += 1;
+        if (sentRes.task) sentTasks.push(sentRes.task);
+      }
+
+      return res.status(201).json({
+        kind: 'sent',
+        tasks: sentTasks,
+        sent_count: sentTasks.length,
+        dispatched_count: dispatchedCount,
+        confirmation_prompt: confirmationPrompt,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'QUOTA_EXCEEDED') {
+        return res.status(429).json({ error: 'Monthly reply limit reached. Upgrade to send more.' });
+      }
+      console.error('Self-command execution error:', err);
+      return res.status(500).json({ error: 'Could not process chained command.' });
+    }
+  });
+
+  app.post('/api/followups/confirm-pending', authMiddleware, async (req: AuthedRequest, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const action = String(body.action || '').toUpperCase();
+    const deviceId = typeof body.device_id === 'string' && body.device_id.trim() ? body.device_id.trim() : undefined;
+    const amountOverride = typeof body.amount_override === 'string' ? body.amount_override.trim() : '';
+
+    if (action !== 'CONFIRM' && action !== 'CANCEL') {
+      return res.status(400).json({ error: 'Action must be CONFIRM or CANCEL.' });
+    }
+    if (deviceId && !isValidUuid(deviceId)) {
+      return res.status(400).json({ error: 'Invalid channel identifier.' });
+    }
+
+    try {
+      const pending = await listPendingOwnerConfirmations(req.user!.id, deviceId);
+      if (action === 'CANCEL') {
+        const cancelledCount = await cancelPendingOwnerConfirmations(req.user!.id, deviceId);
+        return res.json({ action: 'CANCEL', cancelled_count: cancelledCount, tasks: [] });
+      }
+
+      const profile = await getPaymentProfile(req.user!.id);
+      const formattedOverride = amountOverride
+        ? formatAmountWithCurrency(amountOverride, profile.default_currency)
+        : '';
+
+      const updatedTasks: CustomerFollowupTask[] = [];
+      let dispatchedCount = 0;
+      for (const t of pending) {
+        if (formattedOverride && !t.amount_display) {
+          await updatePendingOwnerConfirmationAmount(req.user!.id, t.id, formattedOverride);
+        }
+        const sentRes = await dispatchFollowupTaskMessage({
+          userId: req.user!.id,
+          taskId: t.id,
+          allowOfflinePreview: true,
+        });
+        if (sentRes.dispatched) dispatchedCount += 1;
+        if (sentRes.task) updatedTasks.push(sentRes.task);
+      }
+
+      return res.json({
+        action: 'CONFIRM',
+        sent_count: updatedTasks.length,
+        dispatched_count: dispatchedCount,
+        tasks: updatedTasks,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'QUOTA_EXCEEDED') {
+        return res.status(429).json({ error: 'Monthly reply limit reached.' });
+      }
+      console.error('Confirm pending followups error:', err);
+      return res.status(500).json({ error: 'Could not process pending confirmations.' });
     }
   });
 

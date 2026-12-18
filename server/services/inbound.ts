@@ -1,13 +1,33 @@
 import { randomBytes } from 'node:crypto';
-import { menuAvailability,resolveMenuDigit,type MenuSession } from '../db';
-import { presentWhatsAppReply, resolveReplyChoice, whatsappPlainLinks } from './replyPresentation';
+import {
+  claimInboundDelivery,
+  consumeMessageQuota,
+  findChannelWithSecretsBySlug,
+  getPaymentProfile,
+  listCustomerFollowups,
+  menuAvailability,
+  prepareInboundSend,
+  resolveMenuDigit,
+  transitionInboundDelivery,
+  updateCustomerFollowupStatus,
+  type InboundJobPayload,
+  type MenuSession,
+} from '../db';
+import {
+  operationSelectionId,
+  presentWhatsAppReply,
+  resolveButtonOperation,
+  resolveReplyChoice,
+  stripLinksFromMessageText,
+  type QuickReplyButton,
+} from './replyPresentation';
+import { formatPaymentInstructionsText } from '../../src/lib/commerceFollowup';
 import { matchKeywordIntelligent } from '../../src/lib/intelligentMatcher';
 import { effectiveVoiceMode, voiceMenu, numberedMenu, keyboardGuidance } from './voiceMenu';
 import { INTERNAL_N8N_SECRET } from '../runtime';
 import { executeChannelReply } from './replies';
 import { recognizeVoice, voiceGrammar } from '../voiceReply.mjs';
 import { deliveryKey, gowaSendMessageId } from '../gowaWebhook.mjs';
-import { claimInboundDelivery, transitionInboundDelivery, prepareInboundSend, consumeMessageQuota, findChannelWithSecretsBySlug, type InboundJobPayload } from '../db';
 import { sendGowaPresentedReply, fetchGowaVoiceAudio } from '../gowaClient';
 import { GOWA_BASE_URL, VOICE_ENABLED, VOICE_URL, VOICE_INTERNAL_SECRET, getGowaContext } from '../runtime';
 import { type SupportedCurrencyCode } from '../../src/lib/geoCurrency';
@@ -42,6 +62,7 @@ export async function processInbound(payload:InboundJobPayload) {
       const businessPhone=channel.device.connection_status==='CONNECTED'?channel.device.phone_number||undefined:undefined;
       const digit=!selfKeyword && mode==='numbered' && /^[0-9]$/.test(message)
         ? await resolveMenuDigit(channel.device,sender,message) : undefined;
+      let operationButtons: QuickReplyButton[] | undefined;
       const result = voice || selectionId || digit!==undefined || selfKeyword ? await (async () => {
         if(selfKeyword){
           if(!selfMatch)return skip('NO_MATCHING_RULE');
@@ -57,13 +78,125 @@ export async function processInbound(payload:InboundJobPayload) {
         if (selectionId) {
           const selected=menu?.rows.find(r=>r.id===selectionId)?.rule
             || (interactiveEnabled?resolveReplyChoice(channel.device.keyword_rules,scope,selectionId):undefined);
-          if(!selected)return skip('MENU_SELECTION_INVALID');
-          const auth=await consumeMessageQuota(device,sender,selected.trigger,deliveryKey(device,id),true,false,selected);
-          return {allowed:auth.allowed,reason:auth.reason||'BLOCKED',deduplicated:!!auth.deduplicated,reply_text:auth.matched_rule?.reply||''};
+          if(selected){
+            const auth=await consumeMessageQuota(device,sender,selected.trigger,deliveryKey(device,id),true,false,selected);
+            return {allowed:auth.allowed,reason:auth.reason||'BLOCKED',deduplicated:!!auth.deduplicated,reply_text:auth.matched_rule?.reply||''};
+          }
+
+          if (interactiveEnabled) {
+            const recentTasks = await listCustomerFollowups(channel.device.user_id, 40).catch(() => []);
+            const opMatch = resolveButtonOperation(
+              scope,
+              selectionId,
+              recentTasks.map((t) => t.id)
+            );
+            if (opMatch) {
+              const auth = await consumeMessageQuota(
+                device,
+                sender,
+                opMatch.kind,
+                deliveryKey(device, id),
+                true,
+                true
+              );
+              if (!auth.allowed) {
+                return { allowed: false as const, reason: auth.reason || 'BLOCKED', deduplicated: !!auth.deduplicated, reply_text: '' };
+              }
+
+              if (
+                opMatch.kind === 'pay_upi' ||
+                opMatch.kind === 'pay_qr' ||
+                opMatch.kind === 'pay_bank' ||
+                opMatch.kind === 'pay_cod'
+              ) {
+                const payProfile = await getPaymentProfile(channel.device.user_id);
+                const focusMode =
+                  opMatch.kind === 'pay_upi'
+                    ? 'upi'
+                    : opMatch.kind === 'pay_qr'
+                      ? 'qr_code'
+                      : opMatch.kind === 'pay_bank'
+                        ? 'bank_transfer'
+                        : 'cod';
+                const details = formatPaymentInstructionsText(payProfile, {
+                  focusMode,
+                  omitLinksInText: true,
+                });
+                operationButtons = [
+                  {
+                    name: 'quick_reply',
+                    params: {
+                      display_text: 'Payment Done',
+                      id: operationSelectionId(scope, { kind: 'followup_paid', taskId: opMatch.taskId }),
+                    },
+                  },
+                  {
+                    name: 'quick_reply',
+                    params: {
+                      display_text: 'Need Help',
+                      id: operationSelectionId(scope, { kind: 'followup_need_help', taskId: opMatch.taskId }),
+                    },
+                  },
+                ];
+                return {
+                  allowed: true,
+                  reason: 'BUTTON_OPERATION',
+                  deduplicated: !!auth.deduplicated,
+                  reply_text: details,
+                };
+              }
+
+              if (opMatch.kind === 'followup_paid') {
+                if (opMatch.taskId) {
+                  await updateCustomerFollowupStatus(channel.device.user_id, opMatch.taskId, {
+                    status: 'PAID',
+                    customer_feedback: 'Customer tapped Payment Done button',
+                  }).catch(() => {});
+                }
+                return {
+                  allowed: true,
+                  reason: 'BUTTON_OPERATION',
+                  deduplicated: !!auth.deduplicated,
+                  reply_text: 'Thank you! We have noted your payment confirmation and our team will verify it shortly.',
+                };
+              }
+
+              if (opMatch.kind === 'followup_confirm_ok') {
+                if (opMatch.taskId) {
+                  await updateCustomerFollowupStatus(channel.device.user_id, opMatch.taskId, {
+                    status: 'COMPLETED',
+                    customer_feedback: 'Customer tapped Confirmed / All Good button',
+                  }).catch(() => {});
+                }
+                return {
+                  allowed: true,
+                  reason: 'BUTTON_OPERATION',
+                  deduplicated: !!auth.deduplicated,
+                  reply_text: 'Glad to hear everything arrived smoothly! Tap below anytime if you need anything else.',
+                };
+              }
+
+              if (opMatch.kind === 'followup_need_help') {
+                if (opMatch.taskId) {
+                  await updateCustomerFollowupStatus(channel.device.user_id, opMatch.taskId, {
+                    status: 'REPLIED',
+                    customer_feedback: 'Customer tapped Need Help button',
+                  }).catch(() => {});
+                }
+                return {
+                  allowed: true,
+                  reason: 'BUTTON_OPERATION',
+                  deduplicated: !!auth.deduplicated,
+                  reply_text: 'No problem — a team specialist has been notified and will assist you right away. Tell us briefly what you need!',
+                };
+              }
+            }
+          }
+
+          return skip('MENU_SELECTION_INVALID');
         }
         if(mode==='keyboard'){
-          const prompt=keyboardGuidance(channel.device.keyword_rules,
-            channel.device.connection_status==='CONNECTED' ? channel.device.phone_number || undefined : undefined);
+          const prompt=keyboardGuidance(channel.device.keyword_rules);
           if(!prompt)return skip('MENU_NO_RULES');
           // One normal outbound message; use the atomic quota gate and durable delivery ledger.
           // No numbered session, external speech provider, media request or text-engine invocation.
@@ -73,12 +206,9 @@ export async function processInbound(payload:InboundJobPayload) {
         if(mode==='numbered'){
           const blocked=await menuAvailability(channel.device.id,sender);
           if(blocked)return skip(blocked);
-          const origin=process.env.VOICE_MIC_ORIGIN;
-          const token=origin && channel.secrets.web_mic && channel.device.connection_status==='CONNECTED' &&
-            /^\+?[1-9]\d{6,14}$/.test(channel.device.phone_number||'') ? randomBytes(24).toString('hex') : undefined;
-          const numbered=numberedMenu(channel.device.keyword_rules,token?new URL('/speak/'+token,origin).href:undefined);
+          const numbered=numberedMenu(channel.device.keyword_rules);
           if(!numbered)return skip('MENU_NO_RULES');
-          session={deviceId:channel.device.id,rules:numbered.offered,token};
+          session={deviceId:channel.device.id,rules:numbered.offered};
           return {allowed:true,reason:'MENU',deduplicated:false,reply_text:numbered.body};
         }
         if(mode==='buttons'||mode==='list'){
@@ -111,11 +241,13 @@ export async function processInbound(payload:InboundJobPayload) {
       }
       const presentation=voice && menu
         ? {body:menu.body,buttons:menu.buttons}
-        : !voice && !selectionId && digit===undefined
-          ? presentWhatsAppReply({text:result.reply_text,rules:channel.device.keyword_rules,
-              options:'interactive_options' in result?result.interactive_options:undefined,scope,
-              enabled:interactiveEnabled,native:!selfKeyword,businessPhone})
-          : {body:whatsappPlainLinks(result.reply_text),buttons:[]};
+        : operationButtons && interactiveEnabled
+          ? {body:stripLinksFromMessageText(result.reply_text),buttons:operationButtons}
+          : !voice && digit===undefined
+            ? presentWhatsAppReply({text:result.reply_text,rules:channel.device.keyword_rules,
+                options:'interactive_options' in result?result.interactive_options:undefined,scope,
+                enabled:interactiveEnabled,native:!selfKeyword,businessPhone})
+            : {body:stripLinksFromMessageText(result.reply_text),buttons:[]};
       await prepareInboundSend(device,id,presentation.body);
       state = 'SENDING';
       const sent=await traced(presentation.buttons.length?'gowa_menu':'gowa_send',

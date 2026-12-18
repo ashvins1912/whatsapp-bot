@@ -39,8 +39,14 @@ import {
   type FollowupRuleConfig,
   type FollowupStatus,
   type FollowupTriggerType,
+  type OwnerConfirmMode,
   type PaymentModeKey,
 } from '../lib/commerceFollowup';
+import {
+  OWNER_COMMAND_LABELS,
+  formatAmountWithCurrency,
+  parseOwnerCommandChain,
+} from '../lib/ownerCommands';
 
 interface OrdersPaymentsViewProps {
   devices: WhatsAppDevice[];
@@ -48,6 +54,7 @@ interface OrdersPaymentsViewProps {
 }
 
 type InnerTab = 'requests' | 'payment_modes' | 'automation_rules';
+type ComposerMode = 'single' | 'self_chain';
 
 const DELAY_CHOICES = [
   { label: 'Send right away', hours: 0 },
@@ -60,10 +67,12 @@ const DELAY_CHOICES = [
 
 const STATUS_BADGE: Record<FollowupStatus, { label: string; classes: string }> = {
   SCHEDULED: { label: 'Ready to Send', classes: 'bg-amber-50 text-amber-800 border-amber-200' },
+  PENDING_CONFIRMATION: { label: 'Awaiting Confirmation', classes: 'bg-violet-50 text-violet-800 border-violet-200' },
   SENT: { label: 'Sent by Bot', classes: 'bg-sky-50 text-sky-800 border-sky-200' },
   REPLIED: { label: 'Customer Replied', classes: 'bg-indigo-50 text-indigo-800 border-indigo-200' },
   PAID: { label: 'Paid', classes: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
   COMPLETED: { label: 'Completed', classes: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
+  CANCELLED: { label: 'Cancelled', classes: 'bg-slate-100 text-slate-600 border-slate-200' },
 };
 
 async function readImageFileAsSafeDataUrl(file: File): Promise<string> {
@@ -125,6 +134,13 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
   const [formModes, setFormModes] = useState<PaymentModeKey[]>([]);
   const [showRequestExtras, setShowRequestExtras] = useState(false);
 
+  // Self-Message / Chained batch composer state
+  const [composerMode, setComposerMode] = useState<ComposerMode>('single');
+  const [selfChainText, setSelfChainText] = useState('');
+  const [runningSelfChain, setRunningSelfChain] = useState(false);
+  const [pendingAmountOverride, setPendingAmountOverride] = useState('');
+  const [processingBatchAction, setProcessingBatchAction] = useState<'CONFIRM' | 'CANCEL' | null>(null);
+
   // Optional store connection helper
   const [showStoreConnect, setShowStoreConnect] = useState(false);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
@@ -164,6 +180,23 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
   const activePaymentModes = getEnabledPaymentModes(paymentProfile);
   const enabledRulesCount = rules.filter((r) => r.enabled).length;
   const paidOrCompletedCount = tasks.filter((t) => t.status === 'PAID' || t.status === 'COMPLETED').length;
+  const pendingConfirmTasks = tasks.filter((t) => t.status === 'PENDING_CONFIRMATION');
+  const pendingNeedsAmount = pendingConfirmTasks.some((t) => !t.amount_display);
+
+  const selectedChannel = devices.find((d) => d.id === formDeviceId) || devices[0];
+  const syntheticOwnerDigits =
+    selectedChannel?.phone_number?.replace(/^\+/, '') || `${dialCountry.dialCode}0000000000`;
+  const parsedSelfChain = parseOwnerCommandChain(selfChainText, {
+    chat: 'self',
+    ownerDigits: syntheticOwnerDigits,
+  });
+  const confirmMode = paymentProfile.owner_confirm_mode || 'smart';
+  const selfChainNeedsConfirm =
+    parsedSelfChain.kind === 'chain' &&
+    ((parsedSelfChain.confirm_override || confirmMode) === 'always' ||
+      ((parsedSelfChain.confirm_override || confirmMode) === 'smart' &&
+        (parsedSelfChain.commands.length > 1 ||
+          parsedSelfChain.commands.some((c) => c.inferred_action))));
 
   async function handleQrProfileUpload(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -376,6 +409,118 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
     }
   }
 
+  async function handleChangeConfirmMode(nextMode: OwnerConfirmMode) {
+    const previous = paymentProfile;
+    const updatedLocal = { ...paymentProfile, owner_confirm_mode: nextMode };
+    setPaymentProfile(updatedLocal);
+    try {
+      const res = await api.savePaymentProfile(updatedLocal);
+      setPaymentProfile(res.profile);
+    } catch (err) {
+      setPaymentProfile(previous);
+      setNotice({
+        kind: 'error',
+        text: err instanceof ApiError ? err.message : 'Could not update confirmation rule.',
+      });
+    }
+  }
+
+  async function handleRunSelfChain(confirmOverride?: OwnerConfirmMode) {
+    if (!formDeviceId) {
+      setNotice({ kind: 'error', text: 'Please connect and select a messaging channel first.' });
+      return;
+    }
+    if (!selfChainText.trim()) {
+      setNotice({
+        kind: 'error',
+        text: 'Enter a mobile number and optional payment due details first.',
+      });
+      return;
+    }
+    setRunningSelfChain(true);
+    setNotice(null);
+    try {
+      const res = await api.runSelfCommand({
+        device_id: formDeviceId,
+        raw_message: selfChainText.trim(),
+        default_dial_digits: dialCountry.dialCode,
+        confirm_mode_override: confirmOverride,
+      });
+
+      if (res.kind === 'error' || res.kind === 'not_command') {
+        setNotice({
+          kind: 'error',
+          text: res.error || 'Could not extract a valid customer mobile number.',
+        });
+        return;
+      }
+
+      if (res.kind === 'confirmation_required' && res.tasks) {
+        setTasks((prev) => [...res.tasks!, ...prev]);
+        setSelfChainText('');
+        await onRefreshDashboard();
+        setNotice({
+          kind: 'success',
+          text: `Queued ${res.tasks.length} ${res.tasks.length === 1 ? 'request' : 'requests'} for confirmation. Review and click Confirm All & Send, or reply YES on WhatsApp.`,
+        });
+      } else if (res.kind === 'sent' && res.tasks) {
+        setTasks((prev) => [...res.tasks!, ...prev]);
+        setSelfChainText('');
+        await onRefreshDashboard();
+        setNotice({
+          kind: 'success',
+          text:
+            (res.dispatched_count || 0) > 0
+              ? `Sent ${res.sent_count} customer ${res.sent_count === 1 ? 'message' : 'messages'} directly!`
+              : `Prepared ${res.sent_count} destination ${res.sent_count === 1 ? 'message' : 'messages'} with your payment options.`,
+        });
+      }
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof ApiError ? err.message : 'Could not run self-message command.',
+      });
+    } finally {
+      setRunningSelfChain(false);
+    }
+  }
+
+  async function handleConfirmPendingBatch(action: 'CONFIRM' | 'CANCEL') {
+    setProcessingBatchAction(action);
+    setNotice(null);
+    try {
+      const res = await api.confirmPendingFollowups({
+        action,
+        device_id: formDeviceId || undefined,
+        amount_override: action === 'CONFIRM' ? pendingAmountOverride.trim() || undefined : undefined,
+      });
+      await loadAll();
+      await onRefreshDashboard();
+      setPendingAmountOverride('');
+      if (action === 'CANCEL') {
+        setNotice({
+          kind: 'success',
+          text: `Cancelled ${res.cancelled_count || 0} pending requests. Nothing was sent.`,
+        });
+      } else {
+        setNotice({
+          kind: 'success',
+          text:
+            (res.dispatched_count || 0) > 0
+              ? `Confirmed and sent to ${res.sent_count || 0} destination numbers!`
+              : `Confirmed ${res.sent_count || 0} requests and recorded outbound previews.`,
+        });
+      }
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof ApiError ? err.message : 'Could not process pending requests.',
+      });
+    } finally {
+      setProcessingBatchAction(null);
+    }
+  }
+
   async function handleSimulateStoreOrder() {
     const targetDev = devices.find((d) => d.id === formDeviceId) || devices[0];
     if (!targetDev) {
@@ -541,15 +686,262 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
             {/* Assign New Follow-Up or Payment Request */}
             <section className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-              <div>
-                <h3 className="font-display text-base font-semibold text-slate-900">
-                  Send Order Check-In or Payment Request
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Region default {dialCountry.flag} +{dialCountry.dialCode} and {currency} applied automatically.
-                </p>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-base font-semibold text-slate-900">
+                    Send Order Check-In or Payment Request
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Region default {dialCountry.flag} +{dialCountry.dialCode} and {currency} applied automatically.
+                  </p>
+                </div>
+
+                <div
+                  className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+                  role="tablist"
+                  aria-label="Composer mode"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={composerMode === 'single'}
+                    onClick={() => setComposerMode('single')}
+                    className={`rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap cursor-pointer ${
+                      composerMode === 'single'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Single Customer
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={composerMode === 'self_chain'}
+                    onClick={() => setComposerMode('self_chain')}
+                    className={`rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap cursor-pointer ${
+                      composerMode === 'self_chain'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Self-Message / Chain
+                  </button>
+                </div>
               </div>
 
+              {composerMode === 'self_chain' ? (
+                <div className="space-y-3.5">
+                  <div>
+                    <label htmlFor="self-chain-channel" className="block text-xs font-medium text-slate-700">
+                      Channel
+                    </label>
+                    <select
+                      id="self-chain-channel"
+                      value={formDeviceId}
+                      onChange={(e) => setFormDeviceId(e.target.value)}
+                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                    >
+                      {devices.length === 0 ? (
+                        <option value="">No channel connected</option>
+                      ) : (
+                        devices.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {CHANNEL_META[d.channel_type || 'WHATSAPP_GOWA'].shortLabel} · {d.gowa_device_id}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+
+                  <div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                      <label htmlFor="self-chain-input" className="text-xs font-medium text-slate-700">
+                        Paste Single or Chained Customer Messages
+                      </label>
+                      <div className="flex flex-wrap gap-1">
+                        {[
+                          {
+                            label: 'Due 100 sample',
+                            text: '9674222014 payment due amount of 100',
+                          },
+                          {
+                            label: '+91 96742 22014',
+                            text: '+91 96742 22014',
+                          },
+                          {
+                            label: 'Multi-line chain',
+                            text: '9674222014 payment due amount of 100\n+91 96742 22014 due 250',
+                          },
+                        ].map((ex) => (
+                          <button
+                            key={ex.label}
+                            type="button"
+                            onClick={() => setSelfChainText(ex.text)}
+                            className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap cursor-pointer"
+                          >
+                            {ex.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <textarea
+                      id="self-chain-input"
+                      rows={4}
+                      value={selfChainText}
+                      onChange={(e) => setSelfChainText(e.target.value)}
+                      placeholder={'9674222014 payment due amount of 100\n+91 96742 22014 due 250'}
+                      className="block w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                    />
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      Separate multiple customers by new line, <code className="font-mono">;</code>, or{' '}
+                      <code className="font-mono">then</code>. Bare numbers inherit prior action/amount if omitted.
+                    </p>
+                  </div>
+
+                  {/* Confirmation Rule Picker */}
+                  <div>
+                    <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Confirmation Before Sending to Customer
+                    </span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          {
+                            mode: 'smart' as OwnerConfirmMode,
+                            label: 'Smart Confirm',
+                            hint: 'Chains & bare numbers',
+                          },
+                          {
+                            mode: 'always' as OwnerConfirmMode,
+                            label: 'Always Confirm',
+                            hint: 'Ask YES / CANCEL',
+                          },
+                          {
+                            mode: 'never' as OwnerConfirmMode,
+                            label: 'Not Required',
+                            hint: 'Send directly',
+                          },
+                        ]
+                      ).map((opt) => (
+                        <button
+                          key={opt.mode}
+                          type="button"
+                          onClick={() => void handleChangeConfirmMode(opt.mode)}
+                          className={`rounded-lg border px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                            confirmMode === opt.mode
+                              ? 'border-slate-900 bg-slate-900 text-white'
+                              : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          <div className="text-[11px] font-semibold whitespace-nowrap">{opt.label}</div>
+                          <div
+                            className={`text-[10px] ${
+                              confirmMode === opt.mode ? 'text-slate-300' : 'text-slate-500'
+                            }`}
+                          >
+                            {opt.hint}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Live Breakdown Table */}
+                  {selfChainText.trim() && (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+                      {parsedSelfChain.kind === 'chain' ? (
+                        <>
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-slate-800">
+                              Detected {parsedSelfChain.commands.length}{' '}
+                              {parsedSelfChain.commands.length === 1 ? 'destination' : 'destinations'}
+                            </span>
+                            <span
+                              className={`text-[11px] font-semibold ${
+                                selfChainNeedsConfirm ? 'text-violet-700' : 'text-emerald-700'
+                              }`}
+                            >
+                              {selfChainNeedsConfirm
+                                ? 'Needs YES / CANCEL confirm'
+                                : 'Sends directly to customer'}
+                            </span>
+                          </div>
+                          <ul className="space-y-1.5">
+                            {parsedSelfChain.commands.map((cmd, idx) => (
+                              <li
+                                key={`${cmd.target_phone}-${idx}`}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                              >
+                                <div className="flex items-center gap-2">
+                                  <span className="font-mono font-semibold text-slate-900">
+                                    +{cmd.target_phone}
+                                  </span>
+                                  <span className="text-slate-600">
+                                    {OWNER_COMMAND_LABELS[cmd.action === 'HELP' ? 'PAYMENT_REQUEST' : cmd.action]}
+                                  </span>
+                                </div>
+                                <div className="font-mono text-slate-800">
+                                  {cmd.amount_display
+                                    ? formatAmountWithCurrency(cmd.amount_display, currency)
+                                    : 'No amount'}
+                                </div>
+                              </li>
+                            ))}
+                          </ul>
+                          {parsedSelfChain.errors.length > 0 && (
+                            <p className="text-[11px] text-amber-800">
+                              {parsedSelfChain.errors.length} line(s) missing a valid 10-digit mobile number.
+                            </p>
+                          )}
+                        </>
+                      ) : parsedSelfChain.kind === 'error' ? (
+                        <p className="text-xs text-amber-800 whitespace-pre-wrap">
+                          {parsedSelfChain.help_prompt}
+                        </p>
+                      ) : (
+                        <p className="text-xs text-slate-600">
+                          Type or paste a mobile number like <code className="font-mono">9674222014</code> or{' '}
+                          <code className="font-mono">+91 96742 22014</code> with an optional due amount.
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={
+                        runningSelfChain ||
+                        devices.length === 0 ||
+                        parsedSelfChain.kind !== 'chain'
+                      }
+                      onClick={() => void handleRunSelfChain()}
+                      className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    >
+                      <Send className="h-4 w-4" aria-hidden="true" />
+                      <span>
+                        {runningSelfChain
+                          ? 'Processing...'
+                          : selfChainNeedsConfirm
+                            ? `Queue Confirmation (${parsedSelfChain.kind === 'chain' ? parsedSelfChain.commands.length : 0})`
+                            : `Send Directly (${parsedSelfChain.kind === 'chain' ? parsedSelfChain.commands.length : 0})`}
+                      </span>
+                    </button>
+
+                    {selfChainNeedsConfirm && (
+                      <button
+                        type="button"
+                        disabled={runningSelfChain || devices.length === 0}
+                        onClick={() => void handleRunSelfChain('never')}
+                        className="inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                      >
+                        Send Without Confirm
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
               <div className="space-y-3.5">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
@@ -810,6 +1202,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                   </button>
                 </div>
               </div>
+              )}
             </section>
 
             {/* Customer Follow-Up Queue */}
@@ -820,10 +1213,59 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     Assigned Customer Orders &amp; Payment Requests
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Preview what your customer sees, send reminders anytime, or mark orders paid once settled.
+                    Preview what your customer sees, confirm pending batches, or mark orders paid once settled.
                   </p>
                 </div>
               </div>
+
+              {pendingConfirmTasks.length > 0 && (
+                <div className="rounded-xl border border-violet-200 bg-violet-50/70 p-4 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs text-violet-950">
+                      <strong>{pendingConfirmTasks.length}</strong>{' '}
+                      {pendingConfirmTasks.length === 1 ? 'request is' : 'requests are'} awaiting confirmation before sending to customer numbers.
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={processingBatchAction !== null}
+                        onClick={() => void handleConfirmPendingBatch('CONFIRM')}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                      >
+                        <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>
+                          {processingBatchAction === 'CONFIRM' ? 'Sending...' : 'Confirm All & Send'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={processingBatchAction !== null}
+                        onClick={() => void handleConfirmPendingBatch('CANCEL')}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                      >
+                        <span>
+                          {processingBatchAction === 'CANCEL' ? 'Cancelling...' : 'Cancel Pending'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                  {pendingNeedsAmount && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <label htmlFor="pending-override-amt" className="text-[11px] font-medium text-violet-900">
+                        Fill missing due amount (optional):
+                      </label>
+                      <input
+                        id="pending-override-amt"
+                        type="text"
+                        value={pendingAmountOverride}
+                        onChange={(e) => setPendingAmountOverride(e.target.value)}
+                        placeholder={`e.g. 500 (${currency})`}
+                        className="w-40 rounded-lg border border-violet-300 bg-white px-2.5 py-1 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
 
               {tasks.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-8 text-center">
@@ -892,26 +1334,45 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                               className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                             >
                               <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>{task.status === 'SCHEDULED' ? 'Send Now' : 'Send Reminder'}</span>
+                              <span>
+                                {task.status === 'PENDING_CONFIRMATION'
+                                  ? 'Confirm & Send'
+                                  : task.status === 'SCHEDULED'
+                                    ? 'Send Now'
+                                    : 'Send Reminder'}
+                              </span>
                             </button>
 
-                            {task.status !== 'PAID' && task.status !== 'COMPLETED' && (
+                            {task.status === 'PENDING_CONFIRMATION' ? (
                               <button
                                 type="button"
                                 disabled={busyTaskId === task.id}
-                                onClick={() =>
-                                  void handleMarkStatus(
-                                    task.id,
-                                    task.trigger_type === 'PAYMENT_REQUEST' ? 'PAID' : 'COMPLETED'
-                                  )
-                                }
-                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                                onClick={() => void handleMarkStatus(task.id, 'CANCELLED')}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                               >
-                                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>
-                                  {task.trigger_type === 'PAYMENT_REQUEST' ? 'Mark Paid' : 'Mark Done'}
-                                </span>
+                                <span>Cancel</span>
                               </button>
+                            ) : (
+                              task.status !== 'PAID' &&
+                              task.status !== 'COMPLETED' &&
+                              task.status !== 'CANCELLED' && (
+                                <button
+                                  type="button"
+                                  disabled={busyTaskId === task.id}
+                                  onClick={() =>
+                                    void handleMarkStatus(
+                                      task.id,
+                                      task.trigger_type === 'PAYMENT_REQUEST' ? 'PAID' : 'COMPLETED'
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                                >
+                                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>
+                                    {task.trigger_type === 'PAYMENT_REQUEST' ? 'Mark Paid' : 'Mark Done'}
+                                  </span>
+                                </button>
+                              )
                             )}
 
                             <button
@@ -1049,6 +1510,42 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                       checked={paymentProfile.allow_customer_choice}
                       onChange={(e) =>
                         setPaymentProfile((p) => ({ ...p, allow_customer_choice: e.target.checked }))
+                      }
+                      className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
+                <div>
+                  <label htmlFor="pay-confirm-mode" className="block text-xs font-medium text-slate-700">
+                    Self-Message Confirmation Rule
+                  </label>
+                  <select
+                    id="pay-confirm-mode"
+                    value={paymentProfile.owner_confirm_mode || 'smart'}
+                    onChange={(e) =>
+                      setPaymentProfile((p) => ({
+                        ...p,
+                        owner_confirm_mode: e.target.value as OwnerConfirmMode,
+                      }))
+                    }
+                    className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                  >
+                    <option value="smart">Smart (ask YES/CANCEL for chains &amp; bare numbers)</option>
+                    <option value="always">Always ask confirmation in self-chat before sending</option>
+                    <option value="never">Not required — send directly to customer number</option>
+                  </select>
+                </div>
+                <div className="flex items-end">
+                  <label className="w-full flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs font-medium text-slate-800 cursor-pointer">
+                    <span>Send delivery confirmation receipt to self-chat</span>
+                    <input
+                      type="checkbox"
+                      checked={paymentProfile.owner_send_self_receipt !== false}
+                      onChange={(e) =>
+                        setPaymentProfile((p) => ({ ...p, owner_send_self_receipt: e.target.checked }))
                       }
                       className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
                     />

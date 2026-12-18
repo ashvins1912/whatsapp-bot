@@ -7,6 +7,7 @@ import {
   type PlanRequestItem,
 } from '../lib/api';
 import { useLocale } from '../lib/LocaleContext';
+import { DbSslManagerCard } from './DbSslManagerCard';
 
 interface AdminApprovalsViewProps {
   onApprovalChanged: () => Promise<void>;
@@ -289,6 +290,8 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
           </table>
         </div>
       </section>
+
+      <DbSslManagerCard />
     </div>
   );
 }

@@ -9,6 +9,12 @@ coverage/
 !.env.example
 
 .data/
+certs/*.crt
+certs/*.pem
+certs/*.cer
+certs/*.key
+certs/*.p12
+certs/*.pfx
 __pycache__/
 *.pyc
 voice-evaluation-output/

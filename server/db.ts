@@ -48,7 +48,10 @@ import {
   type FollowupTriggerType,
   type PaymentModeKey,
 } from '../src/lib/commerceFollowup';
-import { shouldUseDbSsl } from '../src/lib/securityRules';
+import {
+  resolveEffectiveDbSslState,
+  type EffectiveDbSslState,
+} from './dbSslCerts';
 import {
   decryptField,
   encryptField,
@@ -272,16 +275,17 @@ function mapDevice(row: Record<string, unknown>): DeviceRecord {
 }
 
 function buildPgPoolConfig(): pg.PoolConfig {
-  const useSsl = shouldUseDbSsl(DATABASE_URL, process.env.DATABASE_SSL);
+  const sslState = resolveEffectiveDbSslState(DATABASE_URL);
   let ssl: pg.PoolConfig['ssl'] = false;
 
-  if (useSsl) {
-    const caPath = (process.env.DATABASE_CA_CERT_PATH || '').trim();
-    const ca = caPath && fs.existsSync(caPath) ? fs.readFileSync(caPath, 'utf8') : undefined;
+  if (sslState.ssl_enabled) {
     ssl = {
-      rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'false',
+      rejectUnauthorized: sslState.reject_unauthorized,
       minVersion: 'TLSv1.2',
-      ...(ca ? { ca } : {}),
+      ...(sslState.ca_bundle_pem ? { ca: sslState.ca_bundle_pem } : {}),
+      ...(sslState.reject_unauthorized && !sslState.verify_hostname
+        ? { checkServerIdentity: () => undefined }
+        : {}),
     };
   }
 
@@ -295,6 +299,58 @@ function buildPgPoolConfig(): pg.PoolConfig {
     idle_in_transaction_session_timeout: 5_000,
     application_name: 'relaywa_api',
   };
+}
+
+export function getDbSslRuntimeStatus(): {
+  engine: 'postgres' | 'sqlite';
+  state: EffectiveDbSslState;
+} {
+  return {
+    engine: pgPool ? 'postgres' : 'sqlite',
+    state: resolveEffectiveDbSslState(DATABASE_URL),
+  };
+}
+
+export async function reloadPgPoolWithSslState(): Promise<{
+  reloaded: boolean;
+  engine: 'postgres' | 'sqlite';
+  test_ok: boolean;
+  error?: string;
+  state: EffectiveDbSslState;
+}> {
+  const state = resolveEffectiveDbSslState(DATABASE_URL);
+  if (!DATABASE_URL || !pgPool) {
+    return {
+      reloaded: false,
+      engine: pgPool ? 'postgres' : 'sqlite',
+      test_ok: true,
+      state,
+    };
+  }
+
+  const candidateConfig = buildPgPoolConfig();
+  const candidatePool = new Pool(candidateConfig);
+  try {
+    await candidatePool.query('SELECT 1');
+    const previousPool = pgPool;
+    pgPool = candidatePool;
+    await previousPool.end().catch(() => {});
+    return {
+      reloaded: true,
+      engine: 'postgres',
+      test_ok: true,
+      state,
+    };
+  } catch (err) {
+    await candidatePool.end().catch(() => {});
+    return {
+      reloaded: false,
+      engine: 'postgres',
+      test_ok: false,
+      error: err instanceof Error ? err.message : 'TLS handshake with PostgreSQL failed.',
+      state,
+    };
+  }
 }
 
 export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; sslActive: boolean }> {
@@ -3254,6 +3310,114 @@ export async function deleteCustomerFollowup(userId: string, taskId: string): Pr
     .prepare('DELETE FROM customer_followups WHERE id = ? AND user_id = ?')
     .run(taskId, userId);
   return Number(info.changes) > 0;
+}
+
+export async function listPendingOwnerConfirmations(
+  userId: string,
+  deviceId?: string
+): Promise<CustomerFollowupTask[]> {
+  const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  if (pgPool) {
+    const res = deviceId
+      ? await scopedQuery(
+          pgPool,
+          `SELECT f.*, d.gowa_device_id
+           FROM customer_followups f
+           LEFT JOIN whatsapp_devices d ON d.id = f.device_id
+           WHERE f.user_id = $1 AND f.device_id = $2 AND f.status = 'PENDING_CONFIRMATION' AND f.created_at >= $3
+           ORDER BY f.created_at ASC
+           LIMIT 30`,
+          [userId, deviceId, cutoffIso]
+        )
+      : await scopedQuery(
+          pgPool,
+          `SELECT f.*, d.gowa_device_id
+           FROM customer_followups f
+           LEFT JOIN whatsapp_devices d ON d.id = f.device_id
+           WHERE f.user_id = $1 AND f.status = 'PENDING_CONFIRMATION' AND f.created_at >= $2
+           ORDER BY f.created_at ASC
+           LIMIT 30`,
+          [userId, cutoffIso]
+        );
+    return res.rows.map(mapFollowupTask);
+  }
+
+  const rows = deviceId
+    ? (sqliteDb!
+        .prepare(
+          `SELECT f.*, d.gowa_device_id
+           FROM customer_followups f
+           LEFT JOIN whatsapp_devices d ON d.id = f.device_id
+           WHERE f.user_id = ? AND f.device_id = ? AND f.status = 'PENDING_CONFIRMATION' AND f.created_at >= ?
+           ORDER BY f.created_at ASC
+           LIMIT 30`
+        )
+        .all(userId, deviceId, cutoffIso) as Array<Record<string, unknown>>)
+    : (sqliteDb!
+        .prepare(
+          `SELECT f.*, d.gowa_device_id
+           FROM customer_followups f
+           LEFT JOIN whatsapp_devices d ON d.id = f.device_id
+           WHERE f.user_id = ? AND f.status = 'PENDING_CONFIRMATION' AND f.created_at >= ?
+           ORDER BY f.created_at ASC
+           LIMIT 30`
+        )
+        .all(userId, cutoffIso) as Array<Record<string, unknown>>);
+  return rows.map(mapFollowupTask);
+}
+
+export async function updatePendingOwnerConfirmationAmount(
+  userId: string,
+  taskId: string,
+  amountDisplay: string
+): Promise<void> {
+  const cleanAmount = amountDisplay.trim().slice(0, 40);
+  if (!cleanAmount) return;
+  if (pgPool) {
+    await scopedQuery(
+      pgPool,
+      `UPDATE customer_followups SET amount_display = $3 WHERE id = $1 AND user_id = $2 AND status = 'PENDING_CONFIRMATION'`,
+      [taskId, userId, cleanAmount]
+    );
+    return;
+  }
+  sqliteDb!
+    .prepare(`UPDATE customer_followups SET amount_display = ? WHERE id = ? AND user_id = ? AND status = 'PENDING_CONFIRMATION'`)
+    .run(cleanAmount, taskId, userId);
+}
+
+export async function cancelPendingOwnerConfirmations(
+  userId: string,
+  deviceId?: string
+): Promise<number> {
+  const now = new Date().toISOString();
+  if (pgPool) {
+    const res = deviceId
+      ? await scopedQuery(
+          pgPool,
+          `UPDATE customer_followups SET status = 'CANCELLED', completed_at = $3 WHERE user_id = $1 AND device_id = $2 AND status = 'PENDING_CONFIRMATION'`,
+          [userId, deviceId, now]
+        )
+      : await scopedQuery(
+          pgPool,
+          `UPDATE customer_followups SET status = 'CANCELLED', completed_at = $2 WHERE user_id = $1 AND status = 'PENDING_CONFIRMATION'`,
+          [userId, now]
+        );
+    return res.rowCount || 0;
+  }
+
+  const info = deviceId
+    ? sqliteDb!
+        .prepare(
+          `UPDATE customer_followups SET status = 'CANCELLED', completed_at = ? WHERE user_id = ? AND device_id = ? AND status = 'PENDING_CONFIRMATION'`
+        )
+        .run(now, userId, deviceId)
+    : sqliteDb!
+        .prepare(
+          `UPDATE customer_followups SET status = 'CANCELLED', completed_at = ? WHERE user_id = ? AND status = 'PENDING_CONFIRMATION'`
+        )
+        .run(now, userId);
+  return Number(info.changes);
 }
 
 export async function reserveOutboundFollowupQuota(params: {

@@ -6,6 +6,7 @@ import { BUSINESS_MODE_META, analyzeAffectAndBehavior, auditAndPolishResponse, b
 import { matchKeywordIntelligent, type ExtractedEntities, type IntentKey } from '../../src/lib/intelligentMatcher';
 import type { KeywordRule } from '../../src/lib/quotaRules';
 import { buildInteractivePaymentOptions, detectFocusedPaymentMode, formatPaymentInstructionsText, getEnabledPaymentModes, isValidQrImageDataUrl } from '../../src/lib/commerceFollowup';
+import { stripLinksFromMessageText } from './replyPresentation';
 
 
 const GEMINI_API_KEY=(process.env.GEMINI_API_KEY||'').trim();
@@ -430,6 +431,7 @@ export async function executeChannelReply(params: {
       const paymentBody = formatPaymentInstructionsText(payProfile, {
         focusMode,
         orderId: mergedEntities.orderId || undefined,
+        omitLinksInText: true,
       });
       const intro = matched?.reply
         ? matched.reply.trim()
@@ -562,7 +564,7 @@ export async function executeChannelReply(params: {
     deduplicated: Boolean(authResult.deduplicated),
     route_used: routeUsed,
     matched_trigger: matched?.trigger || null,
-    reply_text: replyText,
+    reply_text: stripLinksFromMessageText(replyText),
     affective_analysis: finalAnalysis,
     interactive_options: interactiveOptions,
     payment_qr_url: paymentQrUrl,

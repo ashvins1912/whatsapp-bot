@@ -113,3 +113,26 @@ test('renderFollowupTemplate and normalizeEcommerceWebhookPayload work for Shopi
   assert.ok(msg.includes('shop@upi'));
   assert.ok(msg.includes('https://shop.example.com/pay/1042'));
 });
+
+test('confirmation statuses and owner confirmation mode preferences validate and sanitize cleanly', async () => {
+  const mod = await import('./commerceFollowup');
+  assert.equal(mod.isValidFollowupStatus('PENDING_CONFIRMATION'), true);
+  assert.equal(mod.isValidFollowupStatus('CANCELLED'), true);
+  assert.equal(mod.isValidFollowupStatus('UNKNOWN'), false);
+
+  const def = mod.createDefaultPaymentProfile();
+  assert.equal(def.owner_confirm_mode, 'smart');
+  assert.equal(def.owner_send_self_receipt, true);
+
+  const sanitizedNever = mod.sanitizePaymentProfile({
+    owner_confirm_mode: 'never',
+    owner_send_self_receipt: false,
+  });
+  assert.equal(sanitizedNever.owner_confirm_mode, 'never');
+  assert.equal(sanitizedNever.owner_send_self_receipt, false);
+
+  const sanitizedInvalid = mod.sanitizePaymentProfile({
+    owner_confirm_mode: 'invalid' as unknown as 'smart',
+  });
+  assert.equal(sanitizedInvalid.owner_confirm_mode, 'smart');
+});

@@ -32,7 +32,7 @@ COPY --from=builder /app/dist-server ./dist-server
 COPY --from=builder /app/backend ./backend
 COPY --from=builder /app/n8n ./n8n
 
-RUN mkdir -p /app/.data && chown -R node:node /app
+RUN mkdir -p /app/.data/certs /app/certs && chown -R node:node /app
 
 USER node
 EXPOSE 3000

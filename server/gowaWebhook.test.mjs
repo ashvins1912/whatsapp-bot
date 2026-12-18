@@ -235,3 +235,48 @@ test('self keyword routing is independent of owner commerce commands and rejects
     assert.equal(normalizeGowaWebhook({...event,payload:{...event.payload,...patch}},true,false,true).kind,'ignored');
   assert.equal(normalizeGowaWebhook({...event,payload:{...event.payload,is_from_me:false,source:'api'}},true,false,true).kind,'ignored');
 });
+
+test('chained owner self-messages up to 2000 characters are accepted and reject > 2000 characters', () => {
+  const owner = '919999999999@s.whatsapp.net';
+  const longChain = Array.from({ length: 30 }, (_, idx) => `+91 96742 220${String(idx).padStart(2, '0')} due 100`).join('\n');
+  assert.ok(longChain.length > 500 && longChain.length <= 2000);
+  const okEvent = {
+    ...fixture,
+    device_jid: owner,
+    payload: { ...fixture.payload, is_from_me: true, from: owner, chat_id: owner, body: longChain },
+  };
+  assert.equal(normalizeGowaWebhook(okEvent, true, true).kind, 'owner');
+  const tooLongEvent = {
+    ...fixture,
+    device_jid: owner,
+    payload: { ...fixture.payload, is_from_me: true, from: owner, chat_id: owner, body: 'x'.repeat(2001) },
+  };
+  assert.equal(normalizeGowaWebhook(tooLongEvent, true, true).kind, 'invalid');
+});
+
+test('owner self-chat interactive button selections route to owner_command while customer-chat selections remain customer replies', () => {
+  const owner = '919999999999@s.whatsapp.net';
+  const id = 'rw1_' + 'b'.repeat(24);
+  const selfButtonEvent = {
+    ...fixture,
+    device_jid: owner,
+    payload: {
+      ...fixture.payload,
+      is_from_me: true,
+      from: owner,
+      chat_id: owner,
+      body: undefined,
+      selection: { kind: 'interactive', selected_id: id },
+    },
+  };
+  const result = normalizeGowaWebhook(selfButtonEvent, true, true);
+  assert.equal(result.kind, 'owner');
+  assert.equal(result.body.selection_id, id);
+
+  // Selection from owner inside a customer chat is ignored as an owner button
+  const customerChatButton = {
+    ...selfButtonEvent,
+    payload: { ...selfButtonEvent.payload, chat_id: '15550000002@s.whatsapp.net' },
+  };
+  assert.equal(normalizeGowaWebhook(customerChatButton, true, true).kind, 'ignored');
+});

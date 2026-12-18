@@ -1,6 +1,29 @@
 import 'dotenv/config';
+import path from 'node:path';
 import express, { type Request } from 'express';
-import { cancelPlanRequest, countUserDevices, createPlanRequest, getSubscriptionByUserId, listActiveUserSessions, listAllPlanRequestsForAdmin, listAllTenantsForAdmin, listSecurityEvents, listUserPlanRequests, recordSecurityEvent, reviewPlanRequest, revokeOtherUserSessions, updateSubscriptionPlan } from '../db';
+import {
+  cancelPlanRequest,
+  countUserDevices,
+  createPlanRequest,
+  getDbSslRuntimeStatus,
+  getSubscriptionByUserId,
+  listActiveUserSessions,
+  listAllPlanRequestsForAdmin,
+  listAllTenantsForAdmin,
+  listSecurityEvents,
+  listUserPlanRequests,
+  recordSecurityEvent,
+  reloadPgPoolWithSslState,
+  reviewPlanRequest,
+  revokeOtherUserSessions,
+  updateSubscriptionPlan,
+} from '../db';
+import {
+  deleteManagedDbCertificate,
+  isValidDbSslLevel,
+  saveDbSslPolicy,
+  saveManagedDbCertificate,
+} from '../dbSslCerts';
 import { PLAN_DEFINITIONS, isValidPlanCode } from '../../src/lib/quotaRules';
 import { isValidUuid } from '../../src/lib/securityRules';
 
@@ -14,13 +37,18 @@ export function registerTenantRoutes(app: express.Express, dbInfo: {engine: stri
         listSecurityEvents(req.user!.id, 40),
       ]);
       const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
+      const runtimeSsl = getDbSslRuntimeStatus();
 
       return res.json({
         active_sessions: sessions,
         audit_logs: auditLogs,
         posture: {
           db_engine: dbInfo.engine === 'postgres' ? 'Cloud Database' : 'Local Database',
-          db_ssl_active: dbInfo.sslActive,
+          db_ssl_active:
+            runtimeSsl.engine === 'postgres' ? runtimeSsl.state.ssl_enabled : dbInfo.sslActive,
+          db_ssl_mode: runtimeSsl.state.effective_mode,
+          db_ssl_security_level: runtimeSsl.state.security_level,
+          db_cert_count: runtimeSsl.state.cert_count,
           field_encryption: 'Bank-Grade Data Lock (Active)',
           key_management: process.env.DATA_ENCRYPTION_KEY
             ? 'Dedicated Security Key Active'
@@ -298,5 +326,169 @@ export function registerTenantRoutes(app: express.Express, dbInfo: {engine: stri
     }
   });
 
+  // ============================================================================
+  // Admin Database SSL Security Level & .crt Certificate Management
+  // ============================================================================
 
+  const formatSslResponse = (
+    engine: 'postgres' | 'sqlite',
+    state: ReturnType<typeof getDbSslRuntimeStatus>['state'],
+    extra?: Record<string, unknown>
+  ) => {
+    const relManaged = path.relative(process.cwd(), state.certs_dir) || '.data/certs';
+    const relDropin = path.relative(process.cwd(), state.dropin_dir) || 'certs';
+    return {
+      engine,
+      security_level: state.security_level,
+      effective_mode: state.effective_mode,
+      ssl_enabled: state.ssl_enabled,
+      reject_unauthorized: state.reject_unauthorized,
+      verify_hostname: state.verify_hostname,
+      cert_count: state.cert_count,
+      certificates: state.certificates,
+      certs_folder_display: relManaged,
+      dropin_folder_display: relDropin,
+      ...extra,
+    };
+  };
+
+  app.get('/api/admin/db-ssl', authMiddleware, adminMiddleware, async (_req: AuthedRequest, res) => {
+    try {
+      const { engine, state } = getDbSslRuntimeStatus();
+      return res.json(formatSslResponse(engine, state));
+    } catch (err) {
+      console.error('Get DB SSL config error:', err);
+      return res.status(500).json({ error: 'Could not read database SSL configuration.' });
+    }
+  });
+
+  app.post('/api/admin/db-ssl/certificates', authMiddleware, adminMiddleware, async (req: AuthedRequest, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const filename = String(body.filename || '').trim();
+    const pemContent = typeof body.pem_content === 'string' ? body.pem_content : '';
+    const base64Content = typeof body.content_base64 === 'string' ? body.content_base64 : '';
+
+    if (!filename) {
+      return res.status(400).json({ error: 'Certificate filename is required (e.g. rds-ca.crt).' });
+    }
+    if (!pemContent.trim() && !base64Content.trim()) {
+      return res.status(400).json({ error: 'Provide a certificate file (.crt, .pem, .cer) or paste PEM text.' });
+    }
+
+    try {
+      const inputBuffer = base64Content.trim()
+        ? Buffer.from(base64Content.trim(), 'base64')
+        : pemContent;
+      const saved = saveManagedDbCertificate(filename, inputBuffer);
+      const reload = await reloadPgPoolWithSslState();
+
+      await recordSecurityEvent({
+        userId: req.user!.id,
+        eventType: 'DB_SSL_CERT_ADDED',
+        ipHash: getIpHash(req),
+        detail: `Added DB SSL certificate ${saved.filename} (${saved.certs.length} cert block${saved.certs.length === 1 ? '' : 's'}).`,
+      });
+
+      return res.status(201).json(
+        formatSslResponse(reload.engine, reload.state, {
+          certificate: { filename: saved.filename, source: saved.source, certs: saved.certs },
+          reloaded: reload.reloaded,
+          test_ok: reload.test_ok,
+          test_error: reload.error,
+        })
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not store certificate.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.delete(
+    '/api/admin/db-ssl/certificates/:filename',
+    authMiddleware,
+    adminMiddleware,
+    async (req: AuthedRequest, res) => {
+      const filename = String(req.params.filename || '').trim();
+      try {
+        const removed = deleteManagedDbCertificate(filename);
+        if (!removed) {
+          return res.status(404).json({ error: 'Uploaded certificate file not found.' });
+        }
+        const reload = await reloadPgPoolWithSslState();
+
+        await recordSecurityEvent({
+          userId: req.user!.id,
+          eventType: 'DB_SSL_CERT_REMOVED',
+          ipHash: getIpHash(req),
+          detail: `Removed DB SSL certificate ${filename}.`,
+        });
+
+        return res.json(
+          formatSslResponse(reload.engine, reload.state, {
+            deleted: true,
+            reloaded: reload.reloaded,
+            test_ok: reload.test_ok,
+            test_error: reload.error,
+          })
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not remove certificate.';
+        return res.status(400).json({ error: msg });
+      }
+    }
+  );
+
+  app.put('/api/admin/db-ssl/policy', authMiddleware, adminMiddleware, async (req: AuthedRequest, res) => {
+    const level = String(req.body?.security_level || '').trim().toLowerCase();
+    if (!isValidDbSslLevel(level)) {
+      return res.status(400).json({
+        error: 'Invalid SSL security level. Choose auto, verify-full, verify-ca, require, or disable.',
+      });
+    }
+
+    try {
+      saveDbSslPolicy(level);
+      const reload = await reloadPgPoolWithSslState();
+
+      await recordSecurityEvent({
+        userId: req.user!.id,
+        eventType: 'DB_SSL_POLICY_UPDATED',
+        ipHash: getIpHash(req),
+        detail: `Updated DB SSL security level to "${level}" (effective: ${reload.state.effective_mode}).`,
+      });
+
+      return res.json(
+        formatSslResponse(reload.engine, reload.state, {
+          reloaded: reload.reloaded,
+          test_ok: reload.test_ok,
+          test_error: reload.error,
+        })
+      );
+    } catch (err) {
+      console.error('Update DB SSL policy error:', err);
+      return res.status(500).json({ error: 'Could not save DB SSL security level.' });
+    }
+  });
+
+  app.post('/api/admin/db-ssl/reload', authMiddleware, adminMiddleware, async (req: AuthedRequest, res) => {
+    try {
+      const reload = await reloadPgPoolWithSslState();
+      await recordSecurityEvent({
+        userId: req.user!.id,
+        eventType: 'DB_SSL_FOLDER_RESCANNED',
+        ipHash: getIpHash(req),
+        detail: `Rescanned certificate folders (${reload.state.cert_count} certificate(s) loaded).`,
+      });
+      return res.json(
+        formatSslResponse(reload.engine, reload.state, {
+          reloaded: reload.reloaded,
+          test_ok: reload.test_ok,
+          test_error: reload.error,
+        })
+      );
+    } catch (err) {
+      console.error('Reload DB SSL certs error:', err);
+      return res.status(500).json({ error: 'Could not reload certificate folders.' });
+    }
+  });
 }

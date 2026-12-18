@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, KeyRound, Lock, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { ApiError, api, type SecurityOverviewResponse } from '../lib/api';
 import { useLocale } from '../lib/LocaleContext';
+import { DbSslManagerCard } from './DbSslManagerCard';
 
 const FRIENDLY_EVENT_LABELS: Record<string, string> = {
   LOGIN_SUCCESS: 'Signed In',
@@ -17,6 +18,10 @@ const FRIENDLY_EVENT_LABELS: Record<string, string> = {
   PLAN_REQUEST_APPROVED: 'Plan Request Approved',
   PLAN_REQUEST_REJECTED: 'Plan Request Declined',
   ADMIN_CLAIMED: 'Admin Setup Completed',
+  DB_SSL_CERT_ADDED: 'Database Certificate Added',
+  DB_SSL_CERT_REMOVED: 'Database Certificate Removed',
+  DB_SSL_POLICY_UPDATED: 'Database SSL Level Updated',
+  DB_SSL_FOLDER_RESCANNED: 'Certificate Folder Rescanned',
 };
 
 function formatFriendlyDeviceAgent(ua: string): string {
@@ -29,7 +34,11 @@ function formatFriendlyDeviceAgent(ua: string): string {
   return 'Web Browser';
 }
 
-export function SecuritySessionsView() {
+interface SecuritySessionsViewProps {
+  isAdmin?: boolean;
+}
+
+export function SecuritySessionsView({ isAdmin = false }: SecuritySessionsViewProps) {
   const { t } = useLocale();
   const [data, setData] = useState<SecurityOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -141,7 +150,19 @@ export function SecuritySessionsView() {
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
               <dt className="text-xs font-medium text-slate-500">Data Storage</dt>
               <dd className="mt-1 text-xs font-semibold text-slate-900">
-                {posture.db_engine} · {posture.db_ssl_active ? 'Encrypted Connection' : 'Protected Local Vault'}
+                {posture.db_engine} ·{' '}
+                {posture.db_ssl_mode === 'verify-full'
+                  ? 'Verify Full TLS'
+                  : posture.db_ssl_mode === 'verify-ca'
+                    ? 'Verify CA TLS'
+                    : posture.db_ssl_mode === 'require'
+                      ? 'Encrypted TLS'
+                      : posture.db_ssl_active
+                        ? 'Encrypted Connection'
+                        : 'Protected Local Vault'}
+                {(posture.db_cert_count ?? 0) > 0
+                  ? ` (${posture.db_cert_count} CA cert${posture.db_cert_count === 1 ? '' : 's'})`
+                  : ''}
               </dd>
             </div>
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
@@ -159,6 +180,8 @@ export function SecuritySessionsView() {
           </dl>
         )}
       </section>
+
+      {isAdmin && <DbSslManagerCard />}
 
       {/* Signed-In Devices */}
       <section aria-label="Signed-in devices" className="bg-white border border-slate-200 rounded-xl overflow-hidden">

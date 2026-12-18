@@ -132,8 +132,11 @@ export interface SecurityOverviewResponse {
     created_at: string;
   }>;
   posture: {
-    db_engine: 'postgres' | 'sqlite';
+    db_engine: 'postgres' | 'sqlite' | string;
     db_ssl_active: boolean;
+    db_ssl_mode?: 'verify-full' | 'verify-ca' | 'require' | 'disabled';
+    db_ssl_security_level?: 'auto' | 'verify-full' | 'verify-ca' | 'require' | 'disable';
+    db_cert_count?: number;
     field_encryption: string;
     key_management?: string;
     password_kdf: string;
@@ -141,6 +144,40 @@ export interface SecurityOverviewResponse {
     transport_tls: boolean;
     brute_force_lockout: string;
   };
+}
+
+export type DbSslSecurityLevel = 'auto' | 'verify-full' | 'verify-ca' | 'require' | 'disable';
+
+export interface DbSslCertificateSummary {
+  filename: string;
+  source: 'uploaded' | 'folder' | 'env_path' | 'env_pem';
+  removable: boolean;
+  certs: Array<{
+    subject: string;
+    issuer: string;
+    valid_from: string;
+    valid_to: string;
+    is_expired: boolean;
+    is_ca: boolean;
+    fingerprint256: string;
+    serial_number: string;
+  }>;
+}
+
+export interface DbSslConfigResponse {
+  engine: 'postgres' | 'sqlite';
+  security_level: DbSslSecurityLevel;
+  effective_mode: 'verify-full' | 'verify-ca' | 'require' | 'disabled';
+  ssl_enabled: boolean;
+  reject_unauthorized: boolean;
+  verify_hostname: boolean;
+  cert_count: number;
+  certificates: DbSslCertificateSummary[];
+  certs_folder_display: string;
+  dropin_folder_display: string;
+  reloaded?: boolean;
+  test_ok?: boolean;
+  test_error?: string;
 }
 
 export interface PlanRequestItem {
@@ -433,6 +470,41 @@ export const api = {
     );
   },
 
+  async getAdminDbSslConfig() {
+    return request<DbSslConfigResponse>('/api/admin/db-ssl');
+  },
+
+  async uploadAdminDbSslCertificate(payload: {
+    filename: string;
+    pem_content?: string;
+    content_base64?: string;
+  }) {
+    return request<DbSslConfigResponse>('/api/admin/db-ssl/certificates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteAdminDbSslCertificate(filename: string) {
+    return request<DbSslConfigResponse>(
+      `/api/admin/db-ssl/certificates/${encodeURIComponent(filename)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  async updateAdminDbSslPolicy(security_level: DbSslSecurityLevel) {
+    return request<DbSslConfigResponse>('/api/admin/db-ssl/policy', {
+      method: 'PUT',
+      body: JSON.stringify({ security_level }),
+    });
+  },
+
+  async reloadAdminDbSslFolders() {
+    return request<DbSslConfigResponse>('/api/admin/db-ssl/reload', {
+      method: 'POST',
+    });
+  },
+
   async listDevices() {
     return request<{ devices: WhatsAppDevice[]; gowa_mode: 'live' | 'sandbox' }>('/api/devices');
   },
@@ -644,5 +716,42 @@ export const api = {
       `/api/followups/tasks/${encodeURIComponent(taskId)}`,
       { method: 'DELETE' }
     );
+  },
+
+  async runSelfCommand(payload: {
+    device_id: string;
+    raw_message: string;
+    default_dial_digits?: string;
+    confirm_mode_override?: 'always' | 'smart' | 'never';
+  }) {
+    return request<{
+      kind: 'confirmation_required' | 'sent' | 'error' | 'not_command' | 'help';
+      error?: string;
+      tasks?: CustomerFollowupTask[];
+      sent_count?: number;
+      dispatched_count?: number;
+      confirmation_prompt?: string;
+      self_prompt_dispatched?: boolean;
+    }>('/api/followups/self-command', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async confirmPendingFollowups(payload: {
+    action: 'CONFIRM' | 'CANCEL';
+    device_id?: string;
+    amount_override?: string;
+  }) {
+    return request<{
+      action: 'CONFIRM' | 'CANCEL';
+      sent_count?: number;
+      dispatched_count?: number;
+      cancelled_count?: number;
+      tasks: CustomerFollowupTask[];
+    }>('/api/followups/confirm-pending', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 };

@@ -7,7 +7,16 @@ export type FollowupTriggerType =
   | 'REORDER_REMINDER'
   | 'PAYMENT_REQUEST';
 
-export type FollowupStatus = 'SCHEDULED' | 'SENT' | 'REPLIED' | 'PAID' | 'COMPLETED';
+export type FollowupStatus =
+  | 'SCHEDULED'
+  | 'PENDING_CONFIRMATION'
+  | 'SENT'
+  | 'REPLIED'
+  | 'PAID'
+  | 'COMPLETED'
+  | 'CANCELLED';
+
+export type OwnerConfirmMode = 'always' | 'smart' | 'never';
 
 export type PaymentModeKey = 'payment_link' | 'upi' | 'qr_code' | 'bank_transfer' | 'cod';
 
@@ -15,6 +24,8 @@ export interface CustomerPaymentProfile {
   business_display_name: string;
   allow_customer_choice: boolean;
   default_currency: string;
+  owner_confirm_mode: OwnerConfirmMode;
+  owner_send_self_receipt: boolean;
   payment_link_enabled: boolean;
   payment_link_url: string;
   payment_link_label: string;
@@ -147,6 +158,8 @@ export function createDefaultPaymentProfile(): CustomerPaymentProfile {
     business_display_name: 'Our Store',
     allow_customer_choice: true,
     default_currency: 'USD',
+    owner_confirm_mode: 'smart',
+    owner_send_self_receipt: true,
     payment_link_enabled: false,
     payment_link_url: '',
     payment_link_label: 'Pay Securely Online',
@@ -187,10 +200,12 @@ export function isValidFollowupTrigger(value: unknown): value is FollowupTrigger
 export function isValidFollowupStatus(value: unknown): value is FollowupStatus {
   return (
     value === 'SCHEDULED' ||
+    value === 'PENDING_CONFIRMATION' ||
     value === 'SENT' ||
     value === 'REPLIED' ||
     value === 'PAID' ||
-    value === 'COMPLETED'
+    value === 'COMPLETED' ||
+    value === 'CANCELLED'
   );
 }
 
@@ -228,11 +243,23 @@ export function sanitizePaymentProfile(raw: Partial<CustomerPaymentProfile>): Cu
   const paymentLinkUrl = cleanStr(raw.payment_link_url, 500);
   const qrImage = typeof raw.qr_image_data_url === 'string' ? raw.qr_image_data_url.trim() : '';
 
+  const confirmMode: OwnerConfirmMode =
+    raw.owner_confirm_mode === 'always' ||
+    raw.owner_confirm_mode === 'smart' ||
+    raw.owner_confirm_mode === 'never'
+      ? raw.owner_confirm_mode
+      : base.owner_confirm_mode;
+
   return {
     business_display_name: cleanStr(raw.business_display_name, 100) || base.business_display_name,
     allow_customer_choice:
       typeof raw.allow_customer_choice === 'boolean' ? raw.allow_customer_choice : base.allow_customer_choice,
     default_currency: cleanStr(raw.default_currency, 8).toUpperCase() || base.default_currency,
+    owner_confirm_mode: confirmMode,
+    owner_send_self_receipt:
+      typeof raw.owner_send_self_receipt === 'boolean'
+        ? raw.owner_send_self_receipt
+        : base.owner_send_self_receipt,
     payment_link_enabled: Boolean(raw.payment_link_enabled) && isSafeHttpUrl(paymentLinkUrl),
     payment_link_url: isSafeHttpUrl(paymentLinkUrl) ? paymentLinkUrl : '',
     payment_link_label: cleanStr(raw.payment_link_label, 60) || base.payment_link_label,
@@ -297,6 +324,7 @@ export function formatPaymentInstructionsText(
     focusMode?: PaymentModeKey | null;
     orderId?: string;
     amountDisplay?: string;
+    omitLinksInText?: boolean;
   }
 ): string {
   const enabled = getEnabledPaymentModes(profile, override);
@@ -304,7 +332,7 @@ export function formatPaymentInstructionsText(
     override?.focusMode && enabled.includes(override.focusMode) ? [override.focusMode] : enabled;
 
   if (targetModes.length === 0) {
-    return 'Reply here and our team will share your payment link or invoice right away.';
+    return 'Tap a button below or reply here and our team will assist with your payment right away.';
   }
 
   const lines: string[] = [];
@@ -319,7 +347,11 @@ export function formatPaymentInstructionsText(
 
   for (const mode of targetModes) {
     if (mode === 'payment_link' && effectiveLink) {
-      lines.push(`• ${profile.payment_link_label || 'Online Payment Link'}: ${effectiveLink}`);
+      if (override?.omitLinksInText) {
+        lines.push(`• ${profile.payment_link_label || 'Online Payment'}: Tap a payment button below to continue.`);
+      } else {
+        lines.push(`• ${profile.payment_link_label || 'Online Payment Link'}: ${effectiveLink}`);
+      }
     } else if (mode === 'upi' && profile.upi_id) {
       const payeePart = profile.upi_payee_name ? ` (${profile.upi_payee_name})` : '';
       lines.push(`• UPI ID: ${profile.upi_id}${payeePart}`);
@@ -353,11 +385,8 @@ export function buildInteractivePaymentOptions(
     selected_payment_modes?: PaymentModeKey[];
   }
 ): InteractiveReplyOption[] {
-  const modes = getEnabledPaymentModes(profile, override);
+  const modes = getEnabledPaymentModes(profile, override).filter((m) => m !== 'payment_link');
   return modes.slice(0, 3).map((mode) => {
-    if (mode === 'payment_link') {
-      return { id: 'pay-link', label: 'Pay via Link', payload: 'send payment link' };
-    }
     if (mode === 'upi') {
       return { id: 'pay-upi', label: 'Pay with UPI', payload: 'send upi id' };
     }

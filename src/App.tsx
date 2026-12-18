@@ -359,7 +359,7 @@ export default function App() {
             <AutomationGuideView devices={devices} onRefreshDashboard={refreshDashboard} />
           )}
 
-          {activeNav === 'security' && <SecuritySessionsView />}
+          {activeNav === 'security' && <SecuritySessionsView isAdmin={user.role === 'ADMIN'} />}
 
           {activeNav === 'admin' && user.role === 'ADMIN' && (
             <AdminApprovalsView onApprovalChanged={refreshDashboard} />

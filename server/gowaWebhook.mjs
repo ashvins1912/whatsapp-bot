@@ -34,10 +34,33 @@ export function normalizeGowaWebhook(event, allowAudioMetadata = false, allowOwn
     if (!allowOwnerCommands && !(allowSelfKeywords && p.chat_id===event.device_jid)) return {kind:'ignored'};
     const phoneJid=/^[1-9]\d{6,14}@s\.whatsapp\.net$/;
     if (!phoneJid.test(p.chat_id||'') || !phoneJid.test(p.from||'') ||
-        p.from !== event.device_jid || typeof p.body !== 'string' || !p.body.trim() ||
-        p.audio!==undefined || p.selection!==undefined || p.interactive_reply!==undefined) return {kind:'ignored'};
+        p.from !== event.device_jid || p.audio!==undefined) return {kind:'ignored'};
+
+    let ownerChoice = p.selection?.selected_id;
+    if (p.selection === undefined && p.interactive_reply !== undefined) {
+      const r = p.interactive_reply;
+      if (r?.kind === 'native_flow' && typeof r.response_json === 'string' && r.response_json.length <= 4096) {
+        try { ownerChoice = JSON.parse(r.response_json)?.id; } catch { return { kind: 'ignored' }; }
+      } else if (['button', 'template_button', 'list'].includes(r?.kind)) {
+        ownerChoice = r.id;
+      }
+    }
+    if (p.selection !== undefined && !['interactive', 'list', 'buttons', 'template'].includes(p.selection?.kind)) {
+      return { kind: 'ignored' };
+    }
+    if (ownerChoice !== undefined) {
+      if (p.chat_id !== event.device_jid || typeof ownerChoice !== 'string' || !/^rw1_[A-Za-z0-9_-]{24}$/.test(ownerChoice)) {
+        return { kind: 'ignored' };
+      }
+      if (typeof event.device_id!=='string'||!event.device_id.trim()||event.device_id.length>100||
+          typeof p.id!=='string'||!p.id.trim()||p.id.length>200) return {kind:'invalid'};
+      return {kind:'owner',body:{owner_command:true,gowa_device_id:event.device_id,chat_jid:p.chat_id,
+        sender_jid:p.from,owner_jid:event.device_jid,message_id:p.id,selection_id:ownerChoice}};
+    }
+
+    if (typeof p.body !== 'string' || !p.body.trim()) return {kind:'ignored'};
     if(typeof event.device_id!=='string'||!event.device_id.trim()||event.device_id.length>100||
-       typeof p.id!=='string'||!p.id.trim()||p.id.length>200||p.body.trim().length>500) return {kind:'invalid'};
+       typeof p.id!=='string'||!p.id.trim()||p.id.length>200||p.body.trim().length>2000) return {kind:'invalid'};
     return {kind:'owner',body:{owner_command:true,gowa_device_id:event.device_id,chat_jid:p.chat_id,
       sender_jid:p.from,owner_jid:event.device_jid,message_id:p.id,message_text:p.body.trim()}};
   }
