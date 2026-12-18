@@ -9,8 +9,68 @@ import { verifyGowaWebhook, normalizeGowaWebhook, dispatchToN8n } from '../gowaW
 import { checkGowaDeviceStatus } from '../gowaClient';
 import { extractOwnerPhoneFromDeviceJid, syncSingleDeviceWithGowa } from '../services/gowaStatusSync';
 import { composeAffectiveScenarioReply, type BotResponseLanguage, type BusinessMode } from '../../src/lib/affectiveEngine';
+import { type SupportedCurrencyCode } from '../../src/lib/geoCurrency';
 import { matchKeywordIntelligent } from '../../src/lib/intelligentMatcher';
-import { INTERNAL_N8N_SECRET, GOWA_BASE_URL, GOWA_WEBHOOK_SECRET, N8N_INBOUND_URL, OWNER_COMMANDS_ENABLED, SELF_KEYWORD_REPLIES_ENABLED, getGowaContext, type AuthedRequest, type RawBodyRequest, authMiddleware, adminMiddleware, internalSecretMiddleware, resolveRequestCurrency } from '../runtime';
+import { INTERNAL_N8N_SECRET, GOWA_BASE_URL, GOWA_WEBHOOK_SECRET, N8N_BYPASS_ENABLED, N8N_INBOUND_URL, OWNER_COMMANDS_ENABLED, SELF_KEYWORD_REPLIES_ENABLED, getGowaContext, type AuthedRequest, type RawBodyRequest, authMiddleware, adminMiddleware, internalSecretMiddleware, resolveRequestCurrency } from '../runtime';
+import { handleNormalizedOwnerCommand, type HandlerResult } from './ownerCommands';
+
+export async function handleNormalizedInboundMessage(
+  body: Record<string, unknown>,
+  currency: SupportedCurrencyCode
+): Promise<HandlerResult> {
+  const device = String(body?.gowa_device_id || '').trim();
+  const sender = String(body?.sender_phone || '').trim();
+  const message = String(body?.message_text || '').trim();
+  const id = String(body?.message_id || '').trim();
+  const audioPath = body?.audio_path;
+  const audioOnly = body?.audio_only === true;
+  const selectionId = body?.selection_id;
+  const quotedMessageId =
+    typeof body?.quoted_message_id === 'string'
+      ? body.quoted_message_id.trim().slice(0, 200)
+      : '';
+  const senderLid =
+    typeof body?.sender_lid === 'string' && /^\d{5,20}@lid$/.test(body.sender_lid.trim())
+      ? body.sender_lid.trim()
+      : '';
+  if ((body?.audio_only !== undefined && !audioOnly) ||
+      (selectionId !== undefined && (typeof selectionId !== 'string' || !selectionFormat.test(selectionId))) ||
+      [!!message, audioOnly, audioPath !== undefined, selectionId !== undefined].filter(Boolean).length !== 1)
+    return { status: 400, body: { error: 'Invalid message variant' } };
+  const voice = audioPath !== undefined;
+  if (voice && (message || !validAudioPath(audioPath))) return { status: 400, body: { error: 'Invalid voice message' } };
+  if (!device || device.length > 100 || !/^(?:\+?\d{5,15}|\d{5,20}@lid)$/.test(sender) || message.length > 1000 || !id || id.length > 200)
+    return { status: 400, body: { error: 'Invalid inbound message' } };
+  if (!GOWA_BASE_URL) return { status: 503, body: { error: 'GOWA unavailable' } };
+
+  const payload = {
+    device,
+    id,
+    sender,
+    message,
+    ...(voice ? { audioPath: audioPath as string } : {}),
+    ...(audioOnly ? { audioOnly } : {}),
+    ...(selectionId ? { selectionId: selectionId as string } : {}),
+    ...(quotedMessageId ? { quotedMessageId } : {}),
+    ...(senderLid ? { senderLid } : {}),
+    currency,
+    traceparent: currentTraceparent(),
+  };
+  if (!INBOUND_QUEUE_ENABLED) {
+    const result = await processInbound(payload);
+    return { status: result.status, body: result.body as Record<string, unknown> };
+  }
+  try {
+    const job = await enqueueInboundJob(payload);
+    if (job.state === 'UNKNOWN') return { status: 404, body: { error: 'Unknown WhatsApp device' } };
+    if (job.state === 'FULL') return { status: 503, body: { error: 'Inbound queue capacity exceeded' } };
+    if (job.state === 'SENT' || job.state === 'SKIPPED') return { status: 200, body: { sent: job.state === 'SENT', deduplicated: true } };
+    if (job.state === 'REVIEW' || job.state === 'PROCESSING' || job.state === 'SENDING') return { status: 409, body: { error: 'Delivery requires reconciliation' } };
+    return { status: 202, body: { queued: true, sent: false, deduplicated: job.duplicate } };
+  } catch {
+    return { status: 503, body: { error: 'Queue unavailable' } };
+  }
+}
 
 export function registerMessagingRoutes(app: express.Express) {
   app.get('/api/admin/delivery-review', authMiddleware, adminMiddleware, async (_req, res) => {
@@ -36,9 +96,9 @@ export function registerMessagingRoutes(app: express.Express) {
     } catch { return res.status(503).json({error:'Inbound diagnostics unavailable'}); }
   });
 
-  // GOWA sends signed v10 webhooks here; authenticate raw bytes before forwarding.
+  // GOWA sends signed v10 webhooks here; authenticate raw bytes before routing directly or forwarding to n8n.
   app.post('/api/webhooks/gowa/inbound', async (req: RawBodyRequest, res) => {
-    if (!GOWA_WEBHOOK_SECRET || !N8N_INBOUND_URL) return res.status(503).json({error:'Inbound integration unavailable'});
+    if (!GOWA_WEBHOOK_SECRET || (!N8N_BYPASS_ENABLED && !N8N_INBOUND_URL)) return res.status(503).json({error:'Inbound integration unavailable'});
     if (!verifyGowaWebhook(req.rawBody, req.headers, GOWA_WEBHOOK_SECRET)) return res.status(401).json({error:'Invalid GOWA signature'});
     const event = normalizeGowaWebhook(req.body,true,OWNER_COMMANDS_ENABLED,SELF_KEYWORD_REPLIES_ENABLED);
     if (event.kind === 'ignored') return res.json({ignored:true});
@@ -58,6 +118,20 @@ export function registerMessagingRoutes(app: express.Express) {
         })
         .catch(() => {});
     }
+    if (N8N_BYPASS_ENABLED) {
+      try {
+        const direct =
+          event.kind === 'owner'
+            ? await handleNormalizedOwnerCommand(event.body as Record<string, unknown>)
+            : await handleNormalizedInboundMessage(
+                event.body as Record<string, unknown>,
+                resolveRequestCurrency(req)
+              );
+        return res.status(direct.status).json(direct.body);
+      } catch {
+        return res.status(502).json({ error: 'Direct inbound execution not confirmed' });
+      }
+    }
     try {
       const result=await dispatchToN8n(N8N_INBOUND_URL, INTERNAL_N8N_SECRET, event.body, trackedFetch("n8n_dispatch"));
       return res.status(result.queued?202:200).json(result);
@@ -67,43 +141,11 @@ export function registerMessagingRoutes(app: express.Express) {
   });
 
   app.post('/api/internal/n8n/process-and-send', internalSecretMiddleware, async (req, res) => {
-    const device = String(req.body?.gowa_device_id || '').trim();
-    const sender = String(req.body?.sender_phone || '').trim();
-    const message = String(req.body?.message_text || '').trim();
-    const id = String(req.body?.message_id || '').trim();
-    const audioPath = req.body?.audio_path;
-    const audioOnly=req.body?.audio_only===true;
-    const selectionId=req.body?.selection_id;
-    const quotedMessageId =
-      typeof req.body?.quoted_message_id === 'string'
-        ? req.body.quoted_message_id.trim().slice(0, 200)
-        : '';
-    const senderLid =
-      typeof req.body?.sender_lid === 'string' && /^\d{5,20}@lid$/.test(req.body.sender_lid.trim())
-        ? req.body.sender_lid.trim()
-        : '';
-    if ((req.body?.audio_only!==undefined && !audioOnly) ||
-        (selectionId!==undefined && (typeof selectionId!=='string'||!selectionFormat.test(selectionId))) ||
-        [!!message,audioOnly,audioPath!==undefined,selectionId!==undefined].filter(Boolean).length!==1)
-      return res.status(400).json({error:'Invalid message variant'});
-    const voice = audioPath !== undefined;
-    if (voice && (message || !validAudioPath(audioPath))) return res.status(400).json({error:'Invalid voice message'});
-    if (!device || device.length > 100 || !/^(?:\+?\d{5,15}|\d{5,20}@lid)$/.test(sender) || message.length > 1000 || !id || id.length > 200) return res.status(400).json({error:'Invalid inbound message'});
-    if (!GOWA_BASE_URL) return res.status(503).json({error:'GOWA unavailable'});
-
-    const payload={device,id,sender,message,...(voice?{audioPath}:{}),...(audioOnly?{audioOnly}:{}),...(selectionId?{selectionId}:{}),...(quotedMessageId?{quotedMessageId}:{}),...(senderLid?{senderLid}:{}),currency:resolveRequestCurrency(req),traceparent:currentTraceparent()};
-    if(!INBOUND_QUEUE_ENABLED){
-      const result=await processInbound(payload);
-      return res.status(result.status).json(result.body);
-    }
-    try {
-      const job=await enqueueInboundJob(payload);
-      if(job.state==='UNKNOWN') return res.status(404).json({error:'Unknown WhatsApp device'});
-      if(job.state==='FULL') return res.status(503).json({error:'Inbound queue capacity exceeded'});
-      if(job.state==='SENT'||job.state==='SKIPPED') return res.json({sent:job.state==='SENT',deduplicated:true});
-      if(job.state==='REVIEW'||job.state==='PROCESSING'||job.state==='SENDING') return res.status(409).json({error:'Delivery requires reconciliation'});
-      return res.status(202).json({queued:true,sent:false,deduplicated:job.duplicate});
-    } catch {return res.status(503).json({error:'Queue unavailable'});}
+    const result = await handleNormalizedInboundMessage(
+      (req.body || {}) as Record<string, unknown>,
+      resolveRequestCurrency(req)
+    );
+    return res.status(result.status).json(result.body);
   });
 
   app.post('/api/internal/n8n/authorize-and-reply', internalSecretMiddleware, async (req, res) => {

@@ -51,46 +51,52 @@ import {
 
 const phoneJid = /^([1-9]\d{6,14})(?::\d+)?@s\.whatsapp\.net$/i;
 
-export function registerOwnerCommandRoutes(app: Express) {
-  app.post('/api/internal/n8n/owner-command', internalSecretMiddleware, async (req, res) => {
-    const outcome = (reason: string, handled = false, sent = false, deduplicated = false, allowed = true) =>
-      res.json({ handled, sent, deduplicated, allowed, reason });
-    if (!OWNER_COMMANDS_ENABLED && !SELF_KEYWORD_REPLIES_ENABLED) return outcome('OWNER_COMMANDS_DISABLED');
-    const {
-      owner_command,
-      gowa_device_id: deviceId,
-      chat_jid,
-      sender_jid,
-      owner_jid,
-      message_id: id,
-      message_text: rawText,
-      selection_id: rawSelectionId,
-    } = req.body || {};
-    const text = typeof rawText === 'string' ? rawText : '';
-    const selectionId = typeof rawSelectionId === 'string' ? rawSelectionId : '';
-    if (
-      owner_command !== true ||
-      typeof deviceId !== 'string' ||
-      !deviceId.trim() ||
-      deviceId.length > 100 ||
-      typeof id !== 'string' ||
-      !id.trim() ||
-      id.length > 200 ||
-      (!text.trim() && !selectionFormat.test(selectionId)) ||
-      text.length > 2000 ||
-      typeof chat_jid !== 'string' ||
-      typeof sender_jid !== 'string' ||
-      typeof owner_jid !== 'string'
-    ) {
-      return res.status(400).json({ error: 'Invalid normalized owner command' });
-    }
+export interface HandlerResult {
+  status: number;
+  body: Record<string, unknown>;
+}
 
-    const chat = phoneJid.exec(chat_jid)?.[1];
-    const sender = phoneJid.exec(sender_jid)?.[1];
-    const owner = phoneJid.exec(owner_jid)?.[1];
-    if (!chat || !sender || !owner || owner !== sender) return outcome('UNSUPPORTED_OWNER_IDENTITY');
-    if (chat !== owner && !OWNER_COMMANDS_ENABLED) return outcome('OWNER_COMMANDS_DISABLED');
-    if (!GOWA_BASE_URL) return res.status(503).json({ error: 'GOWA unavailable' });
+export async function handleNormalizedOwnerCommand(body: Record<string, unknown>): Promise<HandlerResult> {
+  const outcome = (reason: string, handled = false, sent = false, deduplicated = false, allowed = true): HandlerResult => ({
+    status: 200,
+    body: { handled, sent, deduplicated, allowed, reason },
+  });
+  if (!OWNER_COMMANDS_ENABLED && !SELF_KEYWORD_REPLIES_ENABLED) return outcome('OWNER_COMMANDS_DISABLED');
+  const {
+    owner_command,
+    gowa_device_id: deviceId,
+    chat_jid,
+    sender_jid,
+    owner_jid,
+    message_id: id,
+    message_text: rawText,
+    selection_id: rawSelectionId,
+  } = body || {};
+  const text = typeof rawText === 'string' ? rawText : '';
+  const selectionId = typeof rawSelectionId === 'string' ? rawSelectionId : '';
+  if (
+    owner_command !== true ||
+    typeof deviceId !== 'string' ||
+    !deviceId.trim() ||
+    deviceId.length > 100 ||
+    typeof id !== 'string' ||
+    !id.trim() ||
+    id.length > 200 ||
+    (!text.trim() && !selectionFormat.test(selectionId)) ||
+    text.length > 2000 ||
+    typeof chat_jid !== 'string' ||
+    typeof sender_jid !== 'string' ||
+    typeof owner_jid !== 'string'
+  ) {
+    return { status: 400, body: { error: 'Invalid normalized owner command' } };
+  }
+
+  const chat = phoneJid.exec(chat_jid)?.[1];
+  const sender = phoneJid.exec(sender_jid)?.[1];
+  const owner = phoneJid.exec(owner_jid)?.[1];
+  if (!chat || !sender || !owner || owner !== sender) return outcome('UNSUPPORTED_OWNER_IDENTITY');
+  if (chat !== owner && !OWNER_COMMANDS_ENABLED) return outcome('OWNER_COMMANDS_DISABLED');
+  if (!GOWA_BASE_URL) return { status: 503, body: { error: 'GOWA unavailable' } };
 
     try {
       const found = await findChannelWithSecretsBySlug(deviceId);
@@ -172,7 +178,7 @@ export function registerOwnerCommandRoutes(app: Express) {
             selfKeyword: true,
             currency: resolvedCurrency,
           });
-          if (result.status !== 200) return res.status(result.status).json(result.body);
+          if (result.status !== 200) return { status: result.status, body: result.body as Record<string, unknown> };
           return outcome(
             result.body.sent ? 'SELF_KEYWORD_SENT' : result.body.reason || 'SELF_KEYWORD_SKIPPED',
             true,
@@ -247,7 +253,7 @@ export function registerOwnerCommandRoutes(app: Express) {
                 if (reason === 'QUOTA_EXCEEDED' || reason === 'SUBSCRIPTION_INACTIVE') {
                   return outcome(reason, true, sentCount > 0, false, false);
                 }
-                return res.status(502).json({ error: 'Owner delivery requires reconciliation' });
+                return { status: 502, body: { error: 'Owner delivery requires reconciliation' } };
               }
 
               if (profile.owner_send_self_receipt !== false) {
@@ -298,7 +304,7 @@ export function registerOwnerCommandRoutes(app: Express) {
           selfKeyword: true,
           currency: resolvedCurrency,
         });
-        if (result.status !== 200) return res.status(result.status).json(result.body);
+        if (result.status !== 200) return { status: result.status, body: result.body as Record<string, unknown> };
         return outcome(
           result.body.sent ? 'SELF_KEYWORD_SENT' : result.body.reason || 'SELF_KEYWORD_SKIPPED',
           true,
@@ -467,7 +473,7 @@ export function registerOwnerCommandRoutes(app: Express) {
           if (reason === 'QUOTA_EXCEEDED' || reason === 'SUBSCRIPTION_INACTIVE') {
             return outcome(reason, true, sentCount > 0, false, false);
           }
-          return res.status(502).json({ error: 'Owner delivery requires reconciliation' });
+          return { status: 502, body: { error: 'Owner delivery requires reconciliation' } };
         }
 
         if (profile.owner_send_self_receipt !== false) {
@@ -496,7 +502,13 @@ export function registerOwnerCommandRoutes(app: Express) {
         );
       });
     } catch {
-      return res.status(502).json({ error: 'Owner command requires reconciliation' });
+      return { status: 502, body: { error: 'Owner command requires reconciliation' } };
     }
+}
+
+export function registerOwnerCommandRoutes(app: Express) {
+  app.post('/api/internal/n8n/owner-command', internalSecretMiddleware, async (req, res) => {
+    const result = await handleNormalizedOwnerCommand((req.body || {}) as Record<string, unknown>);
+    return res.status(result.status).json(result.body);
   });
 }
