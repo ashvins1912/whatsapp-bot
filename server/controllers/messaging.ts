@@ -2,13 +2,15 @@ import { selectionFormat } from '../services/voiceMenu';
 import express from 'express';
 import { processInbound } from '../services/inbound';
 import { INBOUND_QUEUE_ENABLED } from '../services/queueWorker';
-import { enqueueInboundJob, deviceJobSnapshot, listUnresolvedJobs, listUnresolvedInboundDeliveries, listDeviceInboundDeliveries, consumeMessageQuota, findUserDevice, getSubscriptionByUserId } from '../db';
+import { enqueueInboundJob, deviceJobSnapshot, listUnresolvedJobs, listUnresolvedInboundDeliveries, listDeviceInboundDeliveries, consumeMessageQuota, findChannelWithSecretsBySlug, findUserDevice, getSubscriptionByUserId, updateDeviceConnection } from '../db';
 import { currentTraceparent, trackedFetch } from '../telemetry';
 import { validAudioPath } from '../voiceReply.mjs';
 import { verifyGowaWebhook, normalizeGowaWebhook, dispatchToN8n } from '../gowaWebhook.mjs';
+import { checkGowaDeviceStatus } from '../gowaClient';
+import { extractOwnerPhoneFromDeviceJid, syncSingleDeviceWithGowa } from '../services/gowaStatusSync';
 import { composeAffectiveScenarioReply, type BotResponseLanguage, type BusinessMode } from '../../src/lib/affectiveEngine';
 import { matchKeywordIntelligent } from '../../src/lib/intelligentMatcher';
-import { INTERNAL_N8N_SECRET, GOWA_BASE_URL, GOWA_WEBHOOK_SECRET, N8N_INBOUND_URL, OWNER_COMMANDS_ENABLED, SELF_KEYWORD_REPLIES_ENABLED, type AuthedRequest, type RawBodyRequest, authMiddleware, adminMiddleware, internalSecretMiddleware, resolveRequestCurrency } from '../runtime';
+import { INTERNAL_N8N_SECRET, GOWA_BASE_URL, GOWA_WEBHOOK_SECRET, N8N_INBOUND_URL, OWNER_COMMANDS_ENABLED, SELF_KEYWORD_REPLIES_ENABLED, getGowaContext, type AuthedRequest, type RawBodyRequest, authMiddleware, adminMiddleware, internalSecretMiddleware, resolveRequestCurrency } from '../runtime';
 
 export function registerMessagingRoutes(app: express.Express) {
   app.get('/api/admin/delivery-review', authMiddleware, adminMiddleware, async (_req, res) => {
@@ -18,8 +20,14 @@ export function registerMessagingRoutes(app: express.Express) {
 
   app.get('/api/devices/:deviceId/inbound-deliveries', authMiddleware, async (req: AuthedRequest,res) => {
     try {
-      const device=await findUserDevice(req.params.deviceId,req.user!.id);
-      if (!device || device.channel_type!=='WHATSAPP_GOWA') return res.status(404).json({error:'WhatsApp device not found'});
+      const rawDevice=await findUserDevice(req.params.deviceId,req.user!.id);
+      if (!rawDevice || rawDevice.channel_type!=='WHATSAPP_GOWA') return res.status(404).json({error:'WhatsApp device not found'});
+      const device = await syncSingleDeviceWithGowa(rawDevice, {
+        gowaEnabled: Boolean(GOWA_BASE_URL),
+        checkStatus: (gowaDeviceId, currentPhone) =>
+          checkGowaDeviceStatus(getGowaContext(), gowaDeviceId, currentPhone),
+        updateConnection: updateDeviceConnection,
+      });
       const sub=await getSubscriptionByUserId(req.user!.id);
       return res.json({bot_active:device.bot_active,connection_status:device.connection_status,
         keyword_count:device.keyword_rules.length,subscription_status:sub?.status,
@@ -35,6 +43,21 @@ export function registerMessagingRoutes(app: express.Express) {
     const event = normalizeGowaWebhook(req.body,true,OWNER_COMMANDS_ENABLED,SELF_KEYWORD_REPLIES_ENABLED);
     if (event.kind === 'ignored') return res.json({ignored:true});
     if (event.kind !== 'message' && event.kind !== 'owner') return res.status(400).json({error:'Invalid GOWA message'});
+    const webhookDeviceId = typeof req.body?.device_id === 'string' ? req.body.device_id.trim() : '';
+    if (webhookDeviceId) {
+      const ownerPhone = extractOwnerPhoneFromDeviceJid(req.body?.device_jid);
+      await findChannelWithSecretsBySlug(webhookDeviceId)
+        .then(async (found) => {
+          if (
+            found?.device.channel_type === 'WHATSAPP_GOWA' &&
+            (found.device.connection_status !== 'CONNECTED' ||
+              (ownerPhone && ownerPhone !== found.device.phone_number))
+          ) {
+            await updateDeviceConnection(found.device.id, 'CONNECTED', ownerPhone);
+          }
+        })
+        .catch(() => {});
+    }
     try {
       const result=await dispatchToN8n(N8N_INBOUND_URL, INTERNAL_N8N_SECRET, event.body, trackedFetch("n8n_dispatch"));
       return res.status(result.queued?202:200).json(result);

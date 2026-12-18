@@ -14,12 +14,14 @@ import {
   recordOutboundFollowupResult,
   reserveOutboundFollowupQuota,
   updateCustomerFollowupStatus,
+  updateDeviceConnection,
   updatePendingOwnerConfirmationAmount,
   upsertFollowupRule,
   upsertPaymentProfile,
 } from '../db';
 import { constantTimeEqualStrings } from '../crypto';
-import { sendGowaPresentedReply } from '../gowaClient';
+import { checkGowaDeviceStatus, sendGowaPresentedReply } from '../gowaClient';
+import { syncSingleDeviceWithGowa } from '../services/gowaStatusSync';
 import { isValidUuid } from '../../src/lib/securityRules';
 import {
   formatPaymentInstructionsText,
@@ -174,11 +176,24 @@ export async function notifyOwnerSelfCustomerPaid(params: {
     ...idLines,
   ].filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''));
 
+  const syncedDevice =
+    params.device.channel_type === 'WHATSAPP_GOWA' &&
+    GOWA_BASE_URL &&
+    (params.device.connection_status !== 'CONNECTED' || !ownerPhone)
+      ? await syncSingleDeviceWithGowa(params.device, {
+          gowaEnabled: Boolean(GOWA_BASE_URL),
+          checkStatus: (gowaDeviceId, currentPhone) =>
+            checkGowaDeviceStatus(getGowaContext(), gowaDeviceId, currentPhone),
+          updateConnection: updateDeviceConnection,
+        })
+      : params.device;
+  const effectiveOwnerPhone = syncedDevice.phone_number?.replace(/\D/g, '') || ownerPhone;
+
   const receiptBody = stripLinksFromMessageText(lines.join('\n'));
   if (
-    params.device.channel_type !== 'WHATSAPP_GOWA' ||
-    params.device.connection_status !== 'CONNECTED' ||
-    !ownerPhone ||
+    syncedDevice.channel_type !== 'WHATSAPP_GOWA' ||
+    syncedDevice.connection_status !== 'CONNECTED' ||
+    !effectiveOwnerPhone ||
     !GOWA_BASE_URL
   ) {
     return { sent: false, message: receiptBody };
@@ -193,7 +208,7 @@ export async function notifyOwnerSelfCustomerPaid(params: {
     await sendGowaPresentedReply(
       getGowaContext(),
       params.device.gowa_device_id,
-      ownerPhone,
+      effectiveOwnerPhone,
       { body: receiptBody, buttons: [] },
       deliveryKey(params.device.gowa_device_id, `customer-paid:${params.inboundMessageId}`)
     );
@@ -204,7 +219,7 @@ export async function notifyOwnerSelfCustomerPaid(params: {
     await recordOutboundFollowupResult({
       userId: params.userId,
       deviceId: params.device.id,
-      recipientContact: ownerPhone,
+      recipientContact: effectiveOwnerPhone,
       sent,
       message: receiptBody,
     }).catch(() => {});
@@ -219,10 +234,21 @@ export async function sendOwnerSelfConfirmationPrompt(params: {
   promptText: string;
   idempotencyKey: string;
 }): Promise<boolean> {
-  const ownerPhone = params.device.phone_number?.replace(/\D/g, '') || '';
+  const syncedDevice =
+    params.device.channel_type === 'WHATSAPP_GOWA' &&
+    GOWA_BASE_URL &&
+    (params.device.connection_status !== 'CONNECTED' || !params.device.phone_number)
+      ? await syncSingleDeviceWithGowa(params.device, {
+          gowaEnabled: Boolean(GOWA_BASE_URL),
+          checkStatus: (gowaDeviceId, currentPhone) =>
+            checkGowaDeviceStatus(getGowaContext(), gowaDeviceId, currentPhone),
+          updateConnection: updateDeviceConnection,
+        })
+      : params.device;
+  const ownerPhone = syncedDevice.phone_number?.replace(/\D/g, '') || '';
   if (
-    params.device.channel_type !== 'WHATSAPP_GOWA' ||
-    params.device.connection_status !== 'CONNECTED' ||
+    syncedDevice.channel_type !== 'WHATSAPP_GOWA' ||
+    syncedDevice.connection_status !== 'CONNECTED' ||
     !ownerPhone ||
     !GOWA_BASE_URL
   ) {
@@ -399,7 +425,20 @@ export async function dispatchFollowupTaskMessage(params: {
       return out.slice(0, 3);
     };
 
-    const isConnected = Boolean(device && device.connection_status === 'CONNECTED');
+    const syncedDevice =
+      device &&
+      device.channel_type === 'WHATSAPP_GOWA' &&
+      device.connection_status !== 'CONNECTED' &&
+      GOWA_BASE_URL
+        ? await syncSingleDeviceWithGowa(device, {
+            gowaEnabled: Boolean(GOWA_BASE_URL),
+            checkStatus: (gowaDeviceId, currentPhone) =>
+              checkGowaDeviceStatus(getGowaContext(), gowaDeviceId, currentPhone),
+            updateConnection: updateDeviceConnection,
+          })
+        : device;
+
+    const isConnected = Boolean(syncedDevice && syncedDevice.connection_status === 'CONNECTED');
     if (!isConnected && !params.allowOfflinePreview) {
       throw new Error('DEVICE_NOT_CONNECTED');
     }

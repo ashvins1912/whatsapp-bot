@@ -9,11 +9,13 @@ import {
   listPendingOwnerConfirmations,
   recordOutboundFollowupResult,
   reserveOutboundFollowupQuota,
+  updateDeviceConnection,
   updatePendingOwnerConfirmationAmount,
 } from '../db';
 import { dispatchFollowupTaskMessage, renderFollowupCustomerBody } from './commerce';
 import { deliveryKey } from '../gowaWebhook.mjs';
-import { sendGowaPresentedReply } from '../gowaClient';
+import { checkGowaDeviceStatus, sendGowaPresentedReply } from '../gowaClient';
+import { syncSingleDeviceWithGowa } from '../services/gowaStatusSync';
 import { resolvePaymentQrImageDataUrl } from '../services/paymentQr';
 import { formatShortTaskRef } from '../../src/lib/commerceFollowup';
 import {
@@ -92,7 +94,18 @@ export function registerOwnerCommandRoutes(app: Express) {
 
     try {
       const found = await findChannelWithSecretsBySlug(deviceId);
-      const device = found?.device;
+      const rawDevice = found?.device;
+      const device =
+        rawDevice &&
+        rawDevice.channel_type === 'WHATSAPP_GOWA' &&
+        (rawDevice.connection_status !== 'CONNECTED' || !rawDevice.phone_number)
+          ? await syncSingleDeviceWithGowa(rawDevice, {
+              gowaEnabled: Boolean(GOWA_BASE_URL),
+              checkStatus: (gowaDevId, currentPhone) =>
+                checkGowaDeviceStatus(getGowaContext(), gowaDevId, currentPhone),
+              updateConnection: updateDeviceConnection,
+            })
+          : rawDevice;
       if (
         !device ||
         device.channel_type !== 'WHATSAPP_GOWA' ||

@@ -151,8 +151,23 @@ export function DeviceConnectCard({
   const [showAdvancedConfig, setShowAdvancedConfig] = useState(false);
 
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [syncingStatus, setSyncingStatus] = useState(false);
 
   const allowAdd = canAddDevice(devices.length, maxDevices);
+  const hasWhatsAppDevice = devices.some((d) => (d.channel_type || 'WHATSAPP_GOWA') === 'WHATSAPP_GOWA');
+
+  async function handleSyncStatuses() {
+    if (syncingStatus) return;
+    setError(null);
+    setSyncingStatus(true);
+    try {
+      await onRefresh();
+    } catch {
+      setError('Could not refresh WhatsApp connection status.');
+    } finally {
+      setSyncingStatus(false);
+    }
+  }
 
   function openLinkDialog(device: WhatsAppDevice) {
     modalGeneration.current += 1;
@@ -594,6 +609,18 @@ export function DeviceConnectCard({
               {t('channels_upgrade_slots')}
             </button>
           )}
+          {hasWhatsAppDevice && (
+            <button
+              type="button"
+              disabled={syncingStatus || loading}
+              onClick={() => void handleSyncStatuses()}
+              aria-label="Sync WhatsApp connection status"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncingStatus ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <span>{syncingStatus ? 'Syncing...' : 'Sync Status'}</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={!allowAdd}
@@ -792,7 +819,9 @@ export function DeviceConnectCard({
                             ? 'Connected'
                             : isQrReady
                               ? 'QR Ready'
-                              : 'Setup Pending'}
+                              : (device.channel_type || 'WHATSAPP_GOWA') === 'WHATSAPP_GOWA'
+                                ? 'Disconnected'
+                                : 'Setup Pending'}
                         </span>
                       </span>
                     </div>

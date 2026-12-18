@@ -15,12 +15,23 @@ import { isValidUuid } from '../../src/lib/securityRules';
 import { isValidBotResponseLanguage, isValidBusinessMode } from '../../src/lib/affectiveEngine';
 
 import { GOWA_BASE_URL, type AuthedRequest, sandboxPairedDevices, getIpHash, getGowaContext, authMiddleware, resolveRequestCurrency } from '../runtime';
+import { syncDeviceListWithGowa } from '../services/gowaStatusSync';
+
+function getGowaStatusSyncDeps() {
+  return {
+    gowaEnabled: Boolean(GOWA_BASE_URL),
+    checkStatus: (gowaDeviceId: string, currentPhone: string | null) =>
+      checkGowaDeviceStatus(getGowaContext(), gowaDeviceId, currentPhone),
+    updateConnection: updateDeviceConnection,
+  };
+}
 
 export function registerDevicesRoutes(app: express.Express) {
   app.get('/api/devices', authMiddleware, async (req: AuthedRequest, res) => {
     try {
       const devices = await listUserDevices(req.user!.id);
-      return res.json({ devices, gowa_mode: GOWA_BASE_URL ? 'live' : 'sandbox' });
+      const syncedDevices = await syncDeviceListWithGowa(devices, getGowaStatusSyncDeps());
+      return res.json({ devices: syncedDevices, gowa_mode: GOWA_BASE_URL ? 'live' : 'sandbox' });
     } catch (err) {
       console.error('List devices error:', err);
       return res.status(500).json({ error: 'Failed to load WhatsApp devices' });
@@ -124,7 +135,12 @@ export function registerDevicesRoutes(app: express.Express) {
           { forceRefresh, minHoldSeconds: MIN_QR_HOLD_SECONDS }
         );
 
-        await updateDeviceConnection(device.id, gowaState.status, gowaState.phone_number);
+        if (
+          gowaState.status !== device.connection_status ||
+          (gowaState.phone_number && gowaState.phone_number !== device.phone_number)
+        ) {
+          await updateDeviceConnection(device.id, gowaState.status, gowaState.phone_number);
+        }
 
         return res.json({
           device_id: device.id,
@@ -197,7 +213,12 @@ export function registerDevicesRoutes(app: express.Express) {
           device.gowa_device_id,
           device.phone_number
         );
-        await updateDeviceConnection(device.id, gowaState.status, gowaState.phone_number);
+        if (
+          gowaState.status !== device.connection_status ||
+          (gowaState.phone_number && gowaState.phone_number !== device.phone_number)
+        ) {
+          await updateDeviceConnection(device.id, gowaState.status, gowaState.phone_number);
+        }
         return res.json({
           device_id: device.id,
           gowa_device_id: device.gowa_device_id,

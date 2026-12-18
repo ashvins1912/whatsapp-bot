@@ -106,11 +106,37 @@ export default function App() {
     };
   }, []);
 
+  const syncDevicesQuietly = useCallback(async () => {
+    try {
+      const devicesRes = await api.listDevices();
+      setDevices(devicesRes.devices);
+    } catch {
+      // Preserve current state cleanly on transient error
+    }
+  }, []);
+
   useEffect(() => {
     if (user) {
       refreshDashboard();
     }
   }, [user, refreshDashboard]);
+
+  const hasWhatsAppDevice = devices.some((d) => (d.channel_type || 'WHATSAPP_GOWA') === 'WHATSAPP_GOWA');
+  useEffect(() => {
+    if (!user || !hasWhatsAppDevice) return;
+    const runSync = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      void syncDevicesQuietly();
+    };
+    const timer = window.setInterval(runSync, 20_000);
+    window.addEventListener('focus', runSync);
+    document.addEventListener('visibilitychange', runSync);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', runSync);
+      document.removeEventListener('visibilitychange', runSync);
+    };
+  }, [user, hasWhatsAppDevice, syncDevicesQuietly]);
 
   async function handleLogout() {
     await api.logout();

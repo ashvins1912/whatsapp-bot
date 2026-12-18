@@ -441,3 +441,160 @@ test('sendGowaImageMessage dispatches multipart /send/image with compress=false,
   assert.equal(calls[3].path, '/send/interactive');
   assert.equal(calls[3].isFormData, false);
 });
+
+test('fetchGowaQrOrStatus handles Render/Docker proxy QR URLs, relative paths, field aliases, octet-stream PNGs, raw tokens, and cold-init retry', async () => {
+  const pngHeaderBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+
+  assert.equal(
+    resolveGowaAssetUrl('https://relaywa-gowa-tls:3443', 'statics/qrcode/scan-qr-support.png'),
+    'https://relaywa-gowa-tls:3443/statics/qrcode/scan-qr-support.png'
+  );
+  assert.equal(
+    resolveGowaAssetUrl('https://relaywa-gowa-tls:3443', 'http://relaywa-gowa:10000/statics/qrcode/scan-qr-support.png'),
+    'https://relaywa-gowa-tls:3443/statics/qrcode/scan-qr-support.png'
+  );
+  assert.equal(
+    resolveGowaAssetUrl('https://relaywa-gowa-tls:3443', 'http://[::]:3000/statics/qrcode/scan-qr-support.png'),
+    'https://relaywa-gowa-tls:3443/statics/qrcode/scan-qr-support.png'
+  );
+
+  // 1. Proxy upstream URL + results.qrcode alias + application/octet-stream PNG + Basic Auth forwarding
+  clearGowaQrCache();
+  let authHeaderSeen = '';
+  const ctxProxy: GowaClientContext = {
+    baseUrl: 'https://relaywa-gowa-tls:3443',
+    basicAuth: 'gowa_user:gowa_pass',
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/devices/support-01aae6/status')) {
+        return jsonResponse({ results: { is_connected: false, is_logged_in: false } });
+      }
+      if (url.endsWith('/devices/support-01aae6/login')) {
+        return jsonResponse({
+          code: 'SUCCESS',
+          results: {
+            qrcode: 'http://relaywa-gowa:10000/statics/qrcode/scan-qr-support-01aae6.png',
+            qr_duration: 60,
+          },
+        });
+      }
+      if (url === 'https://relaywa-gowa-tls:3443/statics/qrcode/scan-qr-support-01aae6.png') {
+        authHeaderSeen = new Headers(init?.headers).get('Authorization') || '';
+        return new Response(pngHeaderBytes, {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        });
+      }
+      return jsonResponse({ message: 'Not found' }, 404);
+    },
+  };
+  const proxyQr = await fetchGowaQrOrStatus(ctxProxy, 'support-01aae6');
+  assert.equal(proxyQr.status, 'QR_READY');
+  assert.equal(proxyQr.qr_link, `data:image/png;base64,${pngHeaderBytes.toString('base64')}`);
+  assert.equal(authHeaderSeen, `Basic ${Buffer.from('gowa_user:gowa_pass').toString('base64')}`);
+
+  // 2. Cold-start empty results followed by relative path on retry inside data.qr_link
+  clearGowaQrCache();
+  let coldCalls = 0;
+  const ctxCold: GowaClientContext = {
+    baseUrl: 'https://gowa.internal:3443',
+    fetchImpl: async (input) => {
+      const url = String(input);
+      if (url.endsWith('/devices/wa-cold/status')) {
+        return jsonResponse({ results: { is_connected: false, is_logged_in: false } });
+      }
+      if (url.endsWith('/devices/wa-cold/login')) {
+        coldCalls += 1;
+        if (coldCalls === 1) {
+          return jsonResponse({ code: 'SUCCESS', results: {} });
+        }
+        return jsonResponse({
+          data: { qr_link: 'statics/qrcode/cold-qr.png' },
+        });
+      }
+      if (url === 'https://gowa.internal:3443/statics/qrcode/cold-qr.png') {
+        return new Response(pngHeaderBytes, {
+          status: 200,
+          headers: { 'Content-Type': 'image/png' },
+        });
+      }
+      return jsonResponse({ message: 'Not found' }, 404);
+    },
+  };
+  const coldRes = await fetchGowaQrOrStatus(ctxCold, 'wa-cold');
+  assert.equal(coldCalls, 2);
+  assert.equal(coldRes.qr_link, `data:image/png;base64,${pngHeaderBytes.toString('base64')}`);
+
+  // 3. Raw WhatsApp QR token payload rendered locally to PNG data URL
+  clearGowaQrCache();
+  const ctxToken: GowaClientContext = {
+    baseUrl: 'https://gowa.internal:3443',
+    fetchImpl: async (input) => {
+      const url = String(input);
+      if (url.endsWith('/devices/wa-tok/status')) {
+        return jsonResponse({ results: { is_connected: false, is_logged_in: false } });
+      }
+      if (url.endsWith('/devices/wa-tok/login')) {
+        return jsonResponse({ results: { qr_code: '2@rawWhatsAppPairingTokenExample,12345' } });
+      }
+      return jsonResponse({ message: 'Not found' }, 404);
+    },
+  };
+  const tokRes = await fetchGowaQrOrStatus(ctxToken, 'wa-tok');
+  assert.match(tokRes.qr_link || '', /^data:image\/png;base64,[A-Za-z0-9+/=]+$/);
+});
+
+test('checkGowaDeviceStatus handles GOWA status variants, /app/devices fallback, and hydrates missing phone numbers', async () => {
+  // Explicit disconnected state with stored JID must NOT be treated as connected
+  assert.deepEqual(
+    extractGowaDeviceStatus({ results: { state: 'disconnected', jid: '919674222014@s.whatsapp.net' } }),
+    { connected: false, phone: '919674222014' }
+  );
+
+  // Connected state inside data object with string boolean flags
+  assert.deepEqual(
+    extractGowaDeviceStatus({
+      data: { is_connected: 'true', is_logged_in: 'true', device_jid: '919674222014:4@s.whatsapp.net' },
+    }),
+    { connected: true, phone: '919674222014' }
+  );
+
+  // /status returns connected without phone/jid -> hydrates phone from /devices/:id
+  const ctxHydrate: GowaClientContext = {
+    baseUrl: 'https://gowa.internal:3443',
+    fetchImpl: async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/devices/support-01aae6/status') {
+        return jsonResponse({ code: 'SUCCESS', results: { is_connected: true, is_logged_in: true } });
+      }
+      if (path === '/devices/support-01aae6') {
+        return jsonResponse({ code: 'SUCCESS', results: { jid: '919674222014:2@s.whatsapp.net' } });
+      }
+      return jsonResponse({ message: 'Not found' }, 404);
+    },
+  };
+  const hydrated = await checkGowaDeviceStatus(ctxHydrate, 'support-01aae6');
+  assert.deepEqual(hydrated, { status: 'CONNECTED', phone_number: '919674222014' });
+
+  // /devices/:id/status and /devices/:id return 404 -> falls back cleanly to /app/devices array
+  const ctxAppDevices: GowaClientContext = {
+    baseUrl: 'https://gowa.internal:3443',
+    fetchImpl: async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/app/devices') {
+        return jsonResponse({
+          code: 'SUCCESS',
+          results: [
+            { id: 'other-dev', device: '15550000001@s.whatsapp.net', state: 'disconnected' },
+            { device_id: 'support-01aae6', device: '919674222014@s.whatsapp.net', state: 'connected' },
+          ],
+        });
+      }
+      return jsonResponse({ message: 'Not found' }, 404);
+    },
+  };
+  const legacyAppRes = await checkGowaDeviceStatus(ctxAppDevices, 'support-01aae6');
+  assert.deepEqual(legacyAppRes, { status: 'CONNECTED', phone_number: '919674222014' });
+});
+
+
