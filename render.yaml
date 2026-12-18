@@ -153,6 +153,8 @@ services:
         value: "false"
       - key: N8N_VERSION_NOTIFICATIONS_ENABLED
         value: "false"
+      - key: N8N_METRICS
+        value: "false"
       - key: BACKEND_URL
         sync: false
       - fromGroup: relaywa-internal

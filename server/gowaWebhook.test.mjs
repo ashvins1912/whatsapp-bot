@@ -130,10 +130,12 @@ test('deployment config keeps ingress, workflow route, v10.5 and shared signing 
   assert.ok(start.includes('export N8N_DISABLE_UI=true'));
   assert.ok(start.includes('export N8N_PUBLIC_API_DISABLED=true'));
   for (const df of [read('services/n8n/Dockerfile'), read('n8n/Dockerfile')]) {
-    assert.ok(df.includes('FROM docker.n8n.io/n8nio/n8n:latest'));
+    assert.ok(df.includes('FROM ghcr.io/n8n-io/n8n:latest'));
+    assert.ok(!df.includes('docker.n8n.io/'));
     assert.ok(df.includes('N8N_DISABLE_UI=true'));
     assert.ok(df.includes('N8N_PUBLIC_API_DISABLED=true'));
     assert.ok(df.includes('N8N_PUBLIC_API_SWAGGERUI_DISABLED=true'));
+    assert.ok(df.includes('N8N_METRICS=false'));
   }
   assert.ok(compose.includes('N8N_DISABLE_UI: "true"'));
   assert.ok(compose.includes('N8N_PUBLIC_API_DISABLED: "true"'));
