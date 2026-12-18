@@ -163,10 +163,10 @@ export default function App() {
               : t('nav_security');
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row">
+    <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row overflow-x-hidden">
       {/* Left Workspace Sidebar */}
-      <aside className="w-full lg:w-64 bg-white border-b lg:border-b-0 lg:border-e border-slate-200 flex flex-col justify-between shrink-0">
-        <div>
+      <aside className="w-full lg:w-64 min-w-0 max-w-full overflow-hidden bg-white border-b lg:border-b-0 lg:border-e border-slate-200 flex flex-col justify-between shrink-0">
+        <div className="min-w-0 w-full">
           <div className="h-16 px-6 flex items-center gap-2.5 border-b border-slate-200">
             <div className="h-8 w-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center">
               <MessageSquare className="h-4 w-4" aria-hidden="true" />
@@ -287,15 +287,15 @@ export default function App() {
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-16 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4">
+        <header className="min-h-16 py-2 bg-white border-b border-slate-200 px-4 sm:px-6 flex flex-wrap items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-2 text-sm text-slate-600 min-w-0">
             <span className="hidden sm:inline truncate">{t('workspace')}</span>
             <span className="hidden sm:inline" aria-hidden="true">/</span>
             <span className="font-semibold text-slate-900 truncate">{sectionLabel}</span>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            <div className="lg:hidden">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 max-w-full">
+            <div className="lg:hidden min-w-0">
               <LocaleCurrencyBar variant="compact" />
             </div>
             <span className="hidden sm:inline text-xs text-slate-500">
@@ -305,7 +305,7 @@ export default function App() {
               type="button"
               onClick={handleLogout}
               aria-label={t('sign_out')}
-              className="lg:hidden rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+              className="lg:hidden rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
             >
               {t('sign_out')}
             </button>

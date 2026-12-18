@@ -367,7 +367,8 @@ for (const [intent, words] of Object.entries(INTENT_LEXICON) as Array<[IntentKey
   for (const w of words) {
     TOKEN_TO_INTENT.set(w, intent);
     const sk = phoneticSkeleton(w);
-    if (sk.length >= 2 && !SKELETON_TO_INTENT.has(sk)) {
+    // Require >=3-char consonant skeletons from >=4-char words so short words like "cat"/"cut" never hijack "quote" ("kt") or "team" ("tm").
+    if (sk.length >= 3 && w.length >= 4 && !SKELETON_TO_INTENT.has(sk)) {
       SKELETON_TO_INTENT.set(sk, intent);
     }
   }
@@ -375,7 +376,14 @@ for (const [intent, words] of Object.entries(INTENT_LEXICON) as Array<[IntentKey
 
 export function extractCustomerEntities(rawText: string): ExtractedEntities {
   const emailMatch = rawText.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
-  const phoneMatch = rawText.match(/(?:\+?\d[\d\s-]{7,15}\d)/);
+  const rawPhoneMatch = rawText.match(/(?:\+?\d[\d\s()-]{7,16}\d)/);
+  const phoneCandidate = rawPhoneMatch ? rawPhoneMatch[0].trim() : null;
+  const phoneDigits = phoneCandidate ? phoneCandidate.replace(/\D/g, '') : '';
+  const isLikelyDate = phoneCandidate ? /^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(phoneCandidate) : false;
+  const phoneMatch =
+    phoneCandidate && !isLikelyDate && phoneDigits.length >= 8 && phoneDigits.length <= 15
+      ? phoneCandidate
+      : null;
 
   // Order ID patterns: #ORD-1042, ORD1042, order #12345, order id AB-992
   const explicitOrderMatch =
@@ -394,7 +402,7 @@ export function extractCustomerEntities(rawText: string): ExtractedEntities {
     orderId: explicitOrderMatch ? explicitOrderMatch[1].toUpperCase() : null,
     timePreference: timeMatch ? timeMatch[0] : null,
     email: emailMatch ? emailMatch[0] : null,
-    phone: phoneMatch ? phoneMatch[0].trim() : null,
+    phone: phoneMatch,
     budgetMention: budgetMatch ? budgetMatch[0] : null,
   };
 }
@@ -407,29 +415,39 @@ export function analyzeIntentsWithNegation(text: string): {
   const found: IntentKey[] = [];
   const negated = new Set<IntentKey>();
   // Punctuation and contrast boundaries end a local negation scope.
-  const clauses = text.replace(/\b(?:but|instead|however|lekin)\b/gi, ',').split(/[,;.!?।]+/);
+  const clauses = text.replace(/\b(?:but|instead|however|rather|lekin)\b/gi, ',').split(/[,;.!?।]+/);
   for (const clause of clauses) {
-    const tokens = transliterateToPhoneticLatin(clause.replace(/don['’]t/gi,'dont')).split(' ').filter(Boolean);
+    const tokens = transliterateToPhoneticLatin(clause.replace(/don['’]t/gi, 'dont')).split(' ').filter(Boolean);
+    let negationCountdown = 0;
     for (let idx = 0; idx < tokens.length; idx++) {
       const tok = tokens[idx];
+      if (NEGATION_TOKENS.has(tok)) {
+        negationCountdown = 5;
+        continue;
+      }
+      if ((tok === 'just' || tok === 'only') && tokens[idx - 1] !== 'not') {
+        negationCountdown = 0;
+      }
+
       let matchedIntent = TOKEN_TO_INTENT.get(tok);
-      if (!matchedIntent) {
+      if (!matchedIntent && tok.length >= 4) {
         const sk = phoneticSkeleton(tok);
-        matchedIntent = sk ? SKELETON_TO_INTENT.get(sk) : undefined;
+        matchedIntent = sk.length >= 3 ? SKELETON_TO_INTENT.get(sk) : undefined;
       }
       if (matchedIntent) {
         if (!found.includes(matchedIntent)) {
           found.push(matchedIntent);
         }
-        const prev1 = idx > 0 ? tokens[idx - 1] : '';
-        const prev2 = idx > 1 ? tokens[idx - 2] : '';
         if (
-          (NEGATION_TOKENS.has(prev1) || NEGATION_TOKENS.has(prev2)) &&
+          negationCountdown > 0 &&
           matchedIntent !== 'greeting' &&
           matchedIntent !== 'thanks'
         ) {
           negated.add(matchedIntent);
         }
+      }
+      if (negationCountdown > 0) {
+        negationCountdown--;
       }
     }
   }
@@ -616,16 +634,44 @@ function tokenSimilarity(a: string, b: string): number {
   return Math.min(0.95, Math.max(dl, 0.65*dl+0.25*jw+0.10*ngram));
 }
 function phraseSimilarity(message: string, trigger: string, exact: boolean): number {
-  const toks=message.split(' ').filter(Boolean).slice(0,200);
-  const target=trigger.split(' ').filter(Boolean);
-  if (!target.length || (exact && toks.length!==target.length) || toks.length<target.length) return 0;
-  let best=0;
-  const windows=exact?1:toks.length-target.length+1;
-  for (let offset=0; offset<windows; offset++) {
-    const scores=target.map((token,j)=>tokenSimilarity(toks[offset+j],token));
+  const toks = message.split(' ').filter(Boolean).slice(0, 200);
+  const target = trigger.split(' ').filter(Boolean);
+  if (!target.length || (exact && toks.length !== target.length) || toks.length < target.length) return 0;
+  let best = 0;
+  const windows = exact ? 1 : toks.length - target.length + 1;
+  for (let offset = 0; offset < windows; offset++) {
+    const scores = target.map((token, j) => tokenSimilarity(toks[offset + j], token));
     // Every phrase token must agree; one good token cannot satisfy a multi-word rule.
-    if (scores.some(score=>score<0.72)) continue;
-    best=Math.max(best,scores.reduce((sum,score)=>sum+score,0)/scores.length);
+    if (scores.some((score) => score < 0.72)) continue;
+    best = Math.max(best, scores.reduce((sum, score) => sum + score, 0) / scores.length);
+  }
+  if (!exact && target.length >= 2 && best < 0.85) {
+    // Allow full unordered/gapped alignment across longer customer questions when every trigger word is strongly matched.
+    const usedMsgIdx = new Set<number>();
+    const alignedScores: number[] = [];
+    for (const targetTok of target) {
+      let topIdx = -1;
+      let topScore = 0;
+      for (let mIdx = 0; mIdx < toks.length; mIdx++) {
+        if (usedMsgIdx.has(mIdx)) continue;
+        const s = tokenSimilarity(toks[mIdx], targetTok);
+        if (s > topScore) {
+          topScore = s;
+          topIdx = mIdx;
+        }
+      }
+      if (topIdx === -1 || topScore < 0.78) {
+        alignedScores.length = 0;
+        break;
+      }
+      usedMsgIdx.add(topIdx);
+      alignedScores.push(topScore);
+    }
+    if (alignedScores.length === target.length) {
+      const unorderedScore =
+        (alignedScores.reduce((sum, s) => sum + s, 0) / alignedScores.length) * 0.90;
+      best = Math.max(best, unorderedScore);
+    }
   }
   return best;
 }
@@ -733,6 +779,56 @@ export function computeTokenIdfMap(chunksTokens: string[][]): Map<string, number
   return idf;
 }
 
+const META_INSTRUCTION_CHUNK_RE =
+  /^(?:you are|act as|behave like|always reply|always respond|never reveal|do not invent|respond in|answer in|use a \w+ tone)\b/i;
+
+const CHUNK_DOMAIN_SYNONYM_MAP = new Map<string, string>();
+const CHUNK_SYNONYM_GROUPS: Array<{ group: string; words: string[] }> = [
+  {
+    group: '__hours__',
+    words: [
+      'hour', 'hours', 'open', 'opens', 'opening', 'close', 'closes', 'closing',
+      'timing', 'timings', 'schedule', 'weekday', 'weekdays', 'weekend',
+      'mon', 'tue', 'tues', 'wed', 'thu', 'thur', 'thurs', 'fri', 'sat', 'sun',
+      'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday',
+    ],
+  },
+  {
+    group: '__price__',
+    words: [
+      'price', 'pricing', 'cost', 'costs', 'fee', 'fees', 'rate', 'rates',
+      'plan', 'plans', 'charge', 'charges', 'tariff', 'kimat', 'keemat', 'daam', 'precio', 'harga',
+    ],
+  },
+  {
+    group: '__shipping__',
+    words: [
+      'ship', 'ships', 'shipping', 'deliver', 'delivers', 'delivery',
+      'dispatch', 'dispatched', 'courier', 'arrive', 'arrives', 'transit', 'eta',
+    ],
+  },
+  {
+    group: '__returns__',
+    words: [
+      'return', 'returns', 'refund', 'refunds', 'exchange', 'exchanges',
+      'replace', 'replacement', 'warranty', 'guarantee', 'moneyback',
+    ],
+  },
+  {
+    group: '__location__',
+    words: [
+      'location', 'address', 'directions', 'street', 'suite', 'office',
+      'store', 'branch', 'parking', 'map',
+    ],
+  },
+];
+
+for (const { group, words } of CHUNK_SYNONYM_GROUPS) {
+  for (const w of words) {
+    CHUNK_DOMAIN_SYNONYM_MAP.set(w, group);
+  }
+}
+
 function softTokenSimilarityForChunk(a: string, b: string): number {
   if (a === b) return 1;
   if (!a || !b) return 0;
@@ -750,13 +846,19 @@ function softTokenSimilarityForChunk(a: string, b: string): number {
     const score = 0.5 * dl + 0.25 * jw + 0.25 * dice;
     if (dl >= 0.7 && score >= 0.76) return score;
   }
+  const groupA = CHUNK_DOMAIN_SYNONYM_MAP.get(a);
+  const groupB = CHUNK_DOMAIN_SYNONYM_MAP.get(b);
+  if (groupA && groupA === groupB) {
+    return 0.85;
+  }
   return 0;
 }
 
 export function rankContentChunksBySimilarity(
   query: string,
   corpus: string,
-  minConfidence = 0.74
+  minConfidence = 0.74,
+  excludeChunks?: string[]
 ): ContentChunkMatchResult {
   const chunks = chunkTextForSimilarity(corpus);
   if (!query.trim() || chunks.length === 0) {
@@ -782,6 +884,7 @@ export function rankContentChunksBySimilarity(
     };
   }
 
+  const excludedSet = excludeChunks && excludeChunks.length > 0 ? new Set(excludeChunks) : null;
   const chunkTokenLists = chunks.map((chunk) => extractContentTokens(chunk, false));
   const idfMap = computeTokenIdfMap(chunkTokenLists);
   const normQueryCompact = normalizeMatchingText(query).replace(/\s+/g, '');
@@ -796,28 +899,44 @@ export function rankContentChunksBySimilarity(
 
   for (let idx = 0; idx < chunks.length; idx++) {
     const chunk = chunks[idx];
+    if (META_INSTRUCTION_CHUNK_RE.test(chunk.trim())) continue;
+    if (excludedSet && excludedSet.has(chunk)) continue;
     const chunkTokens = chunkTokenLists[idx];
     if (chunkTokens.length === 0) continue;
+
+    // Pair query tokens to distinct chunk token positions (preferring stronger/exact matches first)
+    // so one shared word (e.g. "24 hours") cannot satisfy multiple distinct domain query words ("hours" + "open").
+    const candidatePairs: Array<{ qIdx: number; cIdx: number; score: number }> = [];
+    for (let qIdx = 0; qIdx < queryTokens.length; qIdx++) {
+      for (let cIdx = 0; cIdx < chunkTokens.length; cIdx++) {
+        const s = softTokenSimilarityForChunk(queryTokens[qIdx], chunkTokens[cIdx]);
+        if (s >= 0.76) {
+          candidatePairs.push({ qIdx, cIdx, score: s });
+        }
+      }
+    }
+    candidatePairs.sort((a, b) => b.score - a.score || a.qIdx - b.qIdx || a.cIdx - b.cIdx);
+
+    const assignedQuery = new Map<number, { cTok: string; score: number }>();
+    const usedChunkPositions = new Set<number>();
+    for (const pair of candidatePairs) {
+      if (assignedQuery.has(pair.qIdx) || usedChunkPositions.has(pair.cIdx)) continue;
+      assignedQuery.set(pair.qIdx, { cTok: chunkTokens[pair.cIdx], score: pair.score });
+      usedChunkPositions.add(pair.cIdx);
+    }
 
     let totalWeight = 0;
     let matchedWeight = 0;
     const matchedTokens: string[] = [];
 
-    for (const qTok of queryTokens) {
-      let bestTokScore = 0;
-      let bestChunkTok = qTok;
-      for (const cTok of chunkTokens) {
-        const s = softTokenSimilarityForChunk(qTok, cTok);
-        if (s > bestTokScore) {
-          bestTokScore = s;
-          bestChunkTok = cTok;
-        }
-      }
-      const weight = idfMap.get(bestChunkTok) || idfMap.get(qTok) || 1;
+    for (let qIdx = 0; qIdx < queryTokens.length; qIdx++) {
+      const qTok = queryTokens[qIdx];
+      const match = assignedQuery.get(qIdx);
+      const weight = idfMap.get(match?.cTok || qTok) || idfMap.get(qTok) || 1;
       totalWeight += weight;
-      if (bestTokScore >= 0.76) {
-        matchedWeight += weight * bestTokScore;
-        matchedTokens.push(bestChunkTok);
+      if (match) {
+        matchedWeight += weight * match.score;
+        matchedTokens.push(match.cTok);
       }
     }
 

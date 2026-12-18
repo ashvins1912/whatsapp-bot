@@ -18,6 +18,7 @@ import {
   type UiLanguageCode,
 } from './geoCurrency';
 import { UI_LANGUAGES, translateText, type TranslationKey } from './i18n';
+import { resolveDefaultDialCountry, type CountryDialMeta } from './phoneNumber';
 
 interface LocaleContextValue {
   language: UiLanguageCode;
@@ -26,6 +27,7 @@ interface LocaleContextValue {
   setCurrency: (code: SupportedCurrencyCode) => void;
   countryCode: string;
   countryName: string;
+  dialCountry: CountryDialMeta;
   detectionSource: string;
   detectingGeo: boolean;
   detectPreciseGeolocation: () => Promise<void>;
@@ -175,6 +177,11 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
     [language]
   );
 
+  const dialCountry = useMemo(
+    () => resolveDefaultDialCountry(geoMeta.countryCode, currency),
+    [geoMeta.countryCode, currency]
+  );
+
   const value = useMemo<LocaleContextValue>(
     () => ({
       language,
@@ -183,6 +190,7 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
       setCurrency,
       countryCode: geoMeta.countryCode,
       countryName: geoMeta.countryName,
+      dialCountry,
       detectionSource: geoMeta.detectionSource,
       detectingGeo,
       detectPreciseGeolocation,
@@ -195,6 +203,7 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
       currency,
       setCurrency,
       geoMeta,
+      dialCountry,
       detectingGeo,
       detectPreciseGeolocation,
       formatPrice,

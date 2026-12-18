@@ -104,11 +104,15 @@ export function LocaleCurrencyBar({ variant = 'auth' }: LocaleCurrencyBarProps) 
       <button
         type="button"
         disabled={detectingGeo}
+        aria-label={t('detect_location')}
+        title={t('detect_location')}
         onClick={() => void detectPreciseGeolocation()}
         className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
       >
         <LocateFixed className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
-        <span>{detectingGeo ? t('detecting_location') : t('detect_location')}</span>
+        <span className={variant === 'compact' ? 'hidden sm:inline' : ''}>
+          {detectingGeo ? t('detecting_location') : t('detect_location')}
+        </span>
       </button>
 
       {variant === 'auth' && (

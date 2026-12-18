@@ -363,92 +363,116 @@ const STRATEGY_PREFIXES: Record<BotLanguageCode, Partial<Record<ScenarioStrategy
 
 function formatEntityAcknowledgment(
   entities: ExtractedEntities | undefined,
-  lang: BotLanguageCode
+  lang: BotLanguageCode,
+  existingReply = ''
 ): string {
   if (!entities) return '';
-  if (entities.orderId) {
+  const lowerReply = existingReply.toLowerCase();
+  const acks: string[] = [];
+
+  if (entities.orderId && !existingReply.toUpperCase().includes(entities.orderId)) {
     switch (lang) {
       case 'hi-Latn':
-        return `Order #${entities.orderId} note kar liya hai.`;
+        acks.push(`Order #${entities.orderId} note kar liya hai.`);
+        break;
       case 'hi':
-        return `ऑर्डर #${entities.orderId} नोट कर लिया गया है।`;
+        acks.push(`ऑर्डर #${entities.orderId} नोट कर लिया गया है।`);
+        break;
       case 'es':
-        return `Hemos registrado tu pedido #${entities.orderId}.`;
+        acks.push(`Hemos registrado tu pedido #${entities.orderId}.`);
+        break;
       case 'fr':
-        return `Nous avons bien noté la commande #${entities.orderId}.`;
+        acks.push(`Nous avons bien noté la commande #${entities.orderId}.`);
+        break;
       case 'ar':
-        return `تم تسجيل رقم الطلب #${entities.orderId}.`;
+        acks.push(`تم تسجيل رقم الطلب #${entities.orderId}.`);
+        break;
       case 'pt':
-        return `Registramos o seu pedido #${entities.orderId}.`;
+        acks.push(`Registramos o seu pedido #${entities.orderId}.`);
+        break;
       case 'id':
-        return `Pesanan #${entities.orderId} sudah kami catat.`;
+        acks.push(`Pesanan #${entities.orderId} sudah kami catat.`);
+        break;
       default:
-        return `I have noted your Order #${entities.orderId}.`;
+        acks.push(`I have noted your Order #${entities.orderId}.`);
+        break;
     }
   }
-  if (entities.timePreference) {
+
+  if (entities.timePreference && !lowerReply.includes(entities.timePreference.toLowerCase())) {
     switch (lang) {
       case 'hi-Latn':
-        return `Preferred time "${entities.timePreference}" note kar liya hai.`;
+        acks.push(`Preferred time "${entities.timePreference}" note kar liya hai.`);
+        break;
       case 'hi':
-        return `आपका पसंदीदा समय "${entities.timePreference}" नोट कर लिया गया है।`;
+        acks.push(`आपका पसंदीदा समय "${entities.timePreference}" नोट कर लिया गया है।`);
+        break;
       case 'es':
-        return `Anotamos tu horario preferido (${entities.timePreference}).`;
+        acks.push(`Anotamos tu horario preferido (${entities.timePreference}).`);
+        break;
       default:
-        return `Noted your preferred time (${entities.timePreference}).`;
+        acks.push(`Noted your preferred time (${entities.timePreference}).`);
+        break;
     }
   }
-  return '';
+
+  const contact = entities.email || entities.phone;
+  if (contact && !lowerReply.includes(contact.toLowerCase())) {
+    switch (lang) {
+      case 'hi-Latn':
+        acks.push(`Follow-up ke liye ${contact} note kar liya hai.`);
+        break;
+      case 'hi':
+        acks.push(`फॉलो-अप के लिए ${contact} नोट कर लिया गया है।`);
+        break;
+      case 'es':
+        acks.push(`Guardamos ${contact} para darte seguimiento.`);
+        break;
+      default:
+        acks.push(`We will follow up via ${contact}.`);
+        break;
+    }
+  }
+
+  return acks.join(' ');
 }
 
-export function buildSmartContextualFallback(params: {
-  incomingText: string;
-  businessMode: BusinessMode;
-  targetLang: BotLanguageCode;
-  inferredIntent: IntentKey | null;
-  entities?: ExtractedEntities;
-  systemPrompt?: string;
-}): string {
-  const { targetLang, inferredIntent, businessMode, entities } = params;
+const INTENT_QUERY_HINTS: Record<IntentKey, string> = {
+  pricing: 'pricing',
+  hours: 'hours',
+  order_track: 'track',
+  shipping: 'shipping',
+  returns: 'returns',
+  booking: 'appointment',
+  location: 'address',
+  human_agent: 'agent',
+  discount: 'discount',
+  payment: 'payment',
+  review: 'review',
+  greeting: 'hello',
+  thanks: 'thanks',
+};
+
+function buildSingleIntentFallback(
+  intent: IntentKey,
+  targetLang: BotLanguageCode,
+  businessMode: BusinessMode,
+  entities?: ExtractedEntities
+): string {
   const orderRef = entities?.orderId ? ` #${entities.orderId}` : '';
+  const budgetRef = entities?.budgetMention ? ` (${entities.budgetMention})` : '';
+  const contactRef = entities?.email || entities?.phone || '';
 
-  if (inferredIntent === 'greeting') {
-    if (targetLang === 'hi-Latn') {
-      return 'Namaste! Aapka swagat hai. Batayein aaj hum aapki kya madad kar sakte hain?';
-    }
-    if (targetLang === 'hi') {
-      return 'नमस्ते! आपका स्वागत है। बताइए आज हम आपकी क्या सहायता कर सकते हैं?';
-    }
-    if (targetLang === 'es') {
-      return '¡Hola! Bienvenido. ¿En qué podemos ayudarte hoy?';
-    }
-    if (targetLang === 'fr') {
-      return 'Bonjour ! Comment puis-je vous aider aujourd’hui ?';
-    }
-    if (targetLang === 'ar') {
-      return 'مرحباً بك! كيف يمكننا مساعدتك اليوم؟';
-    }
-    return 'Hello! Welcome — how can we help you today?';
-  }
-
-  if (inferredIntent === 'thanks') {
-    if (targetLang === 'hi-Latn') {
-      return 'Aapka bahut shukriya! Koi aur sawaal ho to kabhi bhi message karein.';
-    }
-    if (targetLang === 'hi') {
-      return 'धन्यवाद! यदि कोई और प्रश्न हो तो कृपया बताएं।';
-    }
-    if (targetLang === 'es') {
-      return '¡Con mucho gusto! Escríbenos si necesitas algo más.';
-    }
-    return 'You are very welcome! Let us know anytime if you need anything else.';
-  }
-
-  if (inferredIntent === 'order_track') {
+  if (intent === 'order_track') {
     if (targetLang === 'hi-Latn') {
       return orderRef
         ? `Hum aapke Order${orderRef} ka live status check kar rahe hain. Hamari team jald hi tracking update bhejegi.`
         : 'Kripya apna Order Number share karein taaki hum aapke order ka live status turant bhej sakein.';
+    }
+    if (targetLang === 'hi') {
+      return orderRef
+        ? `हम आपके ऑर्डर${orderRef} की लाइव स्थिति जांच रहे हैं और जल्द ही ट्रैकिंग अपडेट साझा करेंगे।`
+        : 'कृपया अपना ऑर्डर नंबर साझा करें ताकि हम तुरंत आपके ऑर्डर की स्थिति बता सकें।';
     }
     if (targetLang === 'es') {
       return orderRef
@@ -460,54 +484,205 @@ export function buildSmartContextualFallback(params: {
       : 'Please share your Order ID (for example #ORD-1042) and we will check your delivery status right away.';
   }
 
-  if (inferredIntent === 'pricing' || inferredIntent === 'discount') {
+  if (intent === 'shipping') {
     if (targetLang === 'hi-Latn') {
-      return 'Hamare plans bilkul Free se shuru hote hain, aur aap apni zaroorat ke hisaab se kabhi bhi upgrade kar sakte hain. Niche diye options se details dekhein!';
+      return orderRef
+        ? `Order${orderRef} ke delivery timeline aur courier details check kar rahe hain — kripya apna city/PIN code confirm karein.`
+        : 'Delivery timeline aur shipping options aapke shehar aur PIN code par depend karte hain. Kripya apna city ya PIN code share karein.';
     }
     if (targetLang === 'es') {
-      return 'Contamos con opciones desde un plan gratuito para empezar hoy mismo. Elige una opción abajo para ver detalles.';
+      return `Con gusto te confirmamos el tiempo de envío${orderRef ? ` para tu pedido${orderRef}` : ''}. Compártenos tu ciudad o código postal.`;
     }
-    return 'Our options start completely free so you can get started right away. Pick an option below or let us know what you need!';
+    return orderRef
+      ? `We can confirm the shipping timeline for Order${orderRef}. Share your delivery city or ZIP code if you need an updated ETA.`
+      : 'Shipping times depend on your destination and selected delivery option. Share your city or ZIP code and we will confirm the exact ETA.';
   }
 
-  if (inferredIntent === 'human_agent') {
+  if (intent === 'returns') {
     if (targetLang === 'hi-Latn') {
-      return 'Hum aapki baat hamare team specialist se karwa rahe hain. Kripya apna naam aur sawal share karein.';
-    }
-    return 'Connecting you with a member of our team right now. Please share your name or order number so we can assist you faster.';
-  }
-
-  if (inferredIntent === 'payment') {
-    const orderRef = entities?.orderId ? ` for Order #${entities.orderId}` : '';
-    if (targetLang === 'hi-Latn') {
-      return `Aap apne order${orderRef} ka payment UPI, QR code, online payment link, ya bank transfer ke zariye aasani se kar sakte hain. Apna pasandeeda payment option chunein.`;
+      return orderRef
+        ? `Hum Order${orderRef} ke return/exchange mein aapki madad kar sakte hain. Kripya reason aur item photo share karein.`
+        : 'Return, refund, ya exchange request ke liye kripya apna Order ID aur reason share karein.';
     }
     if (targetLang === 'es') {
-      return `Puedes completar tu pago${orderRef} con enlace de pago, transferencia o el método que prefieras.`;
+      return `Podemos ayudarte con tu devolución o cambio${orderRef}. Compártenos tu número de pedido y el motivo.`;
     }
-    return `You can complete your payment${orderRef} using your preferred payment method below (online link, UPI, QR code, or bank transfer).`;
+    return orderRef
+      ? `We are happy to help with a return or exchange for Order${orderRef}. Please let us know the reason so we can process it quickly.`
+      : 'We can assist with a return, refund, or exchange right away. Please share your Order ID and a brief note on what went wrong.';
   }
 
-  if (inferredIntent === 'review') {
-    const orderRef = entities?.orderId ? ` (#${entities.orderId})` : '';
+  if (intent === 'hours') {
     if (targetLang === 'hi-Latn') {
-      return `Aapke feedback ke liye dil se shukriya${orderRef}! Aap 1 se 5 star rating ya apna anubhav yahan likh kar share kar sakte hain.`;
+      return 'Hamare operating hours jaanne ke liye aap kis din visit ya call karna chahte hain? Hum aapko exact availability confirm kar denge.';
     }
-    return `Thank you so much for sharing feedback on your order${orderRef}! Reply with a 1–5 star rating or tell us how everything went.`;
+    if (targetLang === 'es') {
+      return 'Dinos qué día prefieres visitarnos o contactarnos y te confirmamos el horario exacto de atención.';
+    }
+    return businessMode === 'booking' || businessMode === 'hospitality'
+      ? 'Let us know which day you plan to visit and we will confirm our exact opening hours and desk availability for you.'
+      : 'Share your preferred day or time zone and we will confirm exact team availability right away.';
   }
 
-  if (inferredIntent === 'booking') {
+  if (intent === 'location') {
+    if (targetLang === 'hi-Latn') {
+      return 'Exact location aur directions share karne ke liye batayein aap kis area se aa rahe hain.';
+    }
+    if (targetLang === 'es') {
+      return 'Dinos desde qué zona nos visitas para compartirte la dirección exacta e indicaciones.';
+    }
+    return 'Let us know which branch or neighborhood you are heading from and we will share directions right away.';
+  }
+
+  if (intent === 'pricing' || intent === 'discount') {
+    if (targetLang === 'hi-Latn') {
+      return `Hamare plans bilkul Free se shuru hote hain${budgetRef ? `, aur aapka budget${budgetRef} note kar liya hai` : ''}. Aap apni zaroorat ke hisaab se kabhi bhi upgrade kar sakte hain!`;
+    }
+    if (targetLang === 'es') {
+      return `Contamos con opciones desde un plan gratuito para empezar hoy mismo${budgetRef}. Elige una opción abajo para ver detalles.`;
+    }
+    return budgetRef
+      ? `We noted your target budget${budgetRef}. Our plans start completely free — let us know which features matter most and we will recommend the best fit.`
+      : 'Our options start completely free so you can get started right away. Pick an option below or let us know what you need!';
+  }
+
+  if (intent === 'human_agent') {
+    if (targetLang === 'hi-Latn') {
+      return contactRef
+        ? `Hum aapki request team specialist ko bhej rahe hain aur ${contactRef} par jald contact karenge.`
+        : 'Hum aapki baat hamare team specialist se karwa rahe hain. Kripya apna naam aur sawal share karein.';
+    }
+    return contactRef
+      ? `Connecting your request with a team specialist now — we will follow up with you at ${contactRef}${orderRef ? ` regarding Order${orderRef}` : ''}.`
+      : 'Connecting you with a member of our team right now. Please share your name or order number so we can assist you faster.';
+  }
+
+  if (intent === 'payment') {
+    const payOrder = entities?.orderId ? ` for Order #${entities.orderId}` : '';
+    if (targetLang === 'hi-Latn') {
+      return `Aap apne order${payOrder} ka payment UPI, QR code, online payment link, ya bank transfer ke zariye aasani se kar sakte hain. Apna pasandeeda payment option chunein.`;
+    }
+    if (targetLang === 'es') {
+      return `Puedes completar tu pago${payOrder} con enlace de pago, transferencia o el método que prefieras.`;
+    }
+    return `You can complete your payment${payOrder} using your preferred payment method below (online link, UPI, QR code, or bank transfer).`;
+  }
+
+  if (intent === 'review') {
+    const revOrder = entities?.orderId ? ` (#${entities.orderId})` : '';
+    if (targetLang === 'hi-Latn') {
+      return `Aapke feedback ke liye dil se shukriya${revOrder}! Aap 1 se 5 star rating ya apna anubhav yahan likh kar share kar sakte hain.`;
+    }
+    return `Thank you so much for sharing feedback on your order${revOrder}! Reply with a 1–5 star rating or tell us how everything went.`;
+  }
+
+  if (intent === 'booking') {
     const slotText = entities?.timePreference ? ` (${entities.timePreference})` : '';
     if (targetLang === 'hi-Latn') {
       return `Aapka slot${slotText} book karne ke liye taiyaar hain. Kripya apna naam aur pasand ka samay confirm karein.`;
     }
-    return `We would be happy to schedule your appointment${slotText}. Please share your preferred date and morning or afternoon slot.`;
+    return slotText
+      ? `We would be happy to schedule your appointment for${slotText}. Please confirm your name or email to lock it in.`
+      : 'We would be happy to schedule your appointment. Please share your preferred date and morning or afternoon slot.';
   }
 
-  if (params.systemPrompt && params.systemPrompt.trim().length > 0) {
-    const chunkHit = rankContentChunksBySimilarity(params.incomingText, params.systemPrompt, 0.74);
+  return '';
+}
+
+export function buildSmartContextualFallback(params: {
+  incomingText: string;
+  businessMode: BusinessMode;
+  targetLang: BotLanguageCode;
+  inferredIntent: IntentKey | null;
+  entities?: ExtractedEntities;
+  systemPrompt?: string;
+  welcomeMessage?: string;
+  keywordRules?: KeywordRule[];
+  allIntents?: IntentKey[];
+}): string {
+  const { targetLang, inferredIntent, businessMode, entities } = params;
+
+  const substantiveIntents = (
+    params.allIntents && params.allIntents.length > 0
+      ? params.allIntents
+      : inferredIntent
+        ? [inferredIntent]
+        : []
+  ).filter((i): i is IntentKey => i !== 'greeting' && i !== 'thanks');
+
+  if (substantiveIntents.length === 0) {
+    if (inferredIntent === 'greeting') {
+      if (targetLang === 'hi-Latn') {
+        return 'Namaste! Aapka swagat hai. Batayein aaj hum aapki kya madad kar sakte hain?';
+      }
+      if (targetLang === 'hi') {
+        return 'नमस्ते! आपका स्वागत है। बताइए आज हम आपकी क्या सहायता कर सकते हैं?';
+      }
+      if (targetLang === 'es') {
+        return '¡Hola! Bienvenido. ¿En qué podemos ayudarte hoy?';
+      }
+      if (targetLang === 'fr') {
+        return 'Bonjour ! Comment puis-je vous aider aujourd’hui ?';
+      }
+      if (targetLang === 'ar') {
+        return 'مرحباً بك! كيف يمكننا مساعدتك اليوم؟';
+      }
+      return 'Hello! Welcome — how can we help you today?';
+    }
+
+    if (inferredIntent === 'thanks') {
+      if (targetLang === 'hi-Latn') {
+        return 'Aapka bahut shukriya! Koi aur sawaal ho to kabhi bhi message karein.';
+      }
+      if (targetLang === 'hi') {
+        return 'धन्यवाद! यदि कोई और प्रश्न हो तो कृपया बताएं।';
+      }
+      if (targetLang === 'es') {
+        return '¡Con mucho gusto! Escríbenos si necesitas algo más.';
+      }
+      return 'You are very welcome! Let us know anytime if you need anything else.';
+    }
+  }
+
+  // Ground answers in factual channel knowledge chunks first (meta persona instructions are automatically excluded).
+  const knowledgeCorpus = [params.systemPrompt || '', params.welcomeMessage || '']
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join('\n');
+
+  if (substantiveIntents.length <= 1 && knowledgeCorpus) {
+    const chunkHit = rankContentChunksBySimilarity(params.incomingText, knowledgeCorpus, 0.75);
     if (chunkHit.matchedChunk) {
       return chunkHit.matchedChunk;
+    }
+  }
+
+  if (substantiveIntents.length > 0) {
+    const snippets: string[] = [];
+    for (const intent of substantiveIntents.slice(0, 3)) {
+      let resolved = '';
+      if (knowledgeCorpus) {
+        const intentQuery = substantiveIntents.length === 1 ? params.incomingText : INTENT_QUERY_HINTS[intent];
+        const intentHit = rankContentChunksBySimilarity(intentQuery, knowledgeCorpus, 0.76, snippets);
+        if (intentHit.matchedChunk && !snippets.includes(intentHit.matchedChunk)) {
+          resolved = intentHit.matchedChunk;
+        }
+      }
+      if (!resolved && params.keywordRules?.length) {
+        const ruleHit = matchKeywordIntelligent(INTENT_QUERY_HINTS[intent], params.keywordRules);
+        if (ruleHit.rule?.reply?.trim() && !snippets.includes(ruleHit.rule.reply.trim())) {
+          resolved = ruleHit.rule.reply.trim();
+        }
+      }
+      if (!resolved) {
+        resolved = buildSingleIntentFallback(intent, targetLang, businessMode, entities);
+      }
+      if (resolved && !snippets.includes(resolved)) {
+        snippets.push(resolved);
+      }
+    }
+    if (snippets.length > 0) {
+      return snippets.join('\n\n');
     }
   }
 
@@ -550,12 +725,10 @@ export function auditAndPolishResponse(params: {
     checksPassed.push('Clear & helpful response');
   }
 
-  // Ensure entity acknowledgment when customer shared an Order ID or time slot
-  if (params.entities?.orderId && !clean.toUpperCase().includes(params.entities.orderId)) {
-    const ack = formatEntityAcknowledgment(params.entities, params.targetLang);
-    if (ack) {
-      clean = `${ack}\n\n${clean}`;
-    }
+  // Ensure entity acknowledgment when customer shared an Order ID, time preference, or contact
+  const ack = formatEntityAcknowledgment(params.entities, params.targetLang, clean);
+  if (ack) {
+    clean = `${ack}\n\n${clean}`;
   }
   if (!params.entities?.orderId || clean.toUpperCase().includes(params.entities.orderId)) {
     score += 5;
@@ -604,134 +777,187 @@ export function auditAndPolishResponse(params: {
   };
 }
 
+const OPTION_INTENT_MAP: Record<string, IntentKey[]> = {
+  'opt-track': ['order_track'],
+  'opt-price': ['pricing', 'discount'],
+  'opt-hours': ['hours'],
+  'opt-loc': ['location', 'hours'],
+  'opt-ship': ['shipping', 'returns'],
+  'opt-return': ['returns'],
+  'opt-book': ['booking'],
+  'opt-agent': ['human_agent'],
+};
+
+function filterContextualOptions(
+  options: InteractiveReplyOption[],
+  inferredIntent?: IntentKey | null,
+  matchedTrigger?: string | null
+): InteractiveReplyOption[] {
+  const triggerNorm = (matchedTrigger || '').trim().toLowerCase();
+  const filtered = options.filter((opt) => {
+    const optIntents = OPTION_INTENT_MAP[opt.id] || [];
+    if (inferredIntent && optIntents.includes(inferredIntent)) return false;
+    if (triggerNorm && opt.payload.toLowerCase().includes(triggerNorm)) return false;
+    return true;
+  });
+  return filtered.length >= 2 ? filtered : options;
+}
+
 export function buildInteractiveOptions(params: {
   businessMode: BusinessMode;
   strategy: ScenarioStrategy;
   targetLang: BotLanguageCode;
+  inferredIntent?: IntentKey | null;
+  matchedTrigger?: string | null;
+  rules?: KeywordRule[];
 }): InteractiveReplyOption[] {
-  const { businessMode, strategy, targetLang } = params;
+  const { businessMode, strategy, targetLang, inferredIntent, matchedTrigger } = params;
+
+  let baseOptions: InteractiveReplyOption[];
 
   if (targetLang === 'hi-Latn') {
     if (strategy === 'deescalate_empathy') {
-      return [
+      baseOptions = [
         { id: 'opt-agent', label: 'Team Member se Baat Karein', payload: 'agent se baat karni hai' },
         { id: 'opt-track', label: 'Order Status Check', payload: 'mera order kaha hai' },
         { id: 'opt-return', label: 'Refund / Return Help', payload: 'paise wapas return' },
       ];
-    }
-    if (businessMode === 'ecommerce') {
-      return [
+    } else if (businessMode === 'ecommerce') {
+      baseOptions = [
         { id: 'opt-track', label: 'Order Track Karein', payload: 'order track karna hai' },
         { id: 'opt-price', label: 'Rate / Pricing Dekhein', payload: 'kimat kya hai' },
         { id: 'opt-agent', label: 'Support se Baat Karein', payload: 'agent' },
       ];
-    }
-    if (businessMode === 'booking') {
-      return [
+    } else if (businessMode === 'booking') {
+      baseOptions = [
         { id: 'opt-book', label: 'Slot Book Karein', payload: 'appointment book karna hai' },
         { id: 'opt-hours', label: 'Timing Aur Location', payload: 'kab khulta hai location' },
         { id: 'opt-agent', label: 'Call Request', payload: 'agent' },
       ];
+    } else {
+      baseOptions = [
+        { id: 'opt-price', label: 'Plans aur Kimat', payload: 'kimat kya hai' },
+        { id: 'opt-hours', label: 'Support Timing', payload: 'timing kya hai' },
+        { id: 'opt-agent', label: 'Team se Baat', payload: 'agent' },
+      ];
     }
-    return [
-      { id: 'opt-price', label: 'Plans aur Kimat', payload: 'kimat kya hai' },
-      { id: 'opt-hours', label: 'Support Timing', payload: 'timing kya hai' },
-      { id: 'opt-agent', label: 'Team se Baat', payload: 'agent' },
-    ];
+    return filterContextualOptions(baseOptions, inferredIntent, matchedTrigger);
   }
 
   if (targetLang === 'hi') {
-    if (strategy === 'deescalate_empathy') {
-      return [
-        { id: 'opt-agent', label: 'टीम से बात करें', payload: 'agent' },
-        { id: 'opt-track', label: 'ऑर्डर स्थिति देखें', payload: 'track order' },
-      ];
-    }
-    return [
-      { id: 'opt-price', label: 'कीमत और प्लान', payload: 'कीमत क्या है' },
-      { id: 'opt-hours', label: 'खुलने का समय', payload: 'समय' },
-      { id: 'opt-agent', label: 'सहायता टीम से जुड़ें', payload: 'मदद' },
-    ];
+    baseOptions =
+      strategy === 'deescalate_empathy'
+        ? [
+            { id: 'opt-agent', label: 'टीम से बात करें', payload: 'agent' },
+            { id: 'opt-track', label: 'ऑर्डर स्थिति देखें', payload: 'track order' },
+            { id: 'opt-return', label: 'रिफंड सहायता', payload: 'return' },
+          ]
+        : [
+            { id: 'opt-price', label: 'कीमत और प्लान', payload: 'कीमत क्या है' },
+            { id: 'opt-hours', label: 'खुलने का समय', payload: 'समय' },
+            { id: 'opt-agent', label: 'सहायता टीम से जुड़ें', payload: 'मदद' },
+          ];
+    return filterContextualOptions(baseOptions, inferredIntent, matchedTrigger);
   }
 
   if (targetLang === 'es') {
-    return strategy === 'deescalate_empathy'
-      ? [
-          { id: 'opt-agent', label: 'Hablar con un Agente', payload: 'agente' },
-          { id: 'opt-track', label: 'Rastrear Pedido', payload: 'rastreo pedido' },
-        ]
-      : [
-          { id: 'opt-price', label: 'Ver Precios', payload: 'precio' },
-          { id: 'opt-hours', label: 'Horarios', payload: 'horario' },
-          { id: 'opt-agent', label: 'Hablar con Equipo', payload: 'agente' },
-        ];
+    baseOptions =
+      strategy === 'deescalate_empathy'
+        ? [
+            { id: 'opt-agent', label: 'Hablar con un Agente', payload: 'agente' },
+            { id: 'opt-track', label: 'Rastrear Pedido', payload: 'rastreo pedido' },
+            { id: 'opt-return', label: 'Devoluciones', payload: 'devolucion' },
+          ]
+        : [
+            { id: 'opt-price', label: 'Ver Precios', payload: 'precio' },
+            { id: 'opt-hours', label: 'Horarios', payload: 'horario' },
+            { id: 'opt-agent', label: 'Hablar con Equipo', payload: 'agente' },
+          ];
+    return filterContextualOptions(baseOptions, inferredIntent, matchedTrigger);
   }
 
   if (targetLang === 'fr') {
-    return [
-      { id: 'opt-price', label: 'Voir les Tarifs', payload: 'prix' },
-      { id: 'opt-hours', label: 'Horaires', payload: 'horaire' },
-      { id: 'opt-agent', label: 'Parler à un Conseiller', payload: 'aide' },
-    ];
+    return filterContextualOptions(
+      [
+        { id: 'opt-price', label: 'Voir les Tarifs', payload: 'prix' },
+        { id: 'opt-hours', label: 'Horaires', payload: 'horaire' },
+        { id: 'opt-agent', label: 'Parler à un Conseiller', payload: 'aide' },
+      ],
+      inferredIntent,
+      matchedTrigger
+    );
   }
 
   if (targetLang === 'ar') {
-    return [
-      { id: 'opt-price', label: 'عرض الأسعار', payload: 'كم السعر' },
-      { id: 'opt-track', label: 'تتبع الطلب', payload: 'وين طلبي' },
-      { id: 'opt-agent', label: 'التحدث مع موظف', payload: 'مساعدة' },
-    ];
+    return filterContextualOptions(
+      [
+        { id: 'opt-price', label: 'عرض الأسعار', payload: 'كم السعر' },
+        { id: 'opt-track', label: 'تتبع الطلب', payload: 'وين طلبي' },
+        { id: 'opt-agent', label: 'التحدث مع موظف', payload: 'مساعدة' },
+      ],
+      inferredIntent,
+      matchedTrigger
+    );
   }
 
   if (targetLang === 'pt') {
-    return [
-      { id: 'opt-price', label: 'Ver Preços', payload: 'preco' },
-      { id: 'opt-track', label: 'Rastrear Pedido', payload: 'pedido' },
-      { id: 'opt-agent', label: 'Falar com Atendente', payload: 'ajuda' },
-    ];
+    return filterContextualOptions(
+      [
+        { id: 'opt-price', label: 'Ver Preços', payload: 'preco' },
+        { id: 'opt-track', label: 'Rastrear Pedido', payload: 'pedido' },
+        { id: 'opt-agent', label: 'Falar com Atendente', payload: 'ajuda' },
+      ],
+      inferredIntent,
+      matchedTrigger
+    );
   }
 
   if (targetLang === 'id') {
-    return [
-      { id: 'opt-price', label: 'Lihat Harga', payload: 'harga berapa' },
-      { id: 'opt-track', label: 'Lacak Pesanan', payload: 'lacak pesanan' },
-      { id: 'opt-agent', label: 'Hubungi Tim Kami', payload: 'bantuan' },
-    ];
+    return filterContextualOptions(
+      [
+        { id: 'opt-price', label: 'Lihat Harga', payload: 'harga berapa' },
+        { id: 'opt-track', label: 'Lacak Pesanan', payload: 'lacak pesanan' },
+        { id: 'opt-agent', label: 'Hubungi Tim Kami', payload: 'bantuan' },
+      ],
+      inferredIntent,
+      matchedTrigger
+    );
   }
 
   if (strategy === 'deescalate_empathy') {
-    return [
+    baseOptions = [
       { id: 'opt-agent', label: 'Talk to a Specialist', payload: 'agent' },
       { id: 'opt-track', label: 'Check Order Status', payload: 'track' },
       { id: 'opt-return', label: 'Refund Policy', payload: 'return' },
     ];
-  }
-  if (businessMode === 'ecommerce') {
-    return [
+  } else if (businessMode === 'ecommerce') {
+    baseOptions = [
       { id: 'opt-track', label: 'Track Order', payload: 'track' },
       { id: 'opt-ship', label: 'Shipping & Returns', payload: 'shipping' },
+      { id: 'opt-price', label: 'View Pricing', payload: 'pricing' },
       { id: 'opt-agent', label: 'Talk to Support', payload: 'agent' },
     ];
-  }
-  if (businessMode === 'booking') {
-    return [
+  } else if (businessMode === 'booking') {
+    baseOptions = [
       { id: 'opt-book', label: 'Book a Time Slot', payload: 'book' },
       { id: 'opt-loc', label: 'Hours & Address', payload: 'location' },
       { id: 'opt-agent', label: 'Reschedule Help', payload: 'agent' },
     ];
-  }
-  if (businessMode === 'sales') {
-    return [
+  } else if (businessMode === 'sales') {
+    baseOptions = [
       { id: 'opt-price', label: 'Compare Plans & Pricing', payload: 'pricing' },
       { id: 'opt-book', label: 'Book a Live Demo', payload: 'book' },
       { id: 'opt-agent', label: 'Talk to Sales', payload: 'agent' },
     ];
+  } else {
+    baseOptions = [
+      { id: 'opt-price', label: 'View Pricing', payload: 'pricing' },
+      { id: 'opt-hours', label: 'Opening Hours', payload: 'hours' },
+      { id: 'opt-track', label: 'Track Order', payload: 'track' },
+      { id: 'opt-agent', label: 'Talk to a Person', payload: 'agent' },
+    ];
   }
-  return [
-    { id: 'opt-price', label: 'View Pricing', payload: 'pricing' },
-    { id: 'opt-hours', label: 'Opening Hours', payload: 'hours' },
-    { id: 'opt-agent', label: 'Talk to a Person', payload: 'agent' },
-  ];
+  return filterContextualOptions(baseOptions, inferredIntent, matchedTrigger).slice(0, 3);
 }
 
 export function defaultWhatsAppReply(language: BotLanguageCode): string {
@@ -756,6 +982,7 @@ export function composeAffectiveScenarioReply(params: {
   responseLanguage?: BotResponseLanguage;
   interactiveButtonsEnabled?: boolean;
   regionalCurrency?: SupportedCurrencyCode;
+  systemPrompt?: string;
 }): AdaptiveScenarioOutput {
   const businessMode = params.businessMode || 'support';
   const match = matchKeywordIntelligent(params.incomingText, params.rules);
@@ -778,6 +1005,26 @@ export function composeAffectiveScenarioReply(params: {
     !draftReply.includes(match.secondaryRule.reply.trim())
   ) {
     draftReply = `${draftReply}\n\n${match.secondaryRule.reply.trim()}`;
+  } else if (
+    !match.secondaryRule &&
+    params.systemPrompt &&
+    match.allIntents.filter((i) => i !== 'greeting' && i !== 'thanks').length >= 2
+  ) {
+    // If no second keyword rule covered a multi-intent question, ground the second topic from channel systemPrompt facts only.
+    const extraIntents = match.allIntents.filter((i) => i !== 'greeting' && i !== 'thanks').slice(1, 3);
+    const seenChunks = [draftReply];
+    for (const extraIntent of extraIntents) {
+      const hintHit = rankContentChunksBySimilarity(
+        INTENT_QUERY_HINTS[extraIntent],
+        params.systemPrompt,
+        0.78,
+        seenChunks
+      );
+      if (hintHit.matchedChunk && !draftReply.includes(hintHit.matchedChunk)) {
+        seenChunks.push(hintHit.matchedChunk);
+        draftReply = `${draftReply}\n\n${hintHit.matchedChunk}`;
+      }
+    }
   }
 
   const prefix = STRATEGY_PREFIXES[affect.targetLanguage]?.[affect.strategy] || '';
@@ -798,6 +1045,9 @@ export function composeAffectiveScenarioReply(params: {
           businessMode,
           strategy: affect.strategy,
           targetLang: affect.targetLanguage,
+          inferredIntent: match.inferredIntent,
+          matchedTrigger: match.rule?.trigger || null,
+          rules: params.rules,
         });
 
   const qa = auditAndPolishResponse({

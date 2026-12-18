@@ -4,6 +4,7 @@ import { consumeMessageQuota, getPaymentProfile, recordCustomerFeedbackByContact
 import { CURRENCY_CATALOG, formatUsdPriceInCurrency, type SupportedCurrencyCode } from '../../src/lib/geoCurrency';
 import { BUSINESS_MODE_META, analyzeAffectAndBehavior, auditAndPolishResponse, buildInteractiveOptions, buildSmartContextualFallback, composeAffectiveScenarioReply, defaultWhatsAppReply, type AffectiveAnalysis, type BotResponseLanguage, type BusinessMode, type InteractiveReplyOption } from '../../src/lib/affectiveEngine';
 import { matchKeywordIntelligent, type ExtractedEntities, type IntentKey } from '../../src/lib/intelligentMatcher';
+import type { KeywordRule } from '../../src/lib/quotaRules';
 import { buildInteractivePaymentOptions, detectFocusedPaymentMode, formatPaymentInstructionsText, getEnabledPaymentModes, isValidQrImageDataUrl } from '../../src/lib/commerceFollowup';
 
 
@@ -116,21 +117,42 @@ export async function generateAiReply(params: {
   affect: Omit<AffectiveAnalysis, 'matchAlgorithm' | 'matchConfidence' | 'matchedTrigger'>;
   regionalCurrency: SupportedCurrencyCode;
   inferredIntent: IntentKey | null;
+  allIntents?: IntentKey[];
   entities: ExtractedEntities;
+  keywordRules?: KeywordRule[];
+  welcomeMessage?: string;
 }): Promise<string> {
   const modeMeta = BUSINESS_MODE_META[params.businessMode] || BUSINESS_MODE_META.support;
   const currencyMeta = CURRENCY_CATALOG[params.regionalCurrency];
   const langDirective = LANGUAGE_DIRECTIVES[params.affect.targetLanguage] || LANGUAGE_DIRECTIVES.en;
 
-  const richSystemInstruction = [
-    params.systemPrompt || 'You are a warm, clear, helpful business assistant.',
-    `Business Style: ${modeMeta.label} (${modeMeta.defaultTone}). Focus: ${modeMeta.description}`,
-    `Customer Mood & Goal: emotion=${params.affect.emotion}, urgency=${params.affect.urgencyScore}/100, approach=${params.affect.strategy}.`,
+  const faqReference = (params.keywordRules || [])
+    .filter((r) => r.trigger?.trim() && r.reply?.trim())
+    .slice(0, 8)
+    .map((r) => `- "${r.trigger}": ${r.reply.trim()}`)
+    .join('\n');
+
+  const entityLines = [
     params.entities.orderId ? `Customer Order Reference: #${params.entities.orderId}. Always acknowledge this Order ID.` : '',
     params.entities.timePreference ? `Customer Preferred Time: ${params.entities.timePreference}.` : '',
+    params.entities.email ? `Customer Email: ${params.entities.email}.` : '',
+    params.entities.phone ? `Customer Phone: ${params.entities.phone}.` : '',
+    params.entities.budgetMention ? `Customer Budget Mention: ${params.entities.budgetMention}.` : '',
+  ].filter(Boolean);
+
+  const richSystemInstruction = [
+    params.systemPrompt || 'You are a warm, clear, helpful business assistant.',
+    params.welcomeMessage?.trim() ? `Store Welcome Summary: ${params.welcomeMessage.trim()}` : '',
+    faqReference ? `Verified Business Policies & FAQ Rules:\n${faqReference}` : '',
+    `Business Style: ${modeMeta.label} (${modeMeta.defaultTone}). Focus: ${modeMeta.description}`,
+    `Customer Mood & Goal: emotion=${params.affect.emotion}, urgency=${params.affect.urgencyScore}/100, approach=${params.affect.strategy}.`,
+    params.allIntents && params.allIntents.length > 0
+      ? `Customer Request Topics: ${params.allIntents.join(', ')}. Answer every topic directly using only verified business facts.`
+      : '',
+    ...entityLines,
     `Language & Script Rule: ${langDirective}`,
     `Regional Currency Context: If mentioning prices, present figures in ${currencyMeta.code} (${currencyMeta.symbol}).`,
-    'Write 2-4 natural, friendly sentences directly to the customer. Never output developer tags, bracketed labels, JSON, or system jargon.',
+    'Write 2-4 natural, accurate sentences directly addressing what the customer asked. Never invent prices, policies, or hours not provided above, and never output developer tags, bracketed labels, JSON, or system jargon.',
   ]
     .filter(Boolean)
     .join('\n');
@@ -253,8 +275,11 @@ export async function generateAiReply(params: {
     businessMode: params.businessMode,
     targetLang: params.affect.targetLanguage,
     inferredIntent: params.inferredIntent,
+    allIntents: params.allIntents,
     entities: params.entities,
     systemPrompt: params.systemPrompt,
+    welcomeMessage: params.welcomeMessage,
+    keywordRules: params.keywordRules,
   });
 }
 
@@ -413,7 +438,10 @@ export async function executeChannelReply(params: {
             businessMode,
             targetLang: affectBase.targetLanguage,
             inferredIntent: 'payment',
+            allIntents: intelligent.allIntents,
             entities: mergedEntities,
+            systemPrompt: authResult.system_prompt || '',
+            keywordRules: rules,
           });
       const combinedDraft = `${intro}\n\n${paymentBody}`;
       const payChips =
@@ -428,6 +456,9 @@ export async function executeChannelReply(params: {
                 businessMode,
                 strategy: affectBase.strategy,
                 targetLang: affectBase.targetLanguage,
+                inferredIntent: 'payment',
+                matchedTrigger: matched?.trigger || null,
+                rules,
               })
             : [];
       const qa = auditAndPolishResponse({
@@ -463,6 +494,7 @@ export async function executeChannelReply(params: {
       responseLanguage,
       interactiveButtonsEnabled: interactiveEnabled,
       regionalCurrency: currency,
+      systemPrompt: authResult.system_prompt || '',
     });
     replyText = adapted.replyText;
     finalAnalysis = adapted.analysis;
@@ -476,13 +508,18 @@ export async function executeChannelReply(params: {
       affect: affectBase,
       regionalCurrency: currency,
       inferredIntent: intelligent.inferredIntent,
+      allIntents: intelligent.allIntents,
       entities: mergedEntities,
+      keywordRules: rules,
+      welcomeMessage: authResult.welcome_message || '',
     });
     interactiveOptions = interactiveEnabled
       ? buildInteractiveOptions({
           businessMode,
           strategy: affectBase.strategy,
           targetLang: affectBase.targetLanguage,
+          inferredIntent: intelligent.inferredIntent,
+          rules,
         })
       : [];
     const qa = auditAndPolishResponse({
@@ -508,6 +545,7 @@ export async function executeChannelReply(params: {
       responseLanguage,
       interactiveButtonsEnabled: interactiveEnabled,
       regionalCurrency: currency,
+      systemPrompt: authResult.system_prompt || '',
     });
     replyText = adapted.replyText;
     finalAnalysis = adapted.analysis;

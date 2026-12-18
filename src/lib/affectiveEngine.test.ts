@@ -138,3 +138,49 @@ test('auditAndPolishResponse strips robotic debug tags and buildSmartContextualF
   });
   assert.ok(chunkFaq.includes('12 months'));
 });
+
+test('request-based fine-tuning answers multi-intent queries from channel knowledge, acknowledges contact entities, and filters redundant quick buttons', () => {
+  // Multi-intent grounded in real business facts (while skipping persona instruction sentences)
+  const multiReply = buildSmartContextualFallback({
+    incomingText: 'when do you ship and what are your hours?',
+    businessMode: 'ecommerce',
+    targetLang: 'en',
+    inferredIntent: 'shipping',
+    allIntents: ['shipping', 'hours'],
+    systemPrompt:
+      'You are a friendly store bot. Orders ship within 24 hours via BlueDart. Store hours are Mon-Sat 10am-8pm.',
+  });
+  assert.ok(multiReply.includes('24 hours'));
+  assert.ok(multiReply.includes('Mon-Sat 10am-8pm'));
+  assert.ok(!multiReply.includes('You are a friendly store bot'));
+
+  // Human-agent fallback confirms provided email & order ID directly instead of asking again
+  const contactReply = buildSmartContextualFallback({
+    incomingText: 'please have an agent contact jane@acme.com about #ORD-550',
+    businessMode: 'support',
+    targetLang: 'en',
+    inferredIntent: 'human_agent',
+    allIntents: ['human_agent'],
+    entities: {
+      orderId: 'ORD-550',
+      timePreference: null,
+      email: 'jane@acme.com',
+      phone: null,
+      budgetMention: null,
+    },
+  });
+  assert.ok(contactReply.includes('jane@acme.com'));
+  assert.ok(contactReply.includes('ORD-550'));
+
+  // Quick-reply options omit the already-answered pricing topic
+  const adaptedPricing = composeAffectiveScenarioReply({
+    incomingText: 'what is your pricing?',
+    baseReply: RULES[1].reply,
+    rules: RULES,
+    businessMode: 'sales',
+    interactiveButtonsEnabled: true,
+  });
+  assert.ok(adaptedPricing.interactiveOptions.length >= 2);
+  assert.ok(!adaptedPricing.interactiveOptions.some((o) => o.id === 'opt-price'));
+});
+

@@ -248,3 +248,34 @@ test('chunkTextForSimilarity and rankContentChunksBySimilarity retrieve high-con
   assert.equal(miss.evidence, null);
 });
 
+test('accuracy fine-tuning blocks short-word false intents, handles extended negation, unordered phrases, and persona filtering', () => {
+  // 1. Short unrelated words ("cat", "cut") must NOT hijack 2-char skeletons like "quote" ("kt")
+  const unrelatedShort = matchKeywordIntelligent('I need a cat bed', SAMPLE_RULES);
+  assert.equal(unrelatedShort.rule, null);
+  assert.equal(unrelatedShort.inferredIntent, null);
+
+  // 2. Extended negation window inside a clause ignores "pricing" while keeping post-clause "track order"
+  const extendedNeg = analyzeIntentsWithNegation('I do not want any pricing info, just track order');
+  assert.ok(extendedNeg.negatedIntents.includes('pricing'));
+  assert.ok(extendedNeg.substantiveIntents.includes('order_track'));
+
+  // 3. Unordered / gapped multi-word rule alignment matches reordered phrases with typos without false positives
+  const rules: KeywordRule[] = [
+    { id: 'dc', trigger: 'delivery charge', reply: 'Flat $5 shipping.', matchType: 'contains' },
+  ];
+  const gapped = matchKeywordIntelligent('how much is the charge for delivry?', rules);
+  assert.equal(gapped.rule?.id, 'dc');
+  assert.ok(gapped.confidence >= 0.76);
+
+  // 4. Meta-persona instructions are skipped by chunk retrieval while factual chunks + synonyms hit cleanly
+  const promptWithPersona =
+    'You are a warm, helpful customer assistant. Always respond politely. ' +
+    'We operate Monday to Saturday from 10am to 7pm.';
+  const personaMiss = rankContentChunksBySimilarity('who are you and are you helpful?', promptWithPersona, 0.74);
+  assert.equal(personaMiss.matchedChunk, null);
+
+  const hoursHit = rankContentChunksBySimilarity('when are your opening hours?', promptWithPersona, 0.74);
+  assert.ok(hoursHit.matchedChunk?.includes('Monday to Saturday'));
+});
+
+

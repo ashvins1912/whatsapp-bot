@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Check, ChevronDown, ChevronUp, Copy, Download, Play, ShieldCheck, Terminal } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, Copy, Download, Play, Terminal } from 'lucide-react';
 import { ApiError, api, type WebhookTestResult, type WhatsAppDevice } from '../lib/api';
 import { CHANNEL_META } from '../lib/channelMeta';
 import {
@@ -8,6 +8,8 @@ import {
   getFriendlyStrategyLabel,
 } from '../lib/affectiveEngine';
 import { useLocale } from '../lib/LocaleContext';
+import { validatePhoneInput, type PhoneValidationResult } from '../lib/phoneNumber';
+import { PhoneNumberField } from './PhoneNumberField';
 
 interface AutomationGuideViewProps {
   devices: WhatsAppDevice[];
@@ -15,11 +17,16 @@ interface AutomationGuideViewProps {
 }
 
 export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationGuideViewProps) {
-  const { t } = useLocale();
+  const { t, dialCountry } = useLocale();
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(
     () => devices.find((d) => d.bot_active)?.id || devices[0]?.id || ''
   );
-  const [senderPhone, setSenderPhone] = useState('+14155550133');
+  const [senderPhone, setSenderPhone] = useState(() =>
+    dialCountry.exampleNational.replace(/\s+/g, '')
+  );
+  const [senderEditedByUser, setSenderEditedByUser] = useState(false);
+  const [senderValidation, setSenderValidation] = useState<PhoneValidationResult | null>(null);
+  const [showPhoneValidation, setShowPhoneValidation] = useState(false);
   const [messageText, setMessageText] = useState('bhaiya kimat kya hai?');
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<WebhookTestResult | null>(null);
@@ -35,6 +42,13 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
       setSelectedDeviceId(devices.find((d) => d.bot_active)?.id || devices[0].id);
     }
   }, [devices, selectedDeviceId]);
+
+  useEffect(() => {
+    if (!senderEditedByUser) {
+      setSenderPhone(dialCountry.exampleNational.replace(/\s+/g, ''));
+      setSenderValidation(null);
+    }
+  }, [dialCountry.countryCode, dialCountry.exampleNational, senderEditedByUser]);
 
   useEffect(() => {
     if (!showDeveloperTools || workflowJson) return;
@@ -56,12 +70,21 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
       setError('Add and turn on at least one messaging channel first.');
       return;
     }
+    const phoneCheck =
+      senderValidation ||
+      validatePhoneInput(senderPhone, dialCountry.countryCode, { allowHandle: true, required: true });
+    if (!phoneCheck.valid) {
+      setShowPhoneValidation(true);
+      setError(phoneCheck.error || 'Enter a valid customer mobile number.');
+      return;
+    }
+
     setError(null);
     setResult(null);
     setRunning(true);
     try {
       const res = await api.testWebhook(selectedDeviceId, {
-        sender_phone: senderPhone.trim(),
+        sender_phone: phoneCheck.e164,
         message_text: messageText.trim(),
       });
       setResult(res);
@@ -99,6 +122,9 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
   async function handleCopyCurl() {
     const dev = devices.find((d) => d.id === selectedDeviceId);
     const gowaId = dev?.gowa_device_id || 'your-channel-id';
+    const phoneCheck =
+      senderValidation ||
+      validatePhoneInput(senderPhone, dialCountry.countryCode, { allowHandle: true, required: true });
     const cmd = [
       `curl -X POST "${window.location.origin}/api/internal/n8n/authorize-and-reply" \\`,
       `  -H "Content-Type: application/json" \\`,
@@ -106,7 +132,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
       `  -H "x-idempotency-key: msg-$(date +%s)" \\`,
       `  -d '${JSON.stringify({
         gowa_device_id: gowaId,
-        sender_phone: senderPhone.trim() || '+14155550133',
+        sender_phone: phoneCheck.e164 || dialCountry.sampleE164,
         message_text: messageText.trim() || 'pricing',
       })}'`,
     ].join('\n');
@@ -156,8 +182,8 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
           ))}
         </div>
 
-        <form onSubmit={handleTestWebhook} className="mt-4 grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
-          <div className="md:col-span-4">
+        <form onSubmit={handleTestWebhook} noValidate className="mt-4 grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+          <div className="md:col-span-3">
             <label htmlFor="sim-device" className="block text-xs font-medium text-slate-700">
               {t('auto_target_channel')}
             </label>
@@ -180,16 +206,19 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
             </select>
           </div>
 
-          <div className="md:col-span-3">
-            <label htmlFor="sim-phone" className="block text-xs font-medium text-slate-700">
-              {t('auto_sender')}
-            </label>
-            <input
+          <div className="md:col-span-4">
+            <PhoneNumberField
               id="sim-phone"
-              type="text"
+              label={t('auto_sender')}
+              allowHandle
+              required
               value={senderPhone}
-              onChange={(e) => setSenderPhone(e.target.value)}
-              className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+              forceShowValidation={showPhoneValidation}
+              onChange={(raw, val) => {
+                setSenderEditedByUser(true);
+                setSenderPhone(raw);
+                setSenderValidation(val);
+              }}
             />
           </div>
 
@@ -207,7 +236,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
             />
           </div>
 
-          <div className="md:col-span-2">
+          <div className="md:col-span-2 md:pt-5">
             <button
               type="submit"
               disabled={running || devices.length === 0}
@@ -230,7 +259,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
             <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex flex-wrap items-center gap-2.5">
                 <span className="font-semibold text-slate-900">
-                  Status: {result.allowed ? 'Ready to Reply' : 'Paused'}
+                  {result.allowed ? 'Ready to Reply' : 'Paused'}
                 </span>
                 <span aria-hidden="true" className="text-slate-300">·</span>
                 <span className="text-slate-600">
@@ -242,58 +271,34 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
                 </span>
               </div>
 
-              {result.affective_analysis?.qualityAssurance && (
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800">
-                  <ShieldCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
-                  <span>
-                    Quality Score {result.affective_analysis.qualityAssurance.score}/100 ·{' '}
-                    {result.affective_analysis.qualityAssurance.summaryLabel}
-                  </span>
+              {result.affective_analysis?.entities?.orderId && (
+                <span className="text-xs font-semibold text-emerald-700">
+                  Order #{result.affective_analysis.entities.orderId}
                 </span>
               )}
             </div>
 
-            {result.affective_analysis && (
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs">
-                <div>
-                  <div className="text-slate-400">Customer Language</div>
-                  <div className="font-semibold text-slate-900">
-                    {result.affective_analysis.detectedLanguageLabel}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-400">Customer Mood</div>
-                  <div className="font-semibold text-slate-900">
-                    {getFriendlyEmotionLabel(result.affective_analysis.emotion)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-400">Reply Approach</div>
-                  <div className="font-semibold text-slate-900">
-                    {getFriendlyStrategyLabel(result.affective_analysis.strategy)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-400">How It Matched</div>
-                  <div className="font-semibold text-slate-900">
-                    {getFriendlyMatcherLabel(
-                      result.affective_analysis.matchAlgorithm,
-                      result.affective_analysis.matchConfidence
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {result.affective_analysis?.entities?.orderId && (
-              <div className="text-xs font-medium text-emerald-800">
-                Order detected automatically: #{result.affective_analysis.entities.orderId}
-              </div>
-            )}
-
             <p className="text-sm text-slate-800 bg-white border border-slate-200 rounded-lg p-3.5 whitespace-pre-wrap leading-relaxed">
               {result.reply_text}
             </p>
+
+            {result.affective_analysis && (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                <span>
+                  <strong className="text-slate-800">{result.affective_analysis.detectedLanguageLabel}</strong> ·{' '}
+                  {getFriendlyEmotionLabel(result.affective_analysis.emotion)}
+                </span>
+                <span aria-hidden="true" className="text-slate-300">·</span>
+                <span>{getFriendlyStrategyLabel(result.affective_analysis.strategy)}</span>
+                <span aria-hidden="true" className="text-slate-300">·</span>
+                <span>
+                  {getFriendlyMatcherLabel(
+                    result.affective_analysis.matchAlgorithm,
+                    result.affective_analysis.matchConfidence
+                  )}
+                </span>
+              </div>
+            )}
 
             {result.payment_qr_url && (
               <div className="bg-white border border-slate-200 rounded-lg p-3 inline-flex items-center gap-3">
@@ -311,13 +316,13 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
 
             {result.interactive_options && result.interactive_options.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-slate-500 mr-1">Quick-reply buttons:</span>
+                <span className="text-[11px] text-slate-500 mr-1">Quick replies:</span>
                 {result.interactive_options.map((opt) => (
                   <button
                     key={opt.id}
                     type="button"
                     onClick={() => setMessageText(opt.payload)}
-                    className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 cursor-pointer"
+                    className="rounded-lg border border-emerald-200 bg-white px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 whitespace-nowrap cursor-pointer"
                   >
                     {opt.label}
                   </button>

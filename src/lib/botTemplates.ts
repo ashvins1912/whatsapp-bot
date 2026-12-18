@@ -155,6 +155,7 @@ export function simulateBotDryRun(
       responseLanguage,
       interactiveButtonsEnabled,
       regionalCurrency: options.regionalCurrency,
+      systemPrompt,
     });
     return {
       wouldSend: true,
@@ -181,8 +182,11 @@ export function simulateBotDryRun(
       businessMode,
       targetLang: baseAffect.targetLanguage,
       inferredIntent: intelligent.inferredIntent,
+      allIntents: intelligent.allIntents,
       entities: intelligent.entities,
       systemPrompt,
+      welcomeMessage,
+      keywordRules: rules,
     });
     const adapted = composeAffectiveScenarioReply({
       incomingText: trimmed,
@@ -192,6 +196,7 @@ export function simulateBotDryRun(
       responseLanguage,
       interactiveButtonsEnabled,
       regionalCurrency: options.regionalCurrency,
+      systemPrompt,
     });
     return {
       wouldSend: true,
@@ -212,6 +217,7 @@ export function simulateBotDryRun(
       responseLanguage,
       interactiveButtonsEnabled,
       regionalCurrency: options.regionalCurrency,
+      systemPrompt,
     });
     return {
       wouldSend: true,
@@ -236,6 +242,8 @@ export function simulateBotDryRun(
         businessMode,
         strategy: baseAffect.strategy,
         targetLang: baseAffect.targetLanguage,
+        inferredIntent: intelligent.inferredIntent,
+        rules,
       })
     : [];
 
@@ -244,7 +252,10 @@ export function simulateBotDryRun(
     businessMode,
     targetLang: baseAffect.targetLanguage,
     inferredIntent: intelligent.inferredIntent,
+    allIntents: intelligent.allIntents,
     entities: intelligent.entities,
+    systemPrompt,
+    keywordRules: rules,
   });
   const qa = auditAndPolishResponse({
     draftReply: friendlySuggestion,

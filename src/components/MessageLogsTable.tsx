@@ -34,8 +34,8 @@ export function MessageLogsTable({ logs, loading, onRefresh, error, updatedAt }:
 
   return (
     <section aria-label={t('logs_title')} className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-      <div className="px-6 py-5 border-b border-slate-200 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-        <div>
+      <div className="px-6 py-5 border-b border-slate-200 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
+        <div className="min-w-0">
           <h2 className="font-display text-lg font-semibold text-slate-900">
             {t('logs_title')}
           </h2>
@@ -44,8 +44,8 @@ export function MessageLogsTable({ logs, loading, onRefresh, error, updatedAt }:
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+        <div className="flex flex-wrap lg:flex-nowrap items-center gap-2.5 shrink-0">
+          <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg shrink-0">
             {(
               [
                 { key: 'ALL', label: t('logs_all') },
@@ -57,7 +57,7 @@ export function MessageLogsTable({ logs, loading, onRefresh, error, updatedAt }:
                 key={tab.key}
                 type="button"
                 onClick={() => setFilter(tab.key)}
-                className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                className={`px-3 py-1 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
                   filter === tab.key
                     ? 'bg-white text-slate-900 border border-slate-200'
                     : 'text-slate-600 hover:text-slate-900'
@@ -76,14 +76,14 @@ export function MessageLogsTable({ logs, loading, onRefresh, error, updatedAt }:
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t('logs_search_placeholder')}
-              className="pl-9 pr-3 py-1.5 text-sm rounded-lg border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none w-52"
+              className="pl-9 pr-3 py-1.5 text-sm rounded-lg border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none w-44 sm:w-48"
             />
           </div>
 
           <button type="button" onClick={()=>void onRefresh()} disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer">
             <RefreshCw className={`h-3.5 w-3.5 ${loading?'animate-spin':''}`} aria-hidden="true" />
-            {t('logs_refresh')}
+            <span>{t('logs_refresh')}</span>
           </button>
           <button
             type="button"

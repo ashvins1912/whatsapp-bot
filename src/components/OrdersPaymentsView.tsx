@@ -20,6 +20,10 @@ import {
 } from 'lucide-react';
 import { ApiError, api, type WhatsAppDevice } from '../lib/api';
 import { CHANNEL_META } from '../lib/channelMeta';
+import { CURRENCY_CATALOG, formatCurrencyAmount } from '../lib/geoCurrency';
+import { useLocale } from '../lib/LocaleContext';
+import { validatePhoneInput, type PhoneValidationResult } from '../lib/phoneNumber';
+import { PhoneNumberField } from './PhoneNumberField';
 import {
   FOLLOWUP_TRIGGER_META,
   FOLLOWUP_TRIGGER_ORDER,
@@ -85,6 +89,7 @@ async function readImageFileAsSafeDataUrl(file: File): Promise<string> {
 }
 
 export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymentsViewProps) {
+  const { currency, dialCountry, language } = useLocale();
   const [innerTab, setInnerTab] = useState<InnerTab>('requests');
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
@@ -109,6 +114,8 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
   const [formTrigger, setFormTrigger] = useState<FollowupTriggerType>('PAYMENT_REQUEST');
   const [formCustomerName, setFormCustomerName] = useState('');
   const [formCustomerContact, setFormCustomerContact] = useState('');
+  const [formContactValidation, setFormContactValidation] = useState<PhoneValidationResult | null>(null);
+  const [showContactValidation, setShowContactValidation] = useState(false);
   const [formOrderId, setFormOrderId] = useState('');
   const [formProduct, setFormProduct] = useState('');
   const [formAmount, setFormAmount] = useState('');
@@ -116,6 +123,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
   const [formCustomNote, setFormCustomNote] = useState('');
   const [formCustomQr, setFormCustomQr] = useState('');
   const [formModes, setFormModes] = useState<PaymentModeKey[]>([]);
+  const [showRequestExtras, setShowRequestExtras] = useState(false);
 
   // Optional store connection helper
   const [showStoreConnect, setShowStoreConnect] = useState(false);
@@ -247,8 +255,19 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
       setNotice({ kind: 'error', text: 'Please connect and select a messaging channel first.' });
       return;
     }
-    if (!formCustomerContact.trim()) {
-      setNotice({ kind: 'error', text: 'Please enter the customer phone number or chat handle.' });
+    const contactValidation =
+      formContactValidation ||
+      validatePhoneInput(formCustomerContact, dialCountry.countryCode, {
+        allowHandle: true,
+        required: true,
+      });
+
+    if (!contactValidation.valid) {
+      setShowContactValidation(true);
+      setNotice({
+        kind: 'error',
+        text: contactValidation.error || 'Please enter a valid customer mobile number or chat handle.',
+      });
       return;
     }
 
@@ -259,7 +278,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
         device_id: formDeviceId,
         trigger_type: formTrigger,
         customer_name: formCustomerName.trim() || 'Customer',
-        customer_contact: formCustomerContact.trim(),
+        customer_contact: contactValidation.e164,
         order_id: formOrderId.trim() || `ORD-${Math.floor(1000 + Math.random() * 9000)}`,
         product_name: formProduct.trim() || 'Order Item',
         amount_display: formAmount.trim(),
@@ -272,6 +291,8 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
       setTasks((prev) => [res.task, ...prev]);
       setFormCustomerName('');
       setFormCustomerContact('');
+      setFormContactValidation(null);
+      setShowContactValidation(false);
       setFormOrderId('');
       setFormProduct('');
       setFormAmount('');
@@ -371,10 +392,10 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
           event: 'order_delivered',
           order_id: `ORD-${Math.floor(2000 + Math.random() * 8000)}`,
           customer_name: 'Sample Store Buyer',
-          customer_phone: '+14155550192',
+          customer_phone: dialCountry.sampleE164,
           product_name: 'Artisan Coffee Beans (500g)',
-          total_price: '36.00',
-          currency: paymentProfile.default_currency || 'USD',
+          total_price: String(Math.round(36 * (CURRENCY_CATALOG[currency]?.fxRateFromUsd || 1))),
+          currency,
         }),
       });
       if (!resp.ok) {
@@ -459,10 +480,10 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
             role="tab"
             aria-selected={innerTab === 'requests'}
             onClick={() => setInnerTab('requests')}
-            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition-colors cursor-pointer ${
+            className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-sm font-semibold whitespace-nowrap cursor-pointer ${
               innerTab === 'requests'
-                ? 'bg-slate-900 text-white'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                ? 'border-slate-900 bg-slate-900 text-white'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
             }`}
           >
             <ShoppingBag className="h-4 w-4" aria-hidden="true" />
@@ -474,14 +495,14 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
             role="tab"
             aria-selected={innerTab === 'payment_modes'}
             onClick={() => setInnerTab('payment_modes')}
-            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition-colors cursor-pointer ${
+            className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-sm font-semibold whitespace-nowrap cursor-pointer ${
               innerTab === 'payment_modes'
-                ? 'bg-slate-900 text-white'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                ? 'border-slate-900 bg-slate-900 text-white'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
             }`}
           >
             <QrCode className="h-4 w-4" aria-hidden="true" />
-            <span>Customer Payment Modes ({activePaymentModes.length})</span>
+            <span>Payment Modes ({activePaymentModes.length})</span>
           </button>
 
           <button
@@ -489,14 +510,14 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
             role="tab"
             aria-selected={innerTab === 'automation_rules'}
             onClick={() => setInnerTab('automation_rules')}
-            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition-colors cursor-pointer ${
+            className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-sm font-semibold whitespace-nowrap cursor-pointer ${
               innerTab === 'automation_rules'
-                ? 'bg-slate-900 text-white'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                ? 'border-slate-900 bg-slate-900 text-white'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
             }`}
           >
             <Sparkles className="h-4 w-4" aria-hidden="true" />
-            <span>Automatic Order Flows ({enabledRulesCount}/5)</span>
+            <span>Auto Flows ({enabledRulesCount}/5)</span>
           </button>
         </div>
       </section>
@@ -522,18 +543,18 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
             <section className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
               <div>
                 <h3 className="font-display text-base font-semibold text-slate-900">
-                  Assign Follow-Up or Payment Request to Bot
+                  Send Order Check-In or Payment Request
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Send a delivery check-in, review request, reorder reminder, or collect payment with your saved or uploaded QR code.
+                  Region default {dialCountry.flag} +{dialCountry.dialCode} and {currency} applied automatically.
                 </p>
               </div>
 
-              <div className="space-y-3">
+              <div className="space-y-3.5">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label htmlFor="req-trigger" className="block text-xs font-medium text-slate-700">
-                      What should the bot send?
+                      Message Type
                     </label>
                     <select
                       id="req-trigger"
@@ -551,7 +572,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
 
                   <div>
                     <label htmlFor="req-channel" className="block text-xs font-medium text-slate-700">
-                      Messaging Channel
+                      Channel
                     </label>
                     <select
                       id="req-channel"
@@ -572,7 +593,20 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <PhoneNumberField
+                  id="req-contact"
+                  label="Customer WhatsApp or Chat Handle"
+                  allowHandle
+                  required
+                  value={formCustomerContact}
+                  forceShowValidation={showContactValidation}
+                  onChange={(raw, val) => {
+                    setFormCustomerContact(raw);
+                    setFormContactValidation(val);
+                  }}
+                />
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label htmlFor="req-name" className="block text-xs font-medium text-slate-700">
                       Customer Name
@@ -582,42 +616,13 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                       type="text"
                       value={formCustomerName}
                       onChange={(e) => setFormCustomerName(e.target.value)}
-                      placeholder="e.g. Priya Sharma"
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="req-contact" className="block text-xs font-medium text-slate-700">
-                      Phone Number or Chat Handle
-                    </label>
-                    <input
-                      id="req-contact"
-                      type="text"
-                      value={formCustomerContact}
-                      onChange={(e) => setFormCustomerContact(e.target.value)}
-                      placeholder="+14155550199"
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label htmlFor="req-order" className="block text-xs font-medium text-slate-700">
-                      Order Number
-                    </label>
-                    <input
-                      id="req-order"
-                      type="text"
-                      value={formOrderId}
-                      onChange={(e) => setFormOrderId(e.target.value)}
-                      placeholder="ORD-1055"
+                      placeholder="Priya Sharma"
                       className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
                   <div>
                     <label htmlFor="req-product" className="block text-xs font-medium text-slate-700">
-                      Product Name
+                      Item / Service
                     </label>
                     <input
                       id="req-product"
@@ -630,122 +635,159 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                   </div>
                   <div>
                     <label htmlFor="req-amount" className="block text-xs font-medium text-slate-700">
-                      Amount (Optional)
+                      Amount
                     </label>
                     <input
                       id="req-amount"
                       type="text"
                       value={formAmount}
                       onChange={(e) => setFormAmount(e.target.value)}
-                      placeholder="$59.00"
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      placeholder={formatCurrencyAmount(
+                        Math.round(49 * (CURRENCY_CATALOG[currency]?.fxRateFromUsd || 1)),
+                        currency,
+                        language
+                      )}
+                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
                 </div>
 
-                {/* Flexible Payment Attachment Section */}
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-slate-800">
-                      Payment Modes to Share with Customer
+                {/* Progressive Disclosure for Optional Overrides */}
+                <div className="border border-slate-200 rounded-lg overflow-hidden">
+                  <button
+                    type="button"
+                    aria-expanded={showRequestExtras}
+                    onClick={() => setShowRequestExtras((prev) => !prev)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 flex items-center justify-between gap-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-100/70 cursor-pointer"
+                  >
+                    <span>
+                      Customize Order #, Payment Modes or QR (Optional)
+                      {formModes.length > 0 || formCustomLink || formCustomQr || formCustomNote || formOrderId
+                        ? ' · Customized'
+                        : ''}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setInnerTab('payment_modes')}
-                      className="text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
-                    >
-                      Edit Defaults
-                    </button>
-                  </div>
+                    {showRequestExtras ? (
+                      <ChevronUp className="h-4 w-4 text-slate-500 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4 text-slate-500 shrink-0" aria-hidden="true" />
+                    )}
+                  </button>
 
-                  {activePaymentModes.length === 0 ? (
-                    <p className="text-xs text-slate-600">
-                      No store payment modes enabled yet — add one-time payment details below or enable saved modes in the Payment Modes tab.
-                    </p>
-                  ) : (
-                    <div className="flex flex-wrap gap-1.5">
-                      {activePaymentModes.map((mode) => {
-                        const checked = formModes.includes(mode);
-                        return (
-                          <button
-                            key={mode}
-                            type="button"
-                            onClick={() => toggleFormPaymentMode(mode)}
-                            className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                              checked
-                                ? 'border-emerald-600 bg-emerald-600 text-white'
-                                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
-                            }`}
-                          >
-                            {checked ? '✓ ' : ''}
-                            {PAYMENT_MODE_LABELS[mode]}
-                          </button>
-                        );
-                      })}
-                      <span className="w-full text-[11px] text-slate-500">
-                        Leave unselected to include all enabled store payment options automatically.
-                      </span>
-                    </div>
-                  )}
+                  {showRequestExtras && (
+                    <div className="p-3.5 border-t border-slate-200 bg-white space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label htmlFor="req-order" className="block text-[11px] font-medium text-slate-700">
+                            Custom Order # (Auto-generated if blank)
+                          </label>
+                          <input
+                            id="req-order"
+                            type="text"
+                            value={formOrderId}
+                            onChange={(e) => setFormOrderId(e.target.value)}
+                            placeholder="ORD-1055"
+                            className="mt-1 block w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="req-custom-link" className="block text-[11px] font-medium text-slate-700">
+                            One-Time Payment Link
+                          </label>
+                          <input
+                            id="req-custom-link"
+                            type="url"
+                            value={formCustomLink}
+                            onChange={(e) => setFormCustomLink(e.target.value)}
+                            placeholder="https://pay.yourstore.com/inv-1055"
+                            className="mt-1 block w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                          />
+                        </div>
+                      </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <div>
-                      <label htmlFor="req-custom-link" className="block text-[11px] font-medium text-slate-700">
-                        One-Time Payment Link (Optional)
-                      </label>
-                      <input
-                        id="req-custom-link"
-                        type="url"
-                        value={formCustomLink}
-                        onChange={(e) => setFormCustomLink(e.target.value)}
-                        placeholder="https://pay.yourstore.com/inv-1055"
-                        className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label htmlFor="req-custom-note" className="block text-[11px] font-medium text-slate-700">
-                        Payment Note for Customer (Optional)
-                      </label>
-                      <input
-                        id="req-custom-note"
-                        type="text"
-                        value={formCustomNote}
-                        onChange={(e) => setFormCustomNote(e.target.value)}
-                        placeholder="Reply with payment screenshot"
-                        className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  {/* Upload a one-time QR image for this request */}
-                  <div className="flex flex-wrap items-center gap-3">
-                    <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">
-                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>{formCustomQr ? 'Change Order QR Image' : 'Upload Order QR Code'}</span>
-                      <input
-                        type="file"
-                        accept="image/png,image/jpeg,image/webp"
-                        onChange={handleTaskQrUpload}
-                        className="sr-only"
-                      />
-                    </label>
-                    {formCustomQr && (
-                      <div className="inline-flex items-center gap-2">
-                        <img
-                          src={formCustomQr}
-                          alt="Uploaded custom payment QR"
-                          className="h-10 w-10 rounded border border-slate-300 object-contain bg-white"
+                      <div>
+                        <label htmlFor="req-custom-note" className="block text-[11px] font-medium text-slate-700">
+                          Note for Customer
+                        </label>
+                        <input
+                          id="req-custom-note"
+                          type="text"
+                          value={formCustomNote}
+                          onChange={(e) => setFormCustomNote(e.target.value)}
+                          placeholder="Reply with payment screenshot"
+                          className="mt-1 block w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
                         />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <span className="text-[11px] font-semibold text-slate-700">
+                          Payment Modes
+                        </span>
                         <button
                           type="button"
-                          onClick={() => setFormCustomQr('')}
-                          className="text-xs font-medium text-red-700 hover:underline cursor-pointer"
+                          onClick={() => setInnerTab('payment_modes')}
+                          className="text-[11px] font-semibold text-emerald-700 hover:underline whitespace-nowrap cursor-pointer"
                         >
-                          Remove QR
+                          Edit Defaults
                         </button>
                       </div>
-                    )}
-                  </div>
+
+                      {activePaymentModes.length === 0 ? (
+                        <p className="text-xs text-slate-500">
+                          No saved payment modes enabled yet.
+                        </p>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {activePaymentModes.map((mode) => {
+                            const checked = formModes.includes(mode);
+                            return (
+                              <button
+                                key={mode}
+                                type="button"
+                                onClick={() => toggleFormPaymentMode(mode)}
+                                className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                                  checked
+                                    ? 'border-emerald-600 bg-emerald-600 text-white'
+                                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                                }`}
+                              >
+                                {checked ? '✓ ' : ''}
+                                {PAYMENT_MODE_LABELS[mode]}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-3 pt-1">
+                        <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer">
+                          <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{formCustomQr ? 'Change Order QR Image' : 'Upload Order QR Code'}</span>
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            onChange={handleTaskQrUpload}
+                            className="sr-only"
+                          />
+                        </label>
+                        {formCustomQr && (
+                          <div className="inline-flex items-center gap-2">
+                            <img
+                              src={formCustomQr}
+                              alt="Uploaded custom payment QR"
+                              className="h-10 w-10 rounded border border-slate-300 object-contain bg-white"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setFormCustomQr('')}
+                              className="text-xs font-medium text-red-700 hover:underline cursor-pointer"
+                            >
+                              Remove QR
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap gap-2 pt-1">
@@ -753,7 +795,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     type="button"
                     disabled={creatingTask || devices.length === 0}
                     onClick={() => void handleCreateFollowup(true)}
-                    className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                    className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     <Send className="h-4 w-4" aria-hidden="true" />
                     <span>{creatingTask ? 'Sending...' : 'Assign & Send Now'}</span>
@@ -762,7 +804,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     type="button"
                     disabled={creatingTask || devices.length === 0}
                     onClick={() => void handleCreateFollowup(false)}
-                    className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                    className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     <span>Save for Later</span>
                   </button>
@@ -837,7 +879,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                             <button
                               type="button"
                               onClick={() => setPreviewTask(task)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
                             >
                               <Eye className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>Preview</span>
@@ -847,7 +889,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                               type="button"
                               disabled={busyTaskId === task.id}
                               onClick={() => void handleSendTaskNow(task.id)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                             >
                               <Send className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>{task.status === 'SCHEDULED' ? 'Send Now' : 'Send Reminder'}</span>
@@ -863,7 +905,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                                     task.trigger_type === 'PAYMENT_REQUEST' ? 'PAID' : 'COMPLETED'
                                   )
                                 }
-                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50 cursor-pointer"
+                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                               >
                                 <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                                 <span>
@@ -1015,13 +1057,13 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
               </div>
 
               {/* 1. Payment QR Code Upload */}
-              <div className="rounded-xl border border-slate-200 p-4 space-y-3">
+              <div className="pt-4 border-t border-slate-200 space-y-3">
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <QrCode className="h-4 w-4 text-emerald-600" aria-hidden="true" />
-                    <span className="text-sm font-semibold text-slate-900">Upload Payment QR Code</span>
+                    <span className="text-sm font-semibold text-slate-900">Payment QR Code</span>
                   </div>
-                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 whitespace-nowrap cursor-pointer">
                     <input
                       type="checkbox"
                       checked={paymentProfile.qr_enabled}
@@ -1048,7 +1090,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                   </div>
                   <div className="flex-1 space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer">
+                      <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer">
                         <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>{paymentProfile.qr_image_data_url ? 'Replace QR Image' : 'Upload QR Image (PNG / JPG)'}</span>
                         <input
@@ -1083,10 +1125,10 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
               </div>
 
               {/* 2. Online Payment Link */}
-              <div className="rounded-xl border border-slate-200 p-4 space-y-3">
+              <div className="pt-4 border-t border-slate-200 space-y-3">
                 <div className="flex items-center justify-between gap-3">
-                  <span className="text-sm font-semibold text-slate-900">Online Payment Link (Stripe, Razorpay, PayPal, etc.)</span>
-                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                  <span className="text-sm font-semibold text-slate-900">Online Payment Link (Stripe, Razorpay, PayPal)</span>
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 whitespace-nowrap cursor-pointer">
                     <input
                       type="checkbox"
                       checked={paymentProfile.payment_link_enabled}
@@ -1133,10 +1175,10 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
               </div>
 
               {/* 3. UPI ID */}
-              <div className="rounded-xl border border-slate-200 p-4 space-y-3">
+              <div className="pt-4 border-t border-slate-200 space-y-3">
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-sm font-semibold text-slate-900">UPI / Instant Wallet ID</span>
-                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 whitespace-nowrap cursor-pointer">
                     <input
                       type="checkbox"
                       checked={paymentProfile.upi_enabled}
@@ -1181,10 +1223,10 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
               </div>
 
               {/* 4. Bank Transfer Details */}
-              <div className="rounded-xl border border-slate-200 p-4 space-y-3">
+              <div className="pt-4 border-t border-slate-200 space-y-3">
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-sm font-semibold text-slate-900">Bank Transfer Details</span>
-                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 whitespace-nowrap cursor-pointer">
                     <input
                       type="checkbox"
                       checked={paymentProfile.bank_enabled}
@@ -1206,7 +1248,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                       type="text"
                       value={paymentProfile.bank_name}
                       onChange={(e) => setPaymentProfile((p) => ({ ...p, bank_name: e.target.value }))}
-                      placeholder="e.g. Chase / HDFC Bank"
+                      placeholder="e.g. HDFC / Chase"
                       className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
@@ -1259,10 +1301,10 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
               </div>
 
               {/* 5. Pay on Delivery */}
-              <div className="rounded-xl border border-slate-200 p-4 space-y-2">
+              <div className="pt-4 border-t border-slate-200 space-y-2">
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-sm font-semibold text-slate-900">Cash / Pay on Delivery</span>
-                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 whitespace-nowrap cursor-pointer">
                     <input
                       type="checkbox"
                       checked={paymentProfile.cod_enabled}
