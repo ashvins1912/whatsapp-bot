@@ -11,6 +11,7 @@ import {
   parseOwnerCommand,
   parseOwnerCommandChain,
   parseOwnerConfirmationDecision,
+  shouldConfirmOwnerCommandBatch,
 } from './ownerCommands';
 
 const OWNER = '919812345678';
@@ -126,14 +127,17 @@ test('multi-message chaining supports newlines, semicolons, shared headers, and 
   );
 });
 
-test('confirmation decision parser recognizes YES, YES <amount>, and CANCEL/NO', () => {
+test('confirmation decision parser recognizes YES, Confirm / Send, YES <amount>, and REJECT/CANCEL/NO', () => {
   assert.deepEqual(parseOwnerConfirmationDecision('YES'), { decision: 'CONFIRM' });
   assert.deepEqual(parseOwnerConfirmationDecision('confirm'), { decision: 'CONFIRM' });
+  assert.deepEqual(parseOwnerConfirmationDecision('Confirm / Send'), { decision: 'CONFIRM' });
   assert.deepEqual(parseOwnerConfirmationDecision('yes 500'), {
     decision: 'CONFIRM',
     amountOverride: '500',
   });
   assert.deepEqual(parseOwnerConfirmationDecision('cancel'), { decision: 'CANCEL' });
+  assert.deepEqual(parseOwnerConfirmationDecision('reject'), { decision: 'CANCEL' });
+  assert.deepEqual(parseOwnerConfirmationDecision('rejected'), { decision: 'CANCEL' });
   assert.deepEqual(parseOwnerConfirmationDecision('not required'), { decision: 'CANCEL' });
   assert.equal(parseOwnerConfirmationDecision('hello customer'), null);
 
@@ -143,7 +147,10 @@ test('confirmation decision parser recognizes YES, YES <amount>, and CANCEL/NO',
   );
   assert.match(prompt, /\+919674222014/);
   assert.match(prompt, /₹100/);
-  assert.match(prompt, /YES/);
+  assert.match(prompt, /Message body:/i);
+  assert.match(prompt, /payment options/i);
+  assert.match(prompt, /Confirm \/ Send/);
+  assert.match(prompt, /Reject/);
 });
 
 test('self-chat command without a phone reports MISSING_PHONE', () => {
@@ -183,4 +190,28 @@ test('JID helpers, due amount extraction, and currency formatting', () => {
   assert.equal(formatAmountWithCurrency('500', 'INR'), '₹500');
   assert.equal(formatAmountWithCurrency('₹500', 'USD'), '₹500');
   assert.equal(formatAmountWithCurrency('', 'USD'), '');
+});
+
+test('shouldConfirmOwnerCommandBatch confirms payment due self-messages by default unless disabled', () => {
+  const payDue = cmd('9674222014 payment due amount of 100');
+  assert.equal(shouldConfirmOwnerCommandBatch([payDue], 'smart'), true);
+  assert.equal(shouldConfirmOwnerCommandBatch([payDue], 'always'), true);
+  assert.equal(shouldConfirmOwnerCommandBatch([payDue], 'never'), false);
+
+  const barePhone = cmd('+91 9674222014');
+  assert.equal(shouldConfirmOwnerCommandBatch([barePhone], 'smart'), true);
+
+  const reminder = cmd('remind +15550000002');
+  assert.equal(shouldConfirmOwnerCommandBatch([reminder], 'smart'), false);
+  assert.equal(shouldConfirmOwnerCommandBatch([reminder], 'always'), true);
+
+  const chainWithNoConfirm = parseOwnerCommandChain('9674222014 payment due amount of 100 no confirm', self);
+  assert.equal(chainWithNoConfirm.kind, 'chain');
+  if (chainWithNoConfirm.kind === 'chain') {
+    assert.equal(chainWithNoConfirm.confirm_override, 'never');
+    assert.equal(
+      shouldConfirmOwnerCommandBatch(chainWithNoConfirm.commands, chainWithNoConfirm.confirm_override),
+      false
+    );
+  }
 });

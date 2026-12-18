@@ -13,6 +13,7 @@ import {
   normalizeGowaBaseUrl,
   requestGowaPairingCode,
   resolveGowaAssetUrl,
+  sendGowaPresentedReply,
   type GowaClientContext,
 } from './gowaClient';
 
@@ -324,4 +325,55 @@ test('a new code is issued only after the prior reuse guard expires', async (t) 
   now+=96_001;
   assert.equal((await requestGowaPairingCode(ctx,'slot','919876543210')).pair_code,'ABCD-5678');
   assert.equal(requests,2);
+});
+
+test('sendGowaPresentedReply downgrades cleanly to plain text on 404/400 interactive error without masking 503', async () => {
+  const calls: string[] = [];
+  const ctxFallback: GowaClientContext = {
+    baseUrl: 'https://gowa.example',
+    fetchImpl: async (input) => {
+      const path = new URL(String(input)).pathname;
+      calls.push(path);
+      if (path === '/send/interactive') {
+        return jsonResponse({ code: 'NOT_FOUND', message: 'interactive unsupported' }, 404);
+      }
+      return jsonResponse({ code: 'SUCCESS', results: { message_id: 'fallback-text-1' } });
+    },
+  };
+  const res = await sendGowaPresentedReply(
+    ctxFallback,
+    'dev-1',
+    '919674222014',
+    {
+      body: 'Payment prompt',
+      buttons: [{ name: 'quick_reply', params: { display_text: 'Confirm & Send', id: 'rw1_' + 'a'.repeat(24) } }],
+    },
+    'idem-fallback-1'
+  );
+  assert.equal((res as { results: { message_id: string } }).results.message_id, 'fallback-text-1');
+  assert.deepEqual(calls, ['/send/interactive', '/send/message']);
+
+  // Ambiguous 503 from /send/interactive must never fall back to /send/message
+  const calls503: string[] = [];
+  const ctx503: GowaClientContext = {
+    baseUrl: 'https://gowa.example',
+    fetchImpl: async (input) => {
+      calls503.push(new URL(String(input)).pathname);
+      return jsonResponse({ message: 'upstream error' }, 503);
+    },
+  };
+  await assert.rejects(
+    sendGowaPresentedReply(
+      ctx503,
+      'dev-1',
+      '919674222014',
+      {
+        body: 'Payment prompt',
+        buttons: [{ name: 'quick_reply', params: { display_text: 'Confirm & Send', id: 'rw1_' + 'b'.repeat(24) } }],
+      },
+      'idem-503'
+    ),
+    { status: 503 }
+  );
+  assert.deepEqual(calls503, ['/send/interactive']);
 });

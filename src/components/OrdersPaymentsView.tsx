@@ -22,7 +22,7 @@ import { ApiError, api, type WhatsAppDevice } from '../lib/api';
 import { CHANNEL_META } from '../lib/channelMeta';
 import { CURRENCY_CATALOG, formatCurrencyAmount } from '../lib/geoCurrency';
 import { useLocale } from '../lib/LocaleContext';
-import { validatePhoneInput, type PhoneValidationResult } from '../lib/phoneNumber';
+import { DIAL_COUNTRY_OPTIONS, validatePhoneInput, type PhoneValidationResult } from '../lib/phoneNumber';
 import { PhoneNumberField } from './PhoneNumberField';
 import {
   FOLLOWUP_TRIGGER_META,
@@ -46,6 +46,7 @@ import {
   OWNER_COMMAND_LABELS,
   formatAmountWithCurrency,
   parseOwnerCommandChain,
+  shouldConfirmOwnerCommandBatch,
 } from '../lib/ownerCommands';
 
 interface OrdersPaymentsViewProps {
@@ -133,10 +134,12 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
   const [formCustomQr, setFormCustomQr] = useState('');
   const [formModes, setFormModes] = useState<PaymentModeKey[]>([]);
   const [showRequestExtras, setShowRequestExtras] = useState(false);
+  const [confirmInSelfFirst, setConfirmInSelfFirst] = useState(false);
 
   // Self-Message / Chained batch composer state
   const [composerMode, setComposerMode] = useState<ComposerMode>('single');
   const [selfChainText, setSelfChainText] = useState('');
+  const [selfDialOverride, setSelfDialOverride] = useState('');
   const [runningSelfChain, setRunningSelfChain] = useState(false);
   const [pendingAmountOverride, setPendingAmountOverride] = useState('');
   const [processingBatchAction, setProcessingBatchAction] = useState<'CONFIRM' | 'CANCEL' | null>(null);
@@ -155,6 +158,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
         api.listFollowupTasks(),
       ]);
       setPaymentProfile(payRes.profile);
+      setConfirmInSelfFirst(payRes.profile.owner_confirm_mode === 'always');
       setRules(rulesRes.rules);
       setTasks(tasksRes.tasks);
     } catch (err) {
@@ -184,8 +188,14 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
   const pendingNeedsAmount = pendingConfirmTasks.some((t) => !t.amount_display);
 
   const selectedChannel = devices.find((d) => d.id === formDeviceId) || devices[0];
+  const linkedPhoneDigits = selectedChannel?.phone_number?.replace(/\D/g, '') || '';
+  const activeLocalDialCode =
+    selfDialOverride ||
+    (linkedPhoneDigits.length > 10
+      ? linkedPhoneDigits.slice(0, linkedPhoneDigits.length - 10)
+      : dialCountry.dialCode);
   const syntheticOwnerDigits =
-    selectedChannel?.phone_number?.replace(/^\+/, '') || `${dialCountry.dialCode}0000000000`;
+    (!selfDialOverride && linkedPhoneDigits) || `${activeLocalDialCode}0000000000`;
   const parsedSelfChain = parseOwnerCommandChain(selfChainText, {
     chat: 'self',
     ownerDigits: syntheticOwnerDigits,
@@ -193,10 +203,10 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
   const confirmMode = paymentProfile.owner_confirm_mode || 'smart';
   const selfChainNeedsConfirm =
     parsedSelfChain.kind === 'chain' &&
-    ((parsedSelfChain.confirm_override || confirmMode) === 'always' ||
-      ((parsedSelfChain.confirm_override || confirmMode) === 'smart' &&
-        (parsedSelfChain.commands.length > 1 ||
-          parsedSelfChain.commands.some((c) => c.inferred_action))));
+    shouldConfirmOwnerCommandBatch(
+      parsedSelfChain.commands,
+      parsedSelfChain.confirm_override || confirmMode
+    );
 
   async function handleQrProfileUpload(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -320,6 +330,8 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
         custom_payment_link: formCustomLink.trim(),
         selected_payment_modes: formModes,
         send_now: sendNow,
+        confirm_in_self_chat: sendNow ? confirmInSelfFirst : false,
+        skip_self_confirm: sendNow ? !confirmInSelfFirst : false,
       });
       setTasks((prev) => [res.task, ...prev]);
       setFormCustomerName('');
@@ -335,12 +347,21 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
       setFormModes([]);
       if (sendNow) {
         await onRefreshDashboard();
-        setNotice({
-          kind: 'success',
-          text: res.dispatched
-            ? 'Message and payment options sent to your customer!'
-            : 'Follow-up prepared and logged by your bot (connect a live phone/Telegram channel to deliver outside preview).',
-        });
+        if (res.confirmation_required) {
+          setNotice({
+            kind: 'success',
+            text: res.self_prompt_dispatched
+              ? 'Confirmation with message body dropped to your WhatsApp self number. Tap Confirm / Send or Reject there (or on the right).'
+              : 'Request queued for confirmation. Review and click Confirm / Send or Reject on the right.',
+          });
+        } else {
+          setNotice({
+            kind: 'success',
+            text: res.dispatched
+              ? 'Message and payment options sent to your customer!'
+              : 'Follow-up prepared and logged by your bot (connect a live phone/Telegram channel to deliver outside preview).',
+          });
+        }
       } else {
         setNotice({ kind: 'success', text: 'Order follow-up saved and ready to send anytime.' });
       }
@@ -361,12 +382,22 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
       const res = await api.sendFollowupTask(taskId);
       setTasks((prev) => prev.map((t) => (t.id === taskId ? res.task : t)));
       await onRefreshDashboard();
-      setNotice({
-        kind: 'success',
-        text: res.dispatched
-          ? 'Follow-up sent to customer right now!'
-          : 'Follow-up prepared with your enabled payment modes and recorded in message history.',
-      });
+      setNotice(
+        res.dispatched
+          ? {
+              kind: 'success',
+              text: 'Follow-up sent to customer right now!',
+            }
+          : res.task?.status === 'SENT'
+            ? {
+                kind: 'success',
+                text: 'Follow-up prepared with your enabled payment modes and recorded in message history.',
+              }
+            : {
+                kind: 'error',
+                text: 'Request confirmed, but WhatsApp gateway could not deliver right now. Check Connect & Test and retry with Send Now.',
+              }
+      );
     } catch (err) {
       setNotice({
         kind: 'error',
@@ -443,7 +474,8 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
       const res = await api.runSelfCommand({
         device_id: formDeviceId,
         raw_message: selfChainText.trim(),
-        default_dial_digits: dialCountry.dialCode,
+        default_dial_digits: activeLocalDialCode,
+        prefer_dial_digits: Boolean(selfDialOverride),
         confirm_mode_override: confirmOverride,
       });
 
@@ -461,19 +493,31 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
         await onRefreshDashboard();
         setNotice({
           kind: 'success',
-          text: `Queued ${res.tasks.length} ${res.tasks.length === 1 ? 'request' : 'requests'} for confirmation. Review and click Confirm All & Send, or reply YES on WhatsApp.`,
+          text: res.self_prompt_dispatched
+            ? `Confirmation with message body dropped to your WhatsApp self number for ${res.tasks.length} ${res.tasks.length === 1 ? 'request' : 'requests'}. Tap Confirm / Send or Reject there (or on the right).`
+            : `Queued ${res.tasks.length} ${res.tasks.length === 1 ? 'request' : 'requests'} for confirmation. Review and click Confirm All & Send or Reject on the right.`,
         });
       } else if (res.kind === 'sent' && res.tasks) {
         setTasks((prev) => [...res.tasks!, ...prev]);
         setSelfChainText('');
         await onRefreshDashboard();
-        setNotice({
-          kind: 'success',
-          text:
-            (res.dispatched_count || 0) > 0
-              ? `Sent ${res.sent_count} customer ${res.sent_count === 1 ? 'message' : 'messages'} directly!`
-              : `Prepared ${res.sent_count} destination ${res.sent_count === 1 ? 'message' : 'messages'} with your payment options.`,
-        });
+        const allSentOffline = res.tasks.every((t) => t.status === 'SENT');
+        setNotice(
+          (res.dispatched_count || 0) > 0
+            ? {
+                kind: 'success',
+                text: `Sent ${res.sent_count} customer ${res.sent_count === 1 ? 'message' : 'messages'} directly!`,
+              }
+            : allSentOffline
+              ? {
+                  kind: 'success',
+                  text: `Prepared ${res.sent_count} destination ${res.sent_count === 1 ? 'message' : 'messages'} in preview mode (connect WhatsApp in Devices to deliver live).`,
+                }
+              : {
+                  kind: 'error',
+                  text: `Saved ${res.sent_count} ${res.sent_count === 1 ? 'request' : 'requests'} as Ready to Send, but WhatsApp gateway was unreachable.`,
+                }
+        );
       }
     } catch (err) {
       setNotice({
@@ -500,16 +544,26 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
       if (action === 'CANCEL') {
         setNotice({
           kind: 'success',
-          text: `Cancelled ${res.cancelled_count || 0} pending requests. Nothing was sent.`,
+          text: `Rejected ${res.cancelled_count || 0} pending requests. Nothing was sent.`,
         });
       } else {
-        setNotice({
-          kind: 'success',
-          text:
-            (res.dispatched_count || 0) > 0
-              ? `Confirmed and sent to ${res.sent_count || 0} destination numbers!`
-              : `Confirmed ${res.sent_count || 0} requests and recorded outbound previews.`,
-        });
+        const allMarkedSent = (res.tasks || []).length > 0 && res.tasks!.every((t) => t.status === 'SENT');
+        setNotice(
+          (res.dispatched_count || 0) > 0
+            ? {
+                kind: 'success',
+                text: `Confirmed and sent to ${res.dispatched_count} destination numbers!`,
+              }
+            : allMarkedSent
+              ? {
+                  kind: 'success',
+                  text: `Confirmed ${res.sent_count || 0} requests in preview mode.`,
+                }
+              : {
+                  kind: 'error',
+                  text: `Confirmed ${res.sent_count || 0} request(s), but WhatsApp gateway could not deliver right now. Moved to Ready to Send to retry with Send Now.`,
+                }
+        );
       }
     } catch (err) {
       setNotice({
@@ -732,26 +786,47 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
 
               {composerMode === 'self_chain' ? (
                 <div className="space-y-3.5">
-                  <div>
-                    <label htmlFor="self-chain-channel" className="block text-xs font-medium text-slate-700">
-                      Channel
-                    </label>
-                    <select
-                      id="self-chain-channel"
-                      value={formDeviceId}
-                      onChange={(e) => setFormDeviceId(e.target.value)}
-                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
-                    >
-                      {devices.length === 0 ? (
-                        <option value="">No channel connected</option>
-                      ) : (
-                        devices.map((d) => (
-                          <option key={d.id} value={d.id}>
-                            {CHANNEL_META[d.channel_type || 'WHATSAPP_GOWA'].shortLabel} · {d.gowa_device_id}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="self-chain-channel" className="block text-xs font-medium text-slate-700">
+                        Channel
+                      </label>
+                      <select
+                        id="self-chain-channel"
+                        value={formDeviceId}
+                        onChange={(e) => setFormDeviceId(e.target.value)}
+                        className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      >
+                        {devices.length === 0 ? (
+                          <option value="">No channel connected</option>
+                        ) : (
+                          devices.map((d) => (
+                            <option key={d.id} value={d.id}>
+                              {CHANNEL_META[d.channel_type || 'WHATSAPP_GOWA'].shortLabel} · {d.gowa_device_id}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="self-chain-dial" className="block text-xs font-medium text-slate-700">
+                        Default Code (10-digit numbers)
+                      </label>
+                      <select
+                        id="self-chain-dial"
+                        value={activeLocalDialCode}
+                        onChange={(e) => setSelfDialOverride(e.target.value)}
+                        className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      >
+                        {DIAL_COUNTRY_OPTIONS.filter(
+                          (c, idx, arr) => arr.findIndex((x) => x.dialCode === c.dialCode) === idx
+                        ).map((c) => (
+                          <option key={c.countryCode} value={c.dialCode}>
+                            {c.flag} +{c.dialCode} ({c.countryName})
                           </option>
-                        ))
-                      )}
-                    </select>
+                        ))}
+                      </select>
+                    </div>
                   </div>
 
                   <div>
@@ -810,12 +885,12 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                           {
                             mode: 'smart' as OwnerConfirmMode,
                             label: 'Smart Confirm',
-                            hint: 'Chains & bare numbers',
+                            hint: 'Payments & chains',
                           },
                           {
                             mode: 'always' as OwnerConfirmMode,
                             label: 'Always Confirm',
-                            hint: 'Ask YES / CANCEL',
+                            hint: 'Confirm / Send or Reject',
                           },
                           {
                             mode: 'never' as OwnerConfirmMode,
@@ -863,7 +938,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                               }`}
                             >
                               {selfChainNeedsConfirm
-                                ? 'Needs YES / CANCEL confirm'
+                                ? 'Sends self-number Confirm / Send & Reject prompt'
                                 : 'Sends directly to customer'}
                             </span>
                           </div>
@@ -889,6 +964,28 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                               </li>
                             ))}
                           </ul>
+                          {parsedSelfChain.commands.length > 0 && (() => {
+                            const firstCmd = parsedSelfChain.commands[0];
+                            const trigger = firstCmd.action === 'HELP' ? 'PAYMENT_REQUEST' : firstCmd.action;
+                            const rule = rules.find((r) => r.trigger_type === trigger);
+                            const previewBody = renderFollowupTemplate({
+                              template:
+                                rule?.message_template || FOLLOWUP_TRIGGER_META[trigger].defaultTemplate,
+                              customerName: 'Customer',
+                              orderId: firstCmd.order_id || 'ORD-NEW',
+                              productName: firstCmd.note || 'Payment Reminder',
+                              amountDisplay: formatAmountWithCurrency(firstCmd.amount_display, currency),
+                              paymentInstructions: formatPaymentInstructionsText(paymentProfile, {
+                                omitLinksInText: true,
+                              }),
+                            });
+                            return (
+                              <div className="rounded-md border border-slate-200 bg-white px-2.5 py-2 text-[11px] text-slate-700">
+                                <span className="font-semibold text-slate-900">Message body preview: </span>
+                                <span className="whitespace-pre-line">{previewBody}</span>
+                              </div>
+                            );
+                          })()}
                           {parsedSelfChain.errors.length > 0 && (
                             <p className="text-[11px] text-amber-800">
                               {parsedSelfChain.errors.length} line(s) missing a valid 10-digit mobile number.
@@ -1182,6 +1279,16 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                   )}
                 </div>
 
+                <label className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={confirmInSelfFirst}
+                    onChange={(e) => setConfirmInSelfFirst(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
+                  />
+                  <span>Drop message body to my self number first to confirm (Confirm / Send or Reject)</span>
+                </label>
+
                 <div className="flex flex-wrap gap-2 pt-1">
                   <button
                     type="button"
@@ -1190,7 +1297,13 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     <Send className="h-4 w-4" aria-hidden="true" />
-                    <span>{creatingTask ? 'Sending...' : 'Assign & Send Now'}</span>
+                    <span>
+                      {creatingTask
+                        ? 'Sending...'
+                        : confirmInSelfFirst
+                          ? 'Drop to Self for Confirm'
+                          : 'Assign & Send Now'}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -1244,7 +1357,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                       >
                         <span>
-                          {processingBatchAction === 'CANCEL' ? 'Cancelling...' : 'Cancel Pending'}
+                          {processingBatchAction === 'CANCEL' ? 'Rejecting...' : 'Reject Pending'}
                         </span>
                       </button>
                     </div>
@@ -1336,7 +1449,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                               <Send className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>
                                 {task.status === 'PENDING_CONFIRMATION'
-                                  ? 'Confirm & Send'
+                                  ? 'Confirm / Send'
                                   : task.status === 'SCHEDULED'
                                     ? 'Send Now'
                                     : 'Send Reminder'}
@@ -1350,7 +1463,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                                 onClick={() => void handleMarkStatus(task.id, 'CANCELLED')}
                                 className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                               >
-                                <span>Cancel</span>
+                                <span>Reject</span>
                               </button>
                             ) : (
                               task.status !== 'PAID' &&
@@ -1533,7 +1646,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     }
                     className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                   >
-                    <option value="smart">Smart (ask YES/CANCEL for chains &amp; bare numbers)</option>
+                    <option value="smart">Smart (ask YES/CANCEL for payments, chains &amp; bare numbers)</option>
                     <option value="always">Always ask confirmation in self-chat before sending</option>
                     <option value="never">Not required — send directly to customer number</option>
                   </select>

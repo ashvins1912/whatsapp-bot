@@ -673,11 +673,16 @@ export const api = {
     custom_payment_link?: string;
     selected_payment_modes?: PaymentModeKey[];
     send_now?: boolean;
+    confirm_in_self_chat?: boolean;
+    skip_self_confirm?: boolean;
   }) {
     return request<{
       task: CustomerFollowupTask;
       rendered_message?: string;
       dispatched?: boolean;
+      confirmation_required?: boolean;
+      self_prompt_dispatched?: boolean;
+      confirmation_prompt?: string;
       qr_included?: boolean;
       remaining_quota?: number;
     }>('/api/followups/tasks', {
@@ -722,6 +727,7 @@ export const api = {
     device_id: string;
     raw_message: string;
     default_dial_digits?: string;
+    prefer_dial_digits?: boolean;
     confirm_mode_override?: 'always' | 'smart' | 'never';
   }) {
     return request<{

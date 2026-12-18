@@ -38,6 +38,7 @@ import {
   buildOwnerBatchConfirmationPrompt,
   formatAmountWithCurrency,
   parseOwnerCommandChain,
+  shouldConfirmOwnerCommandBatch,
 } from '../../src/lib/ownerCommands';
 import {
   operationSelectionId,
@@ -46,6 +47,125 @@ import {
   type QuickReplyButton,
 } from '../services/replyPresentation';
 import { GOWA_BASE_URL, INTERNAL_N8N_SECRET, type AuthedRequest, getGowaContext, authMiddleware } from '../runtime';
+
+export function formatGowaPhoneTarget(contact: string): string {
+  const trimmed = String(contact || '').trim();
+  if (/@(?:lid|s\.whatsapp\.net|g\.us)$/i.test(trimmed)) {
+    return trimmed.replace(/:\d+(?=@s\.whatsapp\.net$)/i, '');
+  }
+  const digits = trimmed.replace(/\D/g, '');
+  return digits || trimmed;
+}
+
+export function renderFollowupCustomerBody(params: {
+  profile: Awaited<ReturnType<typeof getPaymentProfile>>;
+  rules: Awaited<ReturnType<typeof listFollowupRules>>;
+  trigger_type: CustomerFollowupTask['trigger_type'];
+  customer_name: string;
+  order_id: string;
+  product_name: string;
+  amount_display: string;
+  selected_payment_modes?: PaymentModeKey[];
+  custom_payment_link?: string;
+  custom_qr_data_url?: string;
+  custom_payment_note?: string;
+}): {
+  rendered: string;
+  shouldIncludePayment: boolean;
+  effectiveQr: string;
+} {
+  const matchingRule = params.rules.find((r) => r.trigger_type === params.trigger_type);
+  const selectedModes = params.selected_payment_modes || [];
+  const shouldIncludePayment =
+    params.trigger_type === 'PAYMENT_REQUEST' ||
+    Boolean(matchingRule?.include_payment_modes) ||
+    selectedModes.length > 0 ||
+    Boolean(params.custom_payment_link) ||
+    Boolean(params.custom_qr_data_url);
+
+  const paymentInstructions = shouldIncludePayment
+    ? formatPaymentInstructionsText(params.profile, {
+        custom_payment_link: params.custom_payment_link || undefined,
+        custom_qr_data_url: params.custom_qr_data_url || undefined,
+        custom_payment_note: params.custom_payment_note || undefined,
+        selected_payment_modes: selectedModes.length > 0 ? selectedModes : undefined,
+        omitLinksInText: true,
+      })
+    : '';
+
+  const renderedRaw = renderFollowupTemplate({
+    template: matchingRule?.message_template || 'Hi {customer}, update for order #{order_id} ({product}).',
+    customerName: params.customer_name,
+    orderId: params.order_id,
+    productName: params.product_name,
+    amountDisplay: params.amount_display,
+    paymentInstructions,
+  });
+
+  const effectiveQr =
+    params.custom_qr_data_url || (params.profile.qr_enabled ? params.profile.qr_image_data_url : '');
+
+  return {
+    rendered: stripLinksFromMessageText(renderedRaw),
+    shouldIncludePayment,
+    effectiveQr,
+  };
+}
+
+export async function sendOwnerSelfConfirmationPrompt(params: {
+  device: NonNullable<Awaited<ReturnType<typeof findUserDevice>>>;
+  interactiveButtonsEnabled?: boolean;
+  promptText: string;
+  idempotencyKey: string;
+}): Promise<boolean> {
+  const ownerPhone = params.device.phone_number?.replace(/\D/g, '') || '';
+  if (
+    params.device.channel_type !== 'WHATSAPP_GOWA' ||
+    params.device.connection_status !== 'CONNECTED' ||
+    !ownerPhone ||
+    !GOWA_BASE_URL
+  ) {
+    return false;
+  }
+
+  const scope = {
+    device: params.device.gowa_device_id,
+    sender: ownerPhone,
+    key: INTERNAL_N8N_SECRET,
+  };
+  const interactive = params.interactiveButtonsEnabled !== false;
+  const buttons: QuickReplyButton[] = interactive
+    ? [
+        {
+          name: 'quick_reply',
+          params: {
+            display_text: 'Confirm / Send',
+            id: operationSelectionId(scope, { kind: 'owner_confirm' }),
+          },
+        },
+        {
+          name: 'quick_reply',
+          params: {
+            display_text: 'Reject',
+            id: operationSelectionId(scope, { kind: 'owner_cancel' }),
+          },
+        },
+      ]
+    : [];
+
+  try {
+    await sendGowaPresentedReply(
+      getGowaContext(),
+      params.device.gowa_device_id,
+      ownerPhone,
+      { body: stripLinksFromMessageText(params.promptText), buttons },
+      params.idempotencyKey
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export async function dispatchFollowupTaskMessage(params: {
     userId: string;
@@ -70,34 +190,19 @@ export async function dispatchFollowupTaskMessage(params: {
       findUserDevice(task.device_id, params.userId),
     ]);
 
-    const matchingRule = rules.find((r) => r.trigger_type === task.trigger_type);
-    const shouldIncludePayment =
-      task.trigger_type === 'PAYMENT_REQUEST' ||
-      Boolean(matchingRule?.include_payment_modes) ||
-      task.selected_payment_modes.length > 0 ||
-      Boolean(task.custom_payment_link) ||
-      Boolean(task.custom_qr_data_url);
-
-    const paymentInstructions = shouldIncludePayment
-      ? formatPaymentInstructionsText(profile, {
-          custom_payment_link: task.custom_payment_link || undefined,
-          custom_qr_data_url: task.custom_qr_data_url || undefined,
-          custom_payment_note: task.custom_payment_note || undefined,
-          selected_payment_modes:
-            task.selected_payment_modes.length > 0 ? task.selected_payment_modes : undefined,
-          omitLinksInText: true,
-        })
-      : '';
-
-    const renderedRaw = renderFollowupTemplate({
-      template: matchingRule?.message_template || 'Hi {customer}, update for order #{order_id} ({product}).',
-      customerName: task.customer_name,
-      orderId: task.order_id,
-      productName: task.product_name,
-      amountDisplay: task.amount_display,
-      paymentInstructions,
+    const { rendered, shouldIncludePayment, effectiveQr } = renderFollowupCustomerBody({
+      profile,
+      rules,
+      trigger_type: task.trigger_type,
+      customer_name: task.customer_name,
+      order_id: task.order_id,
+      product_name: task.product_name,
+      amount_display: task.amount_display,
+      selected_payment_modes: task.selected_payment_modes,
+      custom_payment_link: task.custom_payment_link,
+      custom_qr_data_url: task.custom_qr_data_url,
+      custom_payment_note: task.custom_payment_note,
     });
-    const rendered = stripLinksFromMessageText(renderedRaw);
 
     const buildFollowupButtons = (
       gowaDeviceId: string,
@@ -105,7 +210,7 @@ export async function dispatchFollowupTaskMessage(params: {
     ): QuickReplyButton[] => {
       const scope = {
         device: gowaDeviceId,
-        sender: recipientPhone.replace(/^\+/, ''),
+        sender: formatGowaPhoneTarget(recipientPhone),
         key: INTERNAL_N8N_SECRET,
       };
       const out: QuickReplyButton[] = [];
@@ -168,7 +273,6 @@ export async function dispatchFollowupTaskMessage(params: {
       throw new Error('DEVICE_NOT_CONNECTED');
     }
 
-    const effectiveQr = task.custom_qr_data_url || (profile.qr_enabled ? profile.qr_image_data_url : '');
     if (!isConnected && params.allowOfflinePreview) {
       const updatedTask = await updateCustomerFollowupStatus(params.userId, task.id, {
         status: 'SENT',
@@ -198,13 +302,14 @@ export async function dispatchFollowupTaskMessage(params: {
       if (device.channel_type === 'WHATSAPP_GOWA' && GOWA_BASE_URL) {
         try {
           const interactiveEnabled = channelLookup?.secrets.interactive_buttons !== false;
+          const gowaTarget = formatGowaPhoneTarget(task.customer_contact);
           const buttons = interactiveEnabled
-            ? buildFollowupButtons(device.gowa_device_id, task.customer_contact)
+            ? buildFollowupButtons(device.gowa_device_id, gowaTarget)
             : [];
           await sendGowaPresentedReply(
             getGowaContext(),
             device.gowa_device_id,
-            task.customer_contact,
+            gowaTarget,
             { body: rendered, buttons },
             params.idempotencyKey || `followup:${task.id}`
           );
@@ -260,7 +365,12 @@ export async function dispatchFollowupTaskMessage(params: {
           status: 'SENT',
           last_message_sent: rendered,
         })
-      : task;
+      : params.allowOfflinePreview && task.status === 'PENDING_CONFIRMATION'
+        ? await updateCustomerFollowupStatus(params.userId, task.id, {
+            status: 'SCHEDULED',
+            last_message_sent: rendered,
+          })
+        : task;
 
     return {
       task: updatedTask,
@@ -389,6 +499,18 @@ export function registerCommerceRoutes(app: express.Express) {
         return res.status(404).json({ error: 'Messaging channel not found' });
       }
 
+      const [profile, rules, channelLookup] = await Promise.all([
+        getPaymentProfile(req.user!.id),
+        listFollowupRules(req.user!.id),
+        findChannelWithSecretsBySlug(dev.gowa_device_id),
+      ]);
+
+      const shouldAskSelfConfirm =
+        Boolean(body.confirm_in_self_chat) ||
+        (Boolean(body.send_now) &&
+          profile.owner_confirm_mode === 'always' &&
+          !body.skip_self_confirm);
+
       const task = await createCustomerFollowup(req.user!.id, {
         device_id: deviceId,
         trigger_type: triggerType,
@@ -401,8 +523,53 @@ export function registerCommerceRoutes(app: express.Express) {
         custom_payment_link: customLink,
         custom_qr_data_url: customQr,
         selected_payment_modes: validModes,
-        status: 'SCHEDULED',
+        status: shouldAskSelfConfirm ? 'PENDING_CONFIRMATION' : 'SCHEDULED',
       });
+
+      if (shouldAskSelfConfirm) {
+        const { rendered } = renderFollowupCustomerBody({
+          profile,
+          rules,
+          trigger_type: task.trigger_type,
+          customer_name: task.customer_name,
+          order_id: task.order_id,
+          product_name: task.product_name,
+          amount_display: task.amount_display,
+          selected_payment_modes: task.selected_payment_modes,
+          custom_payment_link: task.custom_payment_link,
+          custom_qr_data_url: task.custom_qr_data_url,
+          custom_payment_note: task.custom_payment_note,
+        });
+        const confirmCmd = {
+          action: task.trigger_type,
+          keyword: 'confirm',
+          explicit_keyword: true,
+          inferred_action: false,
+          target_phone: formatGowaPhoneTarget(task.customer_contact),
+          amount_display: task.amount_display,
+          order_id: task.order_id,
+          note: task.product_name,
+        };
+        const confirmationPrompt = buildOwnerBatchConfirmationPrompt(
+          [confirmCmd],
+          profile.default_currency,
+          { previewBodies: [rendered], orderIds: [task.order_id] }
+        );
+        const selfPromptDispatched = await sendOwnerSelfConfirmationPrompt({
+          device: dev,
+          interactiveButtonsEnabled: channelLookup?.secrets.interactive_buttons !== false,
+          promptText: confirmationPrompt,
+          idempotencyKey: `owner-self-task:${task.id}:${Date.now()}`,
+        });
+        return res.status(201).json({
+          task,
+          rendered_message: rendered,
+          dispatched: false,
+          confirmation_required: true,
+          self_prompt_dispatched: selfPromptDispatched,
+          confirmation_prompt: confirmationPrompt,
+        });
+      }
 
       if (body.send_now) {
         const sentRes = await dispatchFollowupTaskMessage({
@@ -475,9 +642,11 @@ export function registerCommerceRoutes(app: express.Express) {
         return res.status(404).json({ error: 'Selected channel was not found.' });
       }
 
+      const connectedOwnerDigits = dev.phone_number?.replace(/\D/g, '') || '';
       const ownerDigits =
-        dev.phone_number?.replace(/^\+/, '') ||
-        (defaultDialDigits ? `${defaultDialDigits}0000000000` : '');
+        (!body.prefer_dial_digits && connectedOwnerDigits) ||
+        (defaultDialDigits ? `${defaultDialDigits}0000000000` : '') ||
+        connectedOwnerDigits;
       const chain = parseOwnerCommandChain(rawMessage, {
         chat: 'self',
         ownerDigits,
@@ -499,81 +668,66 @@ export function registerCommerceRoutes(app: express.Express) {
         return res.json({ kind: 'help' });
       }
 
-      const profile = await getPaymentProfile(req.user!.id);
+      const [profile, rules, channelLookup] = await Promise.all([
+        getPaymentProfile(req.user!.id),
+        listFollowupRules(req.user!.id),
+        findChannelWithSecretsBySlug(dev.gowa_device_id),
+      ]);
       const effectiveMode =
         chain.confirm_override || confirmOverrideReq || profile.owner_confirm_mode || 'smart';
-      const needsConfirmation =
-        effectiveMode === 'always' ||
-        (effectiveMode === 'smart' &&
-          (chain.commands.length > 1 || chain.commands.some((c) => c.inferred_action)));
+      const needsConfirmation = shouldConfirmOwnerCommandBatch(chain.commands, effectiveMode);
+
+      const preparedItems = chain.commands.map((cmd) => {
+        const orderId = cmd.order_id || `ORD-${Math.floor(1000 + Math.random() * 9000)}`;
+        const triggerType: CustomerFollowupTask['trigger_type'] =
+          cmd.action === 'HELP' ? 'PAYMENT_REQUEST' : cmd.action;
+        const productName = cmd.note || 'Payment Reminder';
+        const amountDisplay = formatAmountWithCurrency(cmd.amount_display, profile.default_currency);
+        const { rendered } = renderFollowupCustomerBody({
+          profile,
+          rules,
+          trigger_type: triggerType,
+          customer_name: 'Customer',
+          order_id: orderId,
+          product_name: productName,
+          amount_display: amountDisplay,
+        });
+        return { cmd, orderId, triggerType, productName, amountDisplay, rendered };
+      });
 
       const confirmationPrompt = buildOwnerBatchConfirmationPrompt(
         chain.commands,
-        profile.default_currency
+        profile.default_currency,
+        {
+          previewBodies: preparedItems.map((p) => p.rendered),
+          orderIds: preparedItems.map((p) => p.orderId),
+        }
       );
 
       if (needsConfirmation) {
         const queuedTasks: CustomerFollowupTask[] = [];
-        for (const cmd of chain.commands) {
+        for (const item of preparedItems) {
           const created = await createCustomerFollowup(req.user!.id, {
             device_id: dev.id,
-            trigger_type: cmd.action === 'HELP' ? 'PAYMENT_REQUEST' : cmd.action,
+            trigger_type: item.triggerType,
             customer_name: 'Customer',
-            customer_contact: cmd.target_phone.startsWith('+')
-              ? cmd.target_phone
-              : `+${cmd.target_phone}`,
-            order_id: cmd.order_id || `ORD-${Math.floor(1000 + Math.random() * 9000)}`,
-            product_name: cmd.note || 'Payment Reminder',
-            amount_display: formatAmountWithCurrency(cmd.amount_display, profile.default_currency),
+            customer_contact: item.cmd.target_phone.startsWith('+')
+              ? item.cmd.target_phone
+              : `+${item.cmd.target_phone}`,
+            order_id: item.orderId,
+            product_name: item.productName,
+            amount_display: item.amountDisplay,
             status: 'PENDING_CONFIRMATION',
           });
           queuedTasks.push(created);
         }
 
-        let selfPromptDispatched = false;
-        const ownerPhone = dev.phone_number?.replace(/^\+/, '') || '';
-        if (
-          dev.channel_type === 'WHATSAPP_GOWA' &&
-          dev.connection_status === 'CONNECTED' &&
-          ownerPhone &&
-          GOWA_BASE_URL
-        ) {
-          try {
-            const scope = {
-              device: dev.gowa_device_id,
-              sender: ownerPhone,
-              key: INTERNAL_N8N_SECRET,
-            };
-            await sendGowaPresentedReply(
-              getGowaContext(),
-              dev.gowa_device_id,
-              ownerPhone,
-              {
-                body: stripLinksFromMessageText(confirmationPrompt),
-                buttons: [
-                  {
-                    name: 'quick_reply',
-                    params: {
-                      display_text: 'Confirm & Send',
-                      id: operationSelectionId(scope, { kind: 'owner_confirm' }),
-                    },
-                  },
-                  {
-                    name: 'quick_reply',
-                    params: {
-                      display_text: 'Cancel',
-                      id: operationSelectionId(scope, { kind: 'owner_cancel' }),
-                    },
-                  },
-                ],
-              },
-              `owner-self-cmd:${Date.now()}`
-            );
-            selfPromptDispatched = true;
-          } catch {
-            selfPromptDispatched = false;
-          }
-        }
+        const selfPromptDispatched = await sendOwnerSelfConfirmationPrompt({
+          device: dev,
+          interactiveButtonsEnabled: channelLookup?.secrets.interactive_buttons !== false,
+          promptText: confirmationPrompt,
+          idempotencyKey: `owner-self-cmd:${Date.now()}`,
+        });
 
         return res.status(201).json({
           kind: 'confirmation_required',
@@ -585,17 +739,17 @@ export function registerCommerceRoutes(app: express.Express) {
 
       const sentTasks: CustomerFollowupTask[] = [];
       let dispatchedCount = 0;
-      for (const cmd of chain.commands) {
+      for (const item of preparedItems) {
         const created = await createCustomerFollowup(req.user!.id, {
           device_id: dev.id,
-          trigger_type: cmd.action === 'HELP' ? 'PAYMENT_REQUEST' : cmd.action,
+          trigger_type: item.triggerType,
           customer_name: 'Customer',
-          customer_contact: cmd.target_phone.startsWith('+')
-            ? cmd.target_phone
-            : `+${cmd.target_phone}`,
-          order_id: cmd.order_id || `ORD-${Math.floor(1000 + Math.random() * 9000)}`,
-          product_name: cmd.note || 'Payment Reminder',
-          amount_display: formatAmountWithCurrency(cmd.amount_display, profile.default_currency),
+          customer_contact: item.cmd.target_phone.startsWith('+')
+            ? item.cmd.target_phone
+            : `+${item.cmd.target_phone}`,
+          order_id: item.orderId,
+          product_name: item.productName,
+          amount_display: item.amountDisplay,
           status: 'SCHEDULED',
         });
         const sentRes = await dispatchFollowupTaskMessage({

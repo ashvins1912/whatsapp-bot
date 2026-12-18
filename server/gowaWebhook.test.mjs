@@ -280,3 +280,44 @@ test('owner self-chat interactive button selections route to owner_command while
   };
   assert.equal(normalizeGowaWebhook(customerChatButton, true, true).kind, 'ignored');
 });
+
+test('multi-device companion JID suffixes (:0) on owner self-messages and button taps normalize and forward selection_id via n8n', () => {
+  const ownerDeviceJid = '919876543210:0@s.whatsapp.net';
+  const selfChatJid = '919876543210@s.whatsapp.net';
+  const textEvent = {
+    ...fixture,
+    device_jid: ownerDeviceJid,
+    payload: {
+      ...fixture.payload,
+      is_from_me: true,
+      from: ownerDeviceJid,
+      chat_id: selfChatJid,
+      body: '9674222014 payment due amount of 100',
+    },
+  };
+  const normalizedText = normalizeGowaWebhook(textEvent, true, true);
+  assert.equal(normalizedText.kind, 'owner');
+  assert.equal(normalizedText.body.message_text, '9674222014 payment due amount of 100');
+
+  const btnId = 'rw1_' + 'c'.repeat(24);
+  const buttonEvent = {
+    ...fixture,
+    device_jid: selfChatJid,
+    payload: {
+      ...fixture.payload,
+      is_from_me: true,
+      from: '919876543210:12@s.whatsapp.net',
+      chat_id: selfChatJid,
+      body: undefined,
+      interactive_reply: { kind: 'native_flow', response_json: JSON.stringify({ id: btnId }) },
+    },
+  };
+  const normalizedBtn = normalizeGowaWebhook(buttonEvent, true, true);
+  assert.equal(normalizedBtn.kind, 'owner');
+  assert.equal(normalizedBtn.body.selection_id, btnId);
+  const http = workflow.nodes[1].parameters;
+  assert.deepEqual(
+    JSON.parse(evaluate(http.jsonBody, { body: normalizedBtn.body, headers: {} })),
+    normalizedBtn.body
+  );
+});

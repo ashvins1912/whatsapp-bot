@@ -3513,8 +3513,13 @@ export async function recordOutboundFollowupResult(params:{userId:string; device
 
 /** Atomic pre-send claim. A claimed owner command is never automatically replayed. */
 export async function claimOwnerCommandKey(device:string,id:string):Promise<boolean> {
-  if(!pgPool)throw Error('Owner command delivery requires PostgreSQL');
   const key=crypto.createHash('sha256').update(JSON.stringify(['owner-command-v1',device,id])).digest('hex');
+  if(!pgPool) {
+    const info = sqliteDb!
+      .prepare("INSERT OR IGNORE INTO webhook_idempotency (idempotency_key, gowa_device_id, response_json, created_at) VALUES (?, ?, ?, ?)")
+      .run(key, device, JSON.stringify({owner_command_claimed:true}), new Date().toISOString());
+    return Number(info.changes) === 1;
+  }
   const result=await scopedQuery(pgPool,"INSERT INTO webhook_idempotency (idempotency_key,gowa_device_id,response_json) VALUES($1,$2,$3::jsonb) ON CONFLICT DO NOTHING RETURNING idempotency_key",[key,device,JSON.stringify({owner_command_claimed:true})]);
   return result.rowCount===1;
 }

@@ -31,10 +31,18 @@ export function normalizeGowaWebhook(event, allowAudioMetadata = false, allowOwn
   if (p.source === 'api' || event.source === 'api') return {kind:'ignored'};
   if (p.is_from_me) {
     // v10.5 API-originated outgoing callbacks carry source=api. Never execute them.
-    if (!allowOwnerCommands && !(allowSelfKeywords && p.chat_id===event.device_jid)) return {kind:'ignored'};
-    const phoneJid=/^[1-9]\d{6,14}@s\.whatsapp\.net$/;
-    if (!phoneJid.test(p.chat_id||'') || !phoneJid.test(p.from||'') ||
-        p.from !== event.device_jid || p.audio!==undefined) return {kind:'ignored'};
+    const phoneJidUser = (jid) => {
+      const m = /^([1-9]\d{6,14})(?::\d+)?@s\.whatsapp\.net$/i.exec(String(jid || '').trim());
+      return m ? m[1] : '';
+    };
+    const ownerUser = phoneJidUser(event.device_jid);
+    const fromUser = phoneJidUser(p.from);
+    const chatUser = phoneJidUser(p.chat_id);
+    const isSelfChat = Boolean(ownerUser && chatUser && ownerUser === chatUser);
+    if (!allowOwnerCommands && !(allowSelfKeywords && isSelfChat)) return {kind:'ignored'};
+    if (!chatUser || !fromUser || !ownerUser || fromUser !== ownerUser || p.audio !== undefined) {
+      return {kind:'ignored'};
+    }
 
     let ownerChoice = p.selection?.selected_id;
     if (p.selection === undefined && p.interactive_reply !== undefined) {
@@ -49,7 +57,7 @@ export function normalizeGowaWebhook(event, allowAudioMetadata = false, allowOwn
       return { kind: 'ignored' };
     }
     if (ownerChoice !== undefined) {
-      if (p.chat_id !== event.device_jid || typeof ownerChoice !== 'string' || !/^rw1_[A-Za-z0-9_-]{24}$/.test(ownerChoice)) {
+      if (!isSelfChat || typeof ownerChoice !== 'string' || !/^rw1_[A-Za-z0-9_-]{24}$/.test(ownerChoice)) {
         return { kind: 'ignored' };
       }
       if (typeof event.device_id!=='string'||!event.device_id.trim()||event.device_id.length>100||

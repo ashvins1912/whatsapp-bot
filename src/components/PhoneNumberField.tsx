@@ -50,6 +50,13 @@ export function PhoneNumberField({
   const [countryLockedByUser, setCountryLockedByUser] = useState(false);
   const [touched, setTouched] = useState(false);
 
+  // Clear blur-touched error immediately when a parent form resets the field to empty
+  useEffect(() => {
+    if (value === '' && !forceShowValidation) {
+      setTouched(false);
+    }
+  }, [value, forceShowValidation]);
+
   // Sync country dial code smoothly whenever the user changes region/currency unless explicitly overridden
   useEffect(() => {
     if (!countryLockedByUser) {

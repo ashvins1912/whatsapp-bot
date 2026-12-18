@@ -1,4 +1,8 @@
-import type { FollowupTriggerType } from './commerceFollowup';
+import {
+  FOLLOWUP_TRIGGER_META,
+  renderFollowupTemplate,
+  type FollowupTriggerType,
+} from './commerceFollowup';
 import { COUNTRY_DIAL_CATALOG, type CountryDialMeta } from './phoneNumber';
 
 /**
@@ -546,7 +550,7 @@ export function parseOwnerConfirmationDecision(
   if (!clean || clean.length > 60) return null;
 
   if (
-    /^(?:no|n|nope|cancel|stop|abort|skip|discard|nah|nahi|mat bhejo|not required|dont send|don't send)$/i.test(
+    /^(?:no|n|nope|cancel|cancelled|reject|rejected|decline|declined|deny|stop|abort|skip|discard|nah|nahi|mat bhejo|not required|dont send|don't send)$/i.test(
       clean
     )
   ) {
@@ -554,7 +558,7 @@ export function parseOwnerConfirmationDecision(
   }
 
   const confirmWithAmt =
-    /^(?:yes|y|yeah|yep|ok|okay|confirm|confirmed|send|send now|go|go ahead|ha|haan|ji|proceed|approve)\s+(?:amount\s*(?:of\s*)?)?((?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp)?\s*\d[\d,]*(?:\.\d{1,2})?)$/i.exec(
+    /^(?:yes|y|yeah|yep|ok|okay|confirm|confirmed|confirm\s*[\/&]\s*send|send|send now|go|go ahead|ha|haan|ji|proceed|approve)\s+(?:amount\s*(?:of\s*)?)?((?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp)?\s*\d[\d,]*(?:\.\d{1,2})?)$/i.exec(
       clean
     );
   if (confirmWithAmt) {
@@ -562,7 +566,7 @@ export function parseOwnerConfirmationDecision(
   }
 
   if (
-    /^(?:yes|y|yeah|yep|ok|okay|confirm|confirmed|send|send now|go|go ahead|ha|haan|ji|proceed|done|approve)$/i.test(
+    /^(?:yes|y|yeah|yep|ok|okay|confirm|confirmed|confirm\s*[\/&]\s*send|send|send now|go|go ahead|ha|haan|ji|proceed|done|approve)$/i.test(
       clean
     )
   ) {
@@ -574,31 +578,96 @@ export function parseOwnerConfirmationDecision(
 
 export function buildOwnerBatchConfirmationPrompt(
   commands: ParsedOwnerCommand[],
-  currencyCode = 'INR'
+  currencyCode = 'INR',
+  options?: {
+    previewBodies?: string[];
+    orderIds?: string[];
+  }
 ): string {
-  const lines = commands.map((c, idx) => {
-    const label = OWNER_COMMAND_LABELS[c.action === 'HELP' ? 'PAYMENT_REQUEST' : c.action];
+  const defaultBodyFor = (c: ParsedOwnerCommand, idx: number): string => {
+    const provided = options?.previewBodies?.[idx]?.trim();
+    if (provided) return provided;
+    const action = c.action === 'HELP' ? 'PAYMENT_REQUEST' : c.action;
+    const meta = FOLLOWUP_TRIGGER_META[action];
+    const orderId = options?.orderIds?.[idx] || c.order_id || 'ORD-NEW';
+    const amt = formatAmountWithCurrency(c.amount_display, currencyCode);
+    return renderFollowupTemplate({
+      template: meta.defaultTemplate,
+      customerName: 'Customer',
+      orderId,
+      productName: c.note || (action === 'PAYMENT_REQUEST' ? 'Payment Reminder' : 'Order Item'),
+      amountDisplay: amt,
+    });
+  };
+
+  const single = commands.length === 1;
+  if (single) {
+    const c = commands[0];
+    const action = c.action === 'HELP' ? 'PAYMENT_REQUEST' : c.action;
+    const label = OWNER_COMMAND_LABELS[action];
     const amt = c.amount_display
       ? ` · Due ${formatAmountWithCurrency(c.amount_display, currencyCode)}`
-      : c.action === 'PAYMENT_REQUEST'
+      : action === 'PAYMENT_REQUEST'
         ? ' · Amount not specified'
         : '';
-    const ord = c.order_id ? ` · #${c.order_id}` : '';
-    const note = c.note ? ` (${c.note})` : '';
-    return `${idx + 1}. +${c.target_phone} · ${label}${amt}${ord}${note}`;
+    const ord = options?.orderIds?.[0] || c.order_id;
+    const ordPart = ord ? ` · #${ord}` : '';
+    const bodyText = defaultBodyFor(c, 0);
+    const needsAmtHint = action === 'PAYMENT_REQUEST' && !c.amount_display;
+    const replyLine = needsAmtHint
+      ? 'Tap *Confirm / Send* (or reply *YES* / *YES 500*) to send, or tap *Reject* to discard.'
+      : 'Tap *Confirm / Send* (or reply *YES*) to send, or tap *Reject* to discard.';
+
+    return [
+      `📋 Confirm sending to +${c.target_phone}`,
+      `${label}${amt}${ordPart}`,
+      '',
+      '*Message body:*',
+      bodyText,
+      '',
+      replyLine,
+    ].join('\n');
+  }
+
+  const lines = commands.map((c, idx) => {
+    const action = c.action === 'HELP' ? 'PAYMENT_REQUEST' : c.action;
+    const label = OWNER_COMMAND_LABELS[action];
+    const amt = c.amount_display
+      ? ` · Due ${formatAmountWithCurrency(c.amount_display, currencyCode)}`
+      : action === 'PAYMENT_REQUEST'
+        ? ' · Amount not specified'
+        : '';
+    const ord = options?.orderIds?.[idx] || c.order_id;
+    const ordPart = ord ? ` · #${ord}` : '';
+    const rawBody = defaultBodyFor(c, idx).replace(/\s*\n+\s*/g, ' ').trim();
+    const maxPerBody = commands.length <= 3 ? 220 : 120;
+    const shortBody = rawBody.length > maxPerBody ? `${rawBody.slice(0, maxPerBody - 1)}…` : rawBody;
+    return `${idx + 1}. +${c.target_phone} · ${label}${amt}${ordPart}\n   Body: ${shortBody}`;
   });
 
   const needsAmtHint = commands.some((c) => c.action === 'PAYMENT_REQUEST' && !c.amount_display);
   const replyLine = needsAmtHint
-    ? 'Reply *YES* (or *YES 500* to set due amount) to send to destination, or *CANCEL* to discard.'
-    : 'Reply *YES* (or *CONFIRM*) to send to destination, or *CANCEL* to discard.';
+    ? 'Tap *Confirm / Send* (or reply *YES* / *YES 500*) to send, or tap *Reject* to discard.'
+    : 'Tap *Confirm / Send* (or reply *YES*) to send, or tap *Reject* to discard.';
 
   return [
-    `📋 Ready to send (${commands.length} ${commands.length === 1 ? 'customer' : 'customers'}):`,
+    `📋 Confirm sending to ${commands.length} customers:`,
     ...lines,
     '',
     replyLine,
   ].join('\n');
+}
+
+export function shouldConfirmOwnerCommandBatch(
+  commands: ParsedOwnerCommand[],
+  effectiveMode: OwnerConfirmPreference = 'smart'
+): boolean {
+  if (effectiveMode === 'never') return false;
+  if (effectiveMode === 'always') return true;
+  return (
+    commands.length > 1 ||
+    commands.some((c) => c.inferred_action || c.action === 'PAYMENT_REQUEST' || c.action === 'HELP')
+  );
 }
 
 /**

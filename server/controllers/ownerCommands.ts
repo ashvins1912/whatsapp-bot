@@ -5,12 +5,13 @@ import {
   createCustomerFollowup,
   findChannelWithSecretsBySlug,
   getPaymentProfile,
+  listFollowupRules,
   listPendingOwnerConfirmations,
   recordOutboundFollowupResult,
   reserveOutboundFollowupQuota,
   updatePendingOwnerConfirmationAmount,
 } from '../db';
-import { dispatchFollowupTaskMessage } from './commerce';
+import { dispatchFollowupTaskMessage, renderFollowupCustomerBody } from './commerce';
 import { deliveryKey } from '../gowaWebhook.mjs';
 import { sendGowaPresentedReply } from '../gowaClient';
 import {
@@ -40,9 +41,10 @@ import {
   ownerCommandHelpText,
   parseOwnerCommandChain,
   parseOwnerConfirmationDecision,
+  shouldConfirmOwnerCommandBatch,
 } from '../../src/lib/ownerCommands';
 
-const phoneJid = /^([1-9]\d{6,14})@s\.whatsapp\.net$/;
+const phoneJid = /^([1-9]\d{6,14})(?::\d+)?@s\.whatsapp\.net$/i;
 
 export function registerOwnerCommandRoutes(app: Express) {
   app.post('/api/internal/n8n/owner-command', internalSecretMiddleware, async (req, res) => {
@@ -92,7 +94,7 @@ export function registerOwnerCommandRoutes(app: Express) {
         !device ||
         device.channel_type !== 'WHATSAPP_GOWA' ||
         device.connection_status !== 'CONNECTED' ||
-        device.phone_number?.replace(/^\+/, '') !== owner
+        device.phone_number?.replace(/\D/g, '') !== owner
       ) {
         return outcome('UNVERIFIED_OWNER');
       }
@@ -182,7 +184,7 @@ export function registerOwnerCommandRoutes(app: Express) {
               if (decision.decision === 'CANCEL') {
                 const cancelled = await cancelPendingOwnerConfirmations(device.user_id, device.id);
                 await sendSelfMessage(
-                  `❌ Cancelled ${cancelled} pending customer ${cancelled === 1 ? 'request' : 'requests'}. Nothing was sent.`
+                  `❌ Rejected ${cancelled} pending customer ${cancelled === 1 ? 'request' : 'requests'}. Nothing was sent.`
                 );
                 return outcome('OWNER_BATCH_CANCELLED', true, false);
               }
@@ -207,7 +209,7 @@ export function registerOwnerCommandRoutes(app: Express) {
                   });
                   if (result.dispatched) {
                     sentCount += 1;
-                    sentLines.push(`• +${task.customer_contact}`);
+                    sentLines.push(`• +${task.customer_contact.replace(/^\+/, '')}`);
                   }
                 }
               } catch (error) {
@@ -303,42 +305,59 @@ export function registerOwnerCommandRoutes(app: Express) {
           return outcome('INVALID_CUSTOMER_TARGET', true);
         }
 
-        const profile = await getPaymentProfile(device.user_id);
+        const [profile, rules] = await Promise.all([
+          getPaymentProfile(device.user_id),
+          listFollowupRules(device.user_id),
+        ]);
         const effectiveConfirmMode = chain.confirm_override || profile.owner_confirm_mode || 'smart';
         const needsConfirmation =
-          chat === owner &&
-          (effectiveConfirmMode === 'always' ||
-            (effectiveConfirmMode === 'smart' &&
-              (validCommands.length > 1 || validCommands.some((c) => c.inferred_action))));
+          chat === owner && shouldConfirmOwnerCommandBatch(validCommands, effectiveConfirmMode);
 
         if (needsConfirmation) {
+          const previewBodies: string[] = [];
           for (const cmd of validCommands) {
+            const triggerType = cmd.action === 'HELP' ? 'PAYMENT_REQUEST' : cmd.action;
+            const amountDisplay = formatAmountWithCurrency(cmd.amount_display, profile.default_currency);
+            const { rendered } = renderFollowupCustomerBody({
+              profile,
+              rules,
+              trigger_type: triggerType,
+              customer_name: '',
+              order_id: cmd.order_id,
+              product_name: cmd.note,
+              amount_display: amountDisplay,
+            });
+            previewBodies.push(rendered);
             await createCustomerFollowup(device.user_id, {
               device_id: device.id,
-              trigger_type: cmd.action === 'HELP' ? 'PAYMENT_REQUEST' : cmd.action,
+              trigger_type: triggerType,
               customer_name: '',
               customer_contact: cmd.target_phone,
               order_id: cmd.order_id,
               product_name: cmd.note,
-              amount_display: formatAmountWithCurrency(cmd.amount_display, profile.default_currency),
+              amount_display: amountDisplay,
               status: 'PENDING_CONFIRMATION',
             });
           }
-          const promptText = buildOwnerBatchConfirmationPrompt(validCommands, profile.default_currency);
+          const promptText = buildOwnerBatchConfirmationPrompt(
+            validCommands,
+            profile.default_currency,
+            { previewBodies }
+          );
           const interactiveEnabled = found?.secrets.interactive_buttons !== false;
           const confirmButtons: QuickReplyButton[] = interactiveEnabled
             ? [
                 {
                   name: 'quick_reply',
                   params: {
-                    display_text: 'Confirm & Send',
+                    display_text: 'Confirm / Send',
                     id: operationSelectionId(ownerScope, { kind: 'owner_confirm' }),
                   },
                 },
                 {
                   name: 'quick_reply',
                   params: {
-                    display_text: 'Cancel',
+                    display_text: 'Reject',
                     id: operationSelectionId(ownerScope, { kind: 'owner_cancel' }),
                   },
                 },

@@ -40,7 +40,7 @@ services:
       - key: SELF_KEYWORD_REPLIES_ENABLED
         value: "true"
       - key: OWNER_COMMANDS_ENABLED
-        value: "false"
+        value: "true"
       - key: GOWA_BASE_URL
         sync: false
       - key: N8N_INBOUND_URL

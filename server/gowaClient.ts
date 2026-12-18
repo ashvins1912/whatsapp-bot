@@ -628,7 +628,7 @@ export async function sendGowaPresentedReply(ctx:GowaClientContext,device:string
   if(presentation.buttons.length){
     try {return await sendGowaMenu(ctx,device,phone,presentation,idempotencyKey);}
     catch(error){
-      if(!(error instanceof GowaHttpError && error.status===400 && error.code==='VALIDATION_ERROR'))throw error;
+      if(!(error instanceof GowaHttpError && (error.status===400 || error.status===404 || error.status===405 || error.status===501)))throw error;
     }
   }
   return sendGowaTextMessage(ctx,device,phone,presentation.body,idempotencyKey);
