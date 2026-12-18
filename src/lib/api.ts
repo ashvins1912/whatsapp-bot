@@ -86,6 +86,7 @@ export interface QrStatusResponse {
   qr_link: string | null;
   qr_duration: number;
   gowa_mode?: 'live' | 'sandbox';
+  qr_error?: string | null;
 }
 
 export interface MessageLogEntry {

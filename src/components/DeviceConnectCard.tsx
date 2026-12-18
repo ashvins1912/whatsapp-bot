@@ -224,6 +224,9 @@ export function DeviceConnectCard({
     if (!qrDevice || linkMethod !== 'qr') return;
     let cancelled = false;
     let pending = false;
+    let retryTimer: number | null = null;
+    let nullRetries = 0;
+
     async function loadQr(forceRefresh = false) {
       if (!qrDevice || pending || cancelled) return;
       pending = true;
@@ -235,10 +238,25 @@ export function DeviceConnectCard({
         setQrStatus(res.status);
         if (res.gowa_mode) setQrMode(res.gowa_mode);
         setQrSecondsLeft(Math.max(1, Number(res.qr_duration || 120)));
-        setQrModalError(null);
         if (res.status === 'CONNECTED') {
+          setQrModalError(null);
           await onRefresh();
           if (!cancelled) setQrDevice(null);
+          return;
+        }
+        if (res.qr_link) {
+          nullRetries = 0;
+          setQrModalError(null);
+        } else if (nullRetries < 2) {
+          nullRetries += 1;
+          setQrModalError(null);
+          retryTimer = window.setTimeout(() => {
+            if (!cancelled) void loadQr(false);
+          }, 2500);
+        } else {
+          setQrModalError(
+            res.qr_error || 'WhatsApp QR code is not ready yet. Click Refresh QR or use Link via Phone.'
+          );
         }
       } catch (err) {
         if (!cancelled) setQrModalError(err instanceof ApiError ? err.message : 'Failed to load QR code.');
@@ -254,6 +272,7 @@ export function DeviceConnectCard({
     }, 1000);
     return () => {
       cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
       window.clearInterval(qrRefreshInterval);
       window.clearInterval(countdownInterval);
     };
@@ -352,6 +371,10 @@ export function DeviceConnectCard({
         await onRefresh();
         setQrDevice(null);
         setQrImage(null);
+      } else if (!res.qr_link) {
+        setQrModalError(
+          res.qr_error || 'WhatsApp QR code is not ready yet. Click Refresh QR or try Link via Phone.'
+        );
       }
     } catch (err) {
       if (modalGeneration.current === generation) setQrModalError(err instanceof ApiError ? err.message : 'Failed to refresh QR code.');
@@ -1030,6 +1053,12 @@ export function DeviceConnectCard({
                     referrerPolicy="no-referrer"
                     className="h-52 w-52 rounded-lg border border-slate-200 bg-white p-2 object-contain"
                   />
+                ) : qrModalError && !refreshingQr ? (
+                  <div className="h-52 w-52 flex flex-col items-center justify-center rounded-lg border border-dashed border-slate-300 bg-white p-4 text-center text-slate-500">
+                    <QrCode className="h-7 w-7 text-slate-400" aria-hidden="true" />
+                    <span className="mt-2 text-xs font-medium text-slate-700">QR not received yet</span>
+                    <span className="mt-1 text-[11px] text-slate-500">Click Refresh QR below or switch to Link via Phone.</span>
+                  </div>
                 ) : (
                   <div className="h-52 w-52 flex flex-col items-center justify-center text-slate-500">
                     <RefreshCw className="h-6 w-6 animate-spin text-emerald-600" aria-hidden="true" />

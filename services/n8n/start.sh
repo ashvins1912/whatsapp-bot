@@ -11,6 +11,19 @@ case "$BACKEND_URL" in
   http://relaywa:3000) [ "${RELAYWA_ALLOW_PRIVATE_HTTP:-false}" = true ] || exit 1 ;;
   *) echo "BACKEND_URL must use HTTPS (or explicit local Compose relaywa)" >&2; exit 1 ;;
 esac
+# Disable the editor UI, public REST API, Swagger, templates, and telemetry in production.
+export N8N_DISABLE_UI=true
+export N8N_PUBLIC_API_DISABLED=true
+export N8N_PUBLIC_API_SWAGGERUI_DISABLED=true
+export N8N_TEMPLATES_ENABLED=false
+export N8N_PERSONALIZATION_ENABLED=false
+export N8N_DIAGNOSTICS_ENABLED=false
+export N8N_VERSION_NOTIFICATIONS_ENABLED=false
+export N8N_HIRING_BANNER_ENABLED=false
+export EXECUTIONS_DATA_SAVE_ON_SUCCESS=none
+export EXECUTIONS_DATA_SAVE_ON_ERROR=none
+export EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS=false
+
 # The repository owns this workflow ID; never unpublish or delete another workflow.
 workflow=/workflows/multi-tenant-gowa-n8n.json
 marker=/home/node/.n8n/.relaywa-workflow-sha256

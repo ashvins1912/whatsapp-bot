@@ -597,4 +597,72 @@ test('checkGowaDeviceStatus handles GOWA status variants, /app/devices fallback,
   assert.deepEqual(legacyAppRes, { status: 'CONNECTED', phone_number: '919674222014' });
 });
 
+test('fetchGowaQrOrStatus retries transient PNG 404s, supports CGNAT/qr_image_path, and surfaces non-secret qr_error diagnostics', async () => {
+  const pngHeaderBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 8, 9]);
+
+  // 1. Transient 404 on PNG asset followed by 200 PNG + CGNAT 100.64.x.x host rewrite + qr_image_path key
+  clearGowaQrCache();
+  let pngAttempts = 0;
+  let deviceHeaderSeen = '';
+  const ctxPngRetry: GowaClientContext = {
+    baseUrl: 'https://relaywa-gowa-tls:3443',
+    basicAuth: 'user:pass',
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/devices/support-b5265e/status')) {
+        return jsonResponse({ results: { is_connected: false, is_logged_in: false } });
+      }
+      if (url.endsWith('/devices/support-b5265e/login')) {
+        return jsonResponse({
+          code: 'SUCCESS',
+          results: {
+            qr_image_path: 'http://100.64.12.8:10000/statics/qrcode/scan-qr-support-b5265e.png',
+            qr_duration: 30,
+          },
+        });
+      }
+      if (url === 'https://relaywa-gowa-tls:3443/statics/qrcode/scan-qr-support-b5265e.png') {
+        pngAttempts += 1;
+        deviceHeaderSeen = new Headers(init?.headers).get('X-Device-Id') || '';
+        if (pngAttempts === 1) {
+          return new Response('not flushed yet', { status: 404 });
+        }
+        return new Response(pngHeaderBytes, {
+          status: 200,
+          headers: { 'Content-Type': 'image/png' },
+        });
+      }
+      return jsonResponse({ message: 'Not found' }, 404);
+    },
+  };
+  const retriedPng = await fetchGowaQrOrStatus(ctxPngRetry, 'support-b5265e');
+  assert.equal(pngAttempts, 2);
+  assert.equal(deviceHeaderSeen, 'support-b5265e');
+  assert.equal(retriedPng.qr_link, `data:image/png;base64,${pngHeaderBytes.toString('base64')}`);
+  assert.equal(retriedPng.qr_error, undefined);
+
+  // 2. Persistent missing QR fields across retries returns qr_link=null with safe diagnostic qr_error
+  clearGowaQrCache();
+  let emptyLoginCalls = 0;
+  const ctxNoQr: GowaClientContext = {
+    baseUrl: 'https://relaywa-gowa-tls:3443',
+    basicAuth: 'secret-user:secret-pass',
+    fetchImpl: async (input) => {
+      const url = String(input);
+      if (url.endsWith('/devices/support-empty/status')) {
+        return jsonResponse({ results: { is_connected: false, is_logged_in: false } });
+      }
+      if (url.endsWith('/devices/support-empty/login')) {
+        emptyLoginCalls += 1;
+        return jsonResponse({ code: 'SUCCESS', results: { device_id: 'support-empty', qr_duration: 30 } });
+      }
+      return jsonResponse({ message: 'Not found' }, 404);
+    },
+  };
+  const noQrRes = await fetchGowaQrOrStatus(ctxNoQr, 'support-empty');
+  assert.equal(emptyLoginCalls, 4);
+  assert.equal(noQrRes.qr_link, null);
+  assert.match(noQrRes.qr_error || '', /no QR field/i);
+  assert.ok(!(noQrRes.qr_error || '').includes('secret-pass'));
+});
 

@@ -127,6 +127,24 @@ test('deployment config keeps ingress, workflow route, v10.5 and shared signing 
   assert.ok(render.includes('key: WHATSAPP_WEBHOOK_SECRET'));
   assert.ok(start.includes('n8n publish:workflow --id=RelayWAGowaInbound'));
   assert.ok(start.includes('sha256sum "$workflow"'));
+  assert.ok(start.includes('export N8N_DISABLE_UI=true'));
+  assert.ok(start.includes('export N8N_PUBLIC_API_DISABLED=true'));
+  for (const df of [read('services/n8n/Dockerfile'), read('n8n/Dockerfile')]) {
+    assert.ok(df.includes('FROM docker.n8n.io/n8nio/n8n:latest'));
+    assert.ok(df.includes('N8N_DISABLE_UI=true'));
+    assert.ok(df.includes('N8N_PUBLIC_API_DISABLED=true'));
+    assert.ok(df.includes('N8N_PUBLIC_API_SWAGGERUI_DISABLED=true'));
+  }
+  assert.ok(compose.includes('N8N_DISABLE_UI: "true"'));
+  assert.ok(compose.includes('N8N_PUBLIC_API_DISABLED: "true"'));
+  assert.ok(render.includes('key: N8N_DISABLE_UI'));
+  assert.ok(render.includes('key: N8N_PUBLIC_API_DISABLED'));
+  const devicesController = read('server/controllers/devices.ts');
+  const guideView = read('src/components/AutomationGuideView.tsx');
+  assert.ok(!devicesController.includes('/api/n8n/workflow'));
+  assert.ok(!guideView.includes('/api/n8n/workflow'));
+  assert.ok(!guideView.includes('/api/internal/n8n'));
+  assert.ok(!guideView.includes('INTERNAL_N8N_SECRET'));
   assert.ok(read('services/gowa/Dockerfile').includes(':v10.5.0'));
   assert.ok(read('server/controllers/messaging.ts').includes("app.post('"+GOWA_INGRESS_PATH+"'"));
 });

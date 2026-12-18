@@ -14,6 +14,7 @@ export interface GowaQrOrStatusResult {
   phone_number: string | null;
   qr_link: string | null;
   qr_duration: number;
+  qr_error?: string | null;
 }
 
 export interface GowaDeviceStatusResult {
@@ -115,7 +116,7 @@ function isInternalOrProxyAssetHost(hostname: string): boolean {
   ) {
     return true;
   }
-  return /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(host);
+  return /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(host);
 }
 
 export function resolveGowaAssetUrl(baseUrl: string, assetUrlOrPath: string): string {
@@ -146,7 +147,7 @@ export function resolveGowaAssetUrl(baseUrl: string, assetUrlOrPath: string): st
     }
 
     const assetParsed = new URL(trimmed);
-    const isGowaStaticAssetPath = /^\/(?:[^/]+\/)?statics\//i.test(assetParsed.pathname);
+    const isGowaStaticAssetPath = /\/(?:statics|qrcode)\//i.test(assetParsed.pathname);
     if (isInternalOrProxyAssetHost(assetParsed.hostname) || isGowaStaticAssetPath) {
       return buildPrefixedUrl(`${assetParsed.pathname}${assetParsed.search}`);
     }
@@ -311,20 +312,60 @@ function detectImageMimeFromBytes(buf: Buffer): string | null {
   if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
     return 'image/webp';
   }
+  const headText = buf.subarray(0, 128).toString('utf8').trimStart();
+  if (headText.startsWith('<svg') || headText.startsWith('<?xml')) {
+    return 'image/svg+xml';
+  }
   return null;
 }
 
 export function extractRawQrFromPayload(payload: Record<string, unknown>): string {
+  for (const topVal of [payload.results, payload.data]) {
+    if (typeof topVal === 'string' && topVal.trim()) {
+      return topVal.trim();
+    }
+  }
+
   const candidates: Array<Record<string, unknown>> = [];
-  if (payload.results && typeof payload.results === 'object') {
-    candidates.push(payload.results as Record<string, unknown>);
-  }
-  if (payload.data && typeof payload.data === 'object') {
-    candidates.push(payload.data as Record<string, unknown>);
-  }
+  const pushContainer = (container: unknown) => {
+    if (Array.isArray(container)) {
+      for (const item of container) {
+        if (item && typeof item === 'object') {
+          candidates.push(item as Record<string, unknown>);
+        }
+      }
+      return;
+    }
+    if (container && typeof container === 'object') {
+      candidates.push(container as Record<string, unknown>);
+    }
+  };
+  pushContainer(payload.results);
+  pushContainer(payload.data);
   candidates.push(payload);
 
-  const keys = ['qr_link', 'qr_code', 'qrcode', 'qr', 'qr_url', 'qr_image', 'qr_data', 'qr_string', 'image', 'url', 'code'];
+  const keys = [
+    'qr_link',
+    'qr_image_path',
+    'qr_code',
+    'qrcode',
+    'qr',
+    'qr_url',
+    'qr_image',
+    'qr_data',
+    'qr_string',
+    'qrLink',
+    'qrCode',
+    'qrUrl',
+    'qrImage',
+    'qr_base64',
+    'data_url',
+    'image_url',
+    'image',
+    'url',
+    'link',
+    'code',
+  ];
   for (const obj of candidates) {
     for (const k of keys) {
       const val = obj[k];
@@ -336,7 +377,7 @@ export function extractRawQrFromPayload(payload: Record<string, unknown>): strin
       }
       if (val && typeof val === 'object') {
         const nested = val as Record<string, unknown>;
-        for (const nk of ['qr_link', 'link', 'url', 'image', 'code']) {
+        for (const nk of ['qr_link', 'qr_image_path', 'link', 'url', 'image_url', 'image', 'code']) {
           const nv = nested[nk];
           if (typeof nv === 'string' && nv.trim()) return nv.trim();
         }
@@ -346,76 +387,130 @@ export function extractRawQrFromPayload(payload: Record<string, unknown>): strin
   return '';
 }
 
-async function fetchGowaQrImageAsDataUrl(
+function looksLikeAssetPathOrUrl(value: string): boolean {
+  if (/^https?:\/\//i.test(value)) return true;
+  if (value.startsWith('/') || value.startsWith('./')) return true;
+  if (/(?:^|\/)(?:statics|qrcode|images)\//i.test(value)) return true;
+  return /\.(?:png|jpe?g|webp|svg)(?:[?#].*)?$/i.test(value);
+}
+
+async function fetchGowaQrImageWithDiagnostic(
   ctx: GowaClientContext,
-  rawQrLink: string
-): Promise<string | null> {
+  rawQrLink: string,
+  gowaDeviceId?: string
+): Promise<{ dataUrl: string | null; reason?: string }> {
   const trimmed = rawQrLink.trim();
-  if (!trimmed) return null;
+  if (!trimmed) return { dataUrl: null, reason: 'Empty QR value returned by GOWA.' };
   if (/^data:image\/[a-zA-Z0-9.+-]+;base64,/i.test(trimmed)) {
-    return trimmed;
+    return { dataUrl: trimmed };
   }
 
   const compact = trimmed.replace(/\s+/g, '');
   if (/^iVBORw0KGgo[A-Za-z0-9+/=]+$/.test(compact)) {
-    return `data:image/png;base64,${compact}`;
+    return { dataUrl: `data:image/png;base64,${compact}` };
   }
   if (/^\/9j\/[A-Za-z0-9+/=]+$/.test(compact)) {
-    return `data:image/jpeg;base64,${compact}`;
+    return { dataUrl: `data:image/jpeg;base64,${compact}` };
   }
 
-  // Raw WhatsApp pairing token (e.g. "2@..." or "1@...") -> render QR PNG directly
-  if (/^[12]@/.test(trimmed) && !/\s/.test(trimmed)) {
+  // Raw WhatsApp pairing token (e.g. "2@..." or "1@..." or non-URL pairing string) -> render QR PNG directly
+  if ((/^[12]@/.test(trimmed) || !looksLikeAssetPathOrUrl(trimmed)) && !/\s/.test(trimmed)) {
     try {
-      return await QRCode.toDataURL(trimmed, { width: 280, margin: 2 });
+      return { dataUrl: await QRCode.toDataURL(trimmed, { width: 280, margin: 2 }) };
     } catch {
-      return null;
+      return { dataUrl: null, reason: 'Failed to render raw WhatsApp pairing token into QR image.' };
     }
   }
 
   const targetUrl = resolveGowaAssetUrl(ctx.baseUrl, trimmed);
-  if (!targetUrl) return null;
+  if (!targetUrl) return { dataUrl: null, reason: 'Could not resolve GOWA QR image URL.' };
 
+  let targetOrigin = '';
+  let baseOrigin = '';
+  let targetPath = '';
   try {
-    const targetOrigin = new URL(targetUrl).origin;
-    const baseOrigin = new URL(normalizeGowaBaseUrl(ctx.baseUrl)).origin;
-    if (targetOrigin !== baseOrigin) {
-      console.warn('GOWA QR asset rejected due to off-origin URL');
-      return null;
-    }
-
-    const fetchFn = ctx.fetchImpl || trackedFetch('gowa_http',process.env.GOWA_TLS_PINS ? pinnedFetch(process.env.GOWA_TLS_PINS.split(',').map(p => p.trim()), process.env.GOWA_TLS_CA_PEM) : fetch);
-    const headers: Record<string, string> = {};
-    if (ctx.basicAuth?.trim()) {
-      headers['Authorization'] = `Basic ${Buffer.from(ctx.basicAuth.trim()).toString('base64')}`;
-    }
-
-    const res = await fetchFn(targetUrl, {
-      method: 'GET',
-      headers,
-      redirect: 'error',
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) {
-      console.warn(`GOWA QR asset fetch failed with HTTP ${res.status}`);
-      return null;
-    }
-
-    const buf = Buffer.from(await res.arrayBuffer());
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
-    const sniffedMime = detectImageMimeFromBytes(buf);
-    const effectiveMime = contentType.startsWith('image/')
-      ? contentType.split(';')[0].trim()
-      : sniffedMime;
-    if (!effectiveMime || buf.length === 0) {
-      console.warn('GOWA QR asset response was not a valid image payload');
-      return null;
-    }
-    return `data:${effectiveMime};base64,${buf.toString('base64')}`;
-  } catch (err) {
-    console.warn('GOWA QR asset conversion failed:', err instanceof Error ? err.message : 'unknown error');
-    return null;
+    const parsedTarget = new URL(targetUrl);
+    targetOrigin = parsedTarget.origin;
+    targetPath = parsedTarget.pathname;
+    baseOrigin = new URL(normalizeGowaBaseUrl(ctx.baseUrl)).origin;
+  } catch {
+    return { dataUrl: null, reason: 'Malformed GOWA QR asset URL.' };
   }
+
+  if (targetOrigin !== baseOrigin) {
+    console.warn('GOWA QR asset rejected due to off-origin URL');
+    return { dataUrl: null, reason: `GOWA QR asset rejected due to off-origin host (${targetPath}).` };
+  }
+
+  const fetchFn =
+    ctx.fetchImpl ||
+    trackedFetch(
+      'gowa_http',
+      process.env.GOWA_TLS_PINS
+        ? pinnedFetch(
+            process.env.GOWA_TLS_PINS.split(',').map((p) => p.trim()),
+            process.env.GOWA_TLS_CA_PEM
+          )
+        : fetch
+    );
+  const headers: Record<string, string> = {
+    Accept: 'image/png,image/*;q=0.8',
+  };
+  if (ctx.basicAuth?.trim()) {
+    headers['Authorization'] = `Basic ${Buffer.from(ctx.basicAuth.trim()).toString('base64')}`;
+  }
+  if (gowaDeviceId?.trim()) {
+    headers['X-Device-Id'] = gowaDeviceId.trim();
+  }
+
+  const retryDelaysMs = [0, 250, 500];
+  let lastReason = `Failed to fetch GOWA QR image (${targetPath}).`;
+
+  for (let attempt = 0; attempt < retryDelaysMs.length; attempt++) {
+    if (retryDelaysMs[attempt] > 0) {
+      await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+    }
+    try {
+      const res = await fetchFn(targetUrl, {
+        method: 'GET',
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) {
+        lastReason = `GOWA QR image fetch returned HTTP ${res.status} (${targetPath}).`;
+        console.warn(`GOWA QR asset fetch failed with HTTP ${res.status} on ${targetPath}`);
+        if ([404, 408, 425, 429].includes(res.status) || res.status >= 500) {
+          continue;
+        }
+        return { dataUrl: null, reason: lastReason };
+      }
+
+      const buf = Buffer.from(await res.arrayBuffer());
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const sniffedMime = detectImageMimeFromBytes(buf);
+      const effectiveMime = contentType.startsWith('image/')
+        ? contentType.split(';')[0].trim()
+        : sniffedMime;
+      if (!effectiveMime || buf.length === 0) {
+        lastReason = `GOWA QR image payload invalid (content-type: ${contentType || 'none'}, bytes: ${buf.length}).`;
+        console.warn('GOWA QR asset response was not a valid image payload', {
+          contentType,
+          bytes: buf.length,
+          path: targetPath,
+        });
+        if (buf.length === 0) continue;
+        return { dataUrl: null, reason: lastReason };
+      }
+      return { dataUrl: `data:${effectiveMime};base64,${buf.toString('base64')}` };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'unknown error';
+      lastReason = `GOWA QR asset request failed (${msg}).`;
+      console.warn('GOWA QR asset conversion failed:', msg);
+    }
+  }
+
+  return { dataUrl: null, reason: lastReason };
 }
 
 export async function ensureGowaDeviceRegistered(
@@ -678,12 +773,13 @@ async function fetchGowaQrOrStatusInternal(
   }
 
   let rawQr = extractRawQrFromPayload(loginResp);
-  if (!rawQr) {
+  for (const delayMs of [400, 700, 1000]) {
+    if (rawQr) break;
     // Cold device slots can briefly return empty results before emitting the QR path.
-    await new Promise((r) => setTimeout(r, 400));
+    await new Promise((r) => setTimeout(r, delayMs));
     try {
       const retryResp = await tryLoginV10();
-      const retryStatus = extractGowaDeviceStatus(retryResp, currentPhone);
+      const retryStatus = extractGowaDeviceStatus(retryResp, currentPhone, gowaDeviceId);
       if (retryStatus.connected) {
         clearDevicePairing(ctx, gowaDeviceId);
         return {
@@ -698,9 +794,11 @@ async function fetchGowaQrOrStatusInternal(
         loginResp = retryResp;
         results = getResults(retryResp);
         rawQr = retryQr;
+        break;
       }
+      results = getResults(retryResp);
     } catch {
-      // Ignore retry error and try legacy /app/login fallback below
+      // Ignore transient retry error and continue polling / fallbacks
     }
   }
 
@@ -710,6 +808,16 @@ async function fetchGowaQrOrStatusInternal(
         method: 'GET',
         headers: { 'X-Device-Id': gowaDeviceId },
       });
+      const legacyStatus = extractGowaDeviceStatus(legacyResp, currentPhone, gowaDeviceId);
+      if (legacyStatus.connected) {
+        clearDevicePairing(ctx, gowaDeviceId);
+        return {
+          status: 'CONNECTED',
+          phone_number: legacyStatus.phone,
+          qr_link: null,
+          qr_duration: 0,
+        };
+      }
       const legacyQr = extractRawQrFromPayload(legacyResp);
       if (legacyQr) {
         loginResp = legacyResp;
@@ -721,11 +829,20 @@ async function fetchGowaQrOrStatusInternal(
     }
   }
 
+  let qrError: string | null = null;
   if (!rawQr) {
-    console.warn('GOWA login response did not contain QR fields', { keys: Object.keys(results) });
+    const keys = Object.keys(results);
+    qrError = `GOWA /login returned no QR field (keys: ${keys.length ? keys.join(', ') : 'none'}).`;
+    console.warn('GOWA login response did not contain QR fields', { gowaDeviceId, keys });
   }
 
-  const qrDataUrl = rawQr ? await fetchGowaQrImageAsDataUrl(ctx, rawQr) : null;
+  const assetResult = rawQr
+    ? await fetchGowaQrImageWithDiagnostic(ctx, rawQr, gowaDeviceId)
+    : { dataUrl: null, reason: qrError || undefined };
+  const qrDataUrl = assetResult.dataUrl;
+  if (!qrDataUrl && !qrError) {
+    qrError = assetResult.reason || 'Could not convert GOWA QR payload into an image.';
+  }
   const effectiveDuration = Math.max(holdSeconds, Number(results.qr_duration || holdSeconds));
 
   const out: GowaQrOrStatusResult = {
@@ -733,6 +850,7 @@ async function fetchGowaQrOrStatusInternal(
     phone_number: statusCheck.phone,
     qr_link: qrDataUrl,
     qr_duration: effectiveDuration,
+    ...(qrDataUrl ? {} : { qr_error: qrError }),
   };
 
   if (qrDataUrl) {

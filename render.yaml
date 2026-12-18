@@ -139,7 +139,19 @@ services:
         value: "none"
       - key: EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS
         value: "false"
+      - key: N8N_DISABLE_UI
+        value: "true"
+      - key: N8N_PUBLIC_API_DISABLED
+        value: "true"
+      - key: N8N_PUBLIC_API_SWAGGERUI_DISABLED
+        value: "true"
+      - key: N8N_TEMPLATES_ENABLED
+        value: "false"
+      - key: N8N_PERSONALIZATION_ENABLED
+        value: "false"
       - key: N8N_DIAGNOSTICS_ENABLED
+        value: "false"
+      - key: N8N_VERSION_NOTIFICATIONS_ENABLED
         value: "false"
       - key: BACKEND_URL
         sync: false

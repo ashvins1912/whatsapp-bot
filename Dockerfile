@@ -26,11 +26,10 @@ ENV PORT=3000
 COPY package.json package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev --no-audit --no-fund; fi && npm cache clean --force
 
-# Copy built React static UI, compiled Node API bundle, SQL schema, and n8n workflow
+# Copy built React static UI, compiled Node API bundle, and SQL schema
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/dist-server ./dist-server
 COPY --from=builder /app/backend ./backend
-COPY --from=builder /app/n8n ./n8n
 
 RUN mkdir -p /app/.data/certs /app/certs && chown -R node:node /app
 

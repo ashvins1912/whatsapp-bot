@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Check, ChevronDown, ChevronUp, Copy, Download, Play, Terminal } from 'lucide-react';
+import { ChevronDown, ChevronUp, Play, Terminal } from 'lucide-react';
 import { ApiError, api, type WebhookTestResult, type WhatsAppDevice } from '../lib/api';
 import { CHANNEL_META } from '../lib/channelMeta';
 import {
@@ -33,9 +33,6 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
   const [error, setError] = useState<string | null>(null);
 
   const [showDeveloperTools, setShowDeveloperTools] = useState(false);
-  const [workflowJson, setWorkflowJson] = useState<string>('');
-  const [copied, setCopied] = useState(false);
-  const [copiedCurl, setCopiedCurl] = useState(false);
 
   useEffect(() => {
     if (!selectedDeviceId && devices.length > 0) {
@@ -49,20 +46,6 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
       setSenderValidation(null);
     }
   }, [dialCountry.countryCode, dialCountry.exampleNational, senderEditedByUser]);
-
-  useEffect(() => {
-    if (!showDeveloperTools || workflowJson) return;
-    let active = true;
-    fetch('/api/n8n/workflow', { credentials: 'include' })
-      .then((res) => (res.ok ? res.text() : ''))
-      .then((text) => {
-        if (active && text) setWorkflowJson(text);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [showDeveloperTools, workflowJson]);
 
   async function handleTestWebhook(e: FormEvent) {
     e.preventDefault();
@@ -99,46 +82,6 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
     } finally {
       setRunning(false);
     }
-  }
-
-  async function handleCopyWorkflow() {
-    if (!workflowJson) return;
-    await navigator.clipboard.writeText(workflowJson);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
-  }
-
-  function handleDownloadWorkflow() {
-    if (!workflowJson) return;
-    const blob = new Blob([workflowJson], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'relaywa-automation-workflow.json';
-    a.click();
-    URL.revokeObjectURL(url);
-  }
-
-  async function handleCopyCurl() {
-    const dev = devices.find((d) => d.id === selectedDeviceId);
-    const gowaId = dev?.gowa_device_id || 'your-channel-id';
-    const phoneCheck =
-      senderValidation ||
-      validatePhoneInput(senderPhone, dialCountry.countryCode, { allowHandle: true, required: true });
-    const cmd = [
-      `curl -X POST "${window.location.origin}/api/internal/n8n/authorize-and-reply" \\`,
-      `  -H "Content-Type: application/json" \\`,
-      `  -H "x-internal-secret: $INTERNAL_N8N_SECRET" \\`,
-      `  -H "x-idempotency-key: msg-$(date +%s)" \\`,
-      `  -d '${JSON.stringify({
-        gowa_device_id: gowaId,
-        sender_phone: phoneCheck.e164 || dialCountry.sampleE164,
-        message_text: messageText.trim() || 'pricing',
-      })}'`,
-    ].join('\n');
-    await navigator.clipboard.writeText(cmd);
-    setCopiedCurl(true);
-    window.setTimeout(() => setCopiedCurl(false), 2000);
   }
 
   const routeLabel =
@@ -333,7 +276,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
         )}
       </section>
 
-      {/* Optional Developer Setup (Collapsed by Default) */}
+      {/* Public Channel Endpoints (Collapsed by Default) */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <button
           type="button"
@@ -346,7 +289,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
             <div>
               <div className="text-sm font-semibold text-slate-900">{t('auto_endpoints_title')}</div>
               <div className="text-xs text-slate-500">
-                Only needed if connecting custom apps or external automation tools yourself.
+                Public webhook addresses for Telegram, Instagram, and your website widget.
               </div>
             </div>
           </div>
@@ -358,26 +301,8 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
         </button>
 
         {showDeveloperTools && (
-          <div className="px-6 pb-6 pt-2 border-t border-slate-200 space-y-6">
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-xs text-slate-600">
-                Channel connection addresses &amp; copyable request example
-              </span>
-              <button
-                type="button"
-                onClick={handleCopyCurl}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
-              >
-                {copiedCurl ? (
-                  <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-                <span>{copiedCurl ? 'Copied Test Command' : 'Copy Test Command'}</span>
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <div className="px-6 pb-6 pt-4 border-t border-slate-200">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
                 <div className="font-semibold text-slate-900">Telegram Incoming Link</div>
                 <div className="mt-1 font-mono text-slate-700 break-all">
@@ -396,45 +321,6 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
                   &lt;script src=&quot;/widget.js&quot; data-channel=&quot;:slug&quot;&gt;
                 </div>
               </div>
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-                <div className="font-semibold text-slate-900">External Reply Gateway</div>
-                <div className="mt-1 font-mono text-slate-700 break-all">
-                  POST /api/internal/n8n/authorize-and-reply
-                </div>
-              </div>
-            </div>
-
-            <div className="border border-slate-200 rounded-xl overflow-hidden">
-              <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-3">
-                <div className="text-xs font-semibold text-slate-900">{t('auto_workflow_title')}</div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleCopyWorkflow}
-                    disabled={!workflowJson}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
-                  >
-                    {copied ? (
-                      <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                    )}
-                    <span>{copied ? 'Copied' : 'Copy File'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleDownloadWorkflow}
-                    disabled={!workflowJson}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
-                  >
-                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Download File</span>
-                  </button>
-                </div>
-              </div>
-              <pre className="p-4 bg-slate-900 text-slate-100 font-mono text-xs overflow-x-auto max-h-64 leading-relaxed">
-                {workflowJson || 'Loading workflow template...'}
-              </pre>
             </div>
           </div>
         )}

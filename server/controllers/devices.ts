@@ -2,10 +2,8 @@ import { isVoiceMode } from '../../src/lib/channelMeta';
 import { VOICE_ENABLED } from '../runtime';
 import { executeChannelReply } from '../services/replies';
 import 'dotenv/config';
-import fs from 'node:fs';
 import crypto from 'node:crypto';
-import path from 'node:path';
-import express, { type Request } from 'express';
+import express from 'express';
 import QRCode from 'qrcode';
 import { countUserDevices, createDeviceRecord, deleteDeviceRecord, findChannelWithSecretsBySlug, findUserDevice, getSubscriptionByUserId, listMessageLogs, listUserDevices, recordSecurityEvent, updateDeviceConfig, updateDeviceConnection } from '../db';
 import { checkGowaDeviceStatus, ensureGowaDeviceRegistered, fetchGowaQrOrStatus, logoutAndDeleteGowaDevice, MIN_QR_HOLD_SECONDS, requestGowaPairingCode } from '../gowaClient';
@@ -150,6 +148,7 @@ export function registerDevicesRoutes(app: express.Express) {
           qr_link: gowaState.qr_link,
           qr_duration: gowaState.qr_duration,
           gowa_mode: 'live',
+          ...(gowaState.qr_error ? { qr_error: gowaState.qr_error } : {}),
         });
       }
 
@@ -562,17 +561,6 @@ export function registerDevicesRoutes(app: express.Express) {
     } catch (err) {
       console.error('Logs error:', err);
       return res.status(500).json({ error: 'Failed to load message logs' });
-    }
-  });
-
-  app.get('/api/n8n/workflow', authMiddleware, (_req, res) => {
-    try {
-      const workflowPath = path.resolve(process.cwd(), 'n8n', 'multi-tenant-gowa-n8n.json');
-      const content = fs.readFileSync(workflowPath, 'utf8');
-      res.type('application/json').send(content);
-    } catch (err) {
-      console.error('Read n8n workflow error:', err);
-      res.status(500).json({ error: 'Failed to load n8n workflow template' });
     }
   });
 
