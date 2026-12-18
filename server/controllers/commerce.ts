@@ -34,6 +34,8 @@ import {
   type CustomerFollowupTask,
   type PaymentModeKey,
 } from '../../src/lib/commerceFollowup';
+import { deliveryKey, gowaSendMessageId } from '../gowaWebhook.mjs';
+import { resolveLocalCurrencyCode } from '../../src/lib/geoCurrency';
 import {
   buildOwnerBatchConfirmationPrompt,
   formatAmountWithCurrency,
@@ -46,7 +48,7 @@ import {
   type ButtonOperationKind,
   type QuickReplyButton,
 } from '../services/replyPresentation';
-import { GOWA_BASE_URL, INTERNAL_N8N_SECRET, type AuthedRequest, getGowaContext, authMiddleware } from '../runtime';
+import { GOWA_BASE_URL, INTERNAL_N8N_SECRET, type AuthedRequest, getGowaContext, authMiddleware, resolveRequestCurrency } from '../runtime';
 
 export function formatGowaPhoneTarget(contact: string): string {
   const trimmed = String(contact || '').trim();
@@ -65,6 +67,8 @@ export function renderFollowupCustomerBody(params: {
   order_id: string;
   product_name: string;
   amount_display: string;
+  currency_code?: string;
+  task_id?: string;
   selected_payment_modes?: PaymentModeKey[];
   custom_payment_link?: string;
   custom_qr_data_url?: string;
@@ -89,6 +93,10 @@ export function renderFollowupCustomerBody(params: {
         custom_qr_data_url: params.custom_qr_data_url || undefined,
         custom_payment_note: params.custom_payment_note || undefined,
         selected_payment_modes: selectedModes.length > 0 ? selectedModes : undefined,
+        orderId: params.order_id || undefined,
+        amountDisplay: params.amount_display || undefined,
+        currencyCode: params.currency_code || undefined,
+        taskId: params.task_id || undefined,
         omitLinksInText: true,
       })
     : '';
@@ -110,6 +118,95 @@ export function renderFollowupCustomerBody(params: {
     shouldIncludePayment,
     effectiveQr,
   };
+}
+
+export async function notifyOwnerSelfCustomerPaid(params: {
+  userId: string;
+  device: NonNullable<Awaited<ReturnType<typeof findUserDevice>>>;
+  task: CustomerFollowupTask | null;
+  customerContact: string;
+  customerReply: string;
+  inboundMessageId: string;
+  quotedMessageId?: string;
+  currencyCode?: string;
+  amountDisplay?: string;
+}): Promise<{ sent: boolean; message: string }> {
+  const ownerPhone = params.device.phone_number?.replace(/\D/g, '') || '';
+  const profile = await getPaymentProfile(params.userId).catch(() => null);
+  if (profile?.owner_send_self_receipt === false) {
+    return { sent: false, message: '' };
+  }
+
+  const localCurrency = resolveLocalCurrencyCode({
+    explicitCurrency: params.currencyCode || params.task?.currency_code,
+    profileCurrency: profile?.default_currency,
+    phoneDigits: params.task?.customer_contact || params.customerContact || ownerPhone,
+  });
+  const rawAmount = params.amountDisplay || params.task?.amount_display || '';
+  const amountFormatted = rawAmount ? formatAmountWithCurrency(rawAmount, localCurrency) : '';
+  const customerLabel = params.task?.customer_name?.trim()
+    ? `${params.task.customer_name.trim()} (${params.customerContact})`
+    : params.customerContact;
+
+  const idLines = [
+    params.task?.id ? `• Request UUID: ${params.task.id}` : '',
+    params.task?.order_id ? `• Order ID: #${params.task.order_id.replace(/^#/, '')}` : '',
+    params.inboundMessageId ? `• Customer Msg ID: ${params.inboundMessageId}` : '',
+    params.task?.outbound_message_id
+      ? `• Payment Request Msg ID: ${params.task.outbound_message_id}`
+      : '',
+    params.quotedMessageId ? `• Replied To Msg ID: ${params.quotedMessageId}` : '',
+    `• Ledger Key: ${deliveryKey(params.device.gowa_device_id, params.inboundMessageId)}`,
+  ].filter(Boolean);
+
+  const lines = [
+    '✅ Customer Paid!',
+    `Customer: ${customerLabel}`,
+    amountFormatted ? `Amount: ${amountFormatted} (${localCurrency})` : `Currency: ${localCurrency}`,
+    params.task?.product_name ? `Item: ${params.task.product_name}` : '',
+    params.customerReply.trim() ? `Customer Reply: "${params.customerReply.trim().slice(0, 220)}"` : '',
+    '',
+    'Message Identifiers:',
+    ...idLines,
+  ].filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''));
+
+  const receiptBody = stripLinksFromMessageText(lines.join('\n'));
+  if (
+    params.device.channel_type !== 'WHATSAPP_GOWA' ||
+    params.device.connection_status !== 'CONNECTED' ||
+    !ownerPhone ||
+    !GOWA_BASE_URL
+  ) {
+    return { sent: false, message: receiptBody };
+  }
+
+  let sent = false;
+  try {
+    await reserveOutboundFollowupQuota({
+      userId: params.userId,
+      deviceId: params.device.id,
+    }).catch(() => ({ ok: false, remaining_quota: 0 }));
+    await sendGowaPresentedReply(
+      getGowaContext(),
+      params.device.gowa_device_id,
+      ownerPhone,
+      { body: receiptBody, buttons: [] },
+      deliveryKey(params.device.gowa_device_id, `customer-paid:${params.inboundMessageId}`)
+    );
+    sent = true;
+  } catch {
+    sent = false;
+  } finally {
+    await recordOutboundFollowupResult({
+      userId: params.userId,
+      deviceId: params.device.id,
+      recipientContact: ownerPhone,
+      sent,
+      message: receiptBody,
+    }).catch(() => {});
+  }
+
+  return { sent, message: receiptBody };
 }
 
 export async function sendOwnerSelfConfirmationPrompt(params: {
@@ -190,6 +287,15 @@ export async function dispatchFollowupTaskMessage(params: {
       findUserDevice(task.device_id, params.userId),
     ]);
 
+    const localCurrency = resolveLocalCurrencyCode({
+      explicitCurrency: task.currency_code,
+      profileCurrency: profile.default_currency,
+      phoneDigits: task.customer_contact || device?.phone_number,
+    });
+    const displayAmount = task.amount_display
+      ? formatAmountWithCurrency(task.amount_display, localCurrency)
+      : '';
+
     const { rendered, shouldIncludePayment, effectiveQr } = renderFollowupCustomerBody({
       profile,
       rules,
@@ -197,7 +303,9 @@ export async function dispatchFollowupTaskMessage(params: {
       customer_name: task.customer_name,
       order_id: task.order_id,
       product_name: task.product_name,
-      amount_display: task.amount_display,
+      amount_display: displayAmount,
+      currency_code: localCurrency,
+      task_id: task.id,
       selected_payment_modes: task.selected_payment_modes,
       custom_payment_link: task.custom_payment_link,
       custom_qr_data_url: task.custom_qr_data_url,
@@ -297,6 +405,11 @@ export async function dispatchFollowupTaskMessage(params: {
     }
 
     let dispatched = false;
+    let outboundMsgId = '';
+    const attachQrOnDispatch =
+      Boolean(shouldIncludePayment && effectiveQr) &&
+      (task.selected_payment_modes.length === 0 || task.selected_payment_modes.includes('qr_code'));
+
     if (device) {
       const channelLookup = await findChannelWithSecretsBySlug(device.gowa_device_id);
       if (device.channel_type === 'WHATSAPP_GOWA' && GOWA_BASE_URL) {
@@ -306,13 +419,31 @@ export async function dispatchFollowupTaskMessage(params: {
           const buttons = interactiveEnabled
             ? buildFollowupButtons(device.gowa_device_id, gowaTarget)
             : [];
-          await sendGowaPresentedReply(
+          const qrCaption = attachQrOnDispatch
+            ? [
+                task.order_id ? `Order #${task.order_id}` : 'Payment QR Code',
+                displayAmount ? `Amount: ${displayAmount} (${localCurrency})` : `Currency: ${localCurrency}`,
+                profile.qr_caption || 'Scan QR code with your payment app.',
+                `Ref: ${task.id}`,
+              ]
+                .filter(Boolean)
+                .join('\n')
+                .slice(0, 1024)
+            : undefined;
+          const sendRes = await sendGowaPresentedReply(
             getGowaContext(),
             device.gowa_device_id,
             gowaTarget,
-            { body: rendered, buttons },
+            {
+              body: rendered,
+              buttons,
+              ...(attachQrOnDispatch
+                ? { image_data_url: effectiveQr, image_caption: qrCaption }
+                : {}),
+            },
             params.idempotencyKey || `followup:${task.id}`
           );
+          outboundMsgId = gowaSendMessageId(sendRes) || '';
           dispatched = true;
         } catch {
           dispatched = false;
@@ -364,6 +495,7 @@ export async function dispatchFollowupTaskMessage(params: {
       ? await updateCustomerFollowupStatus(params.userId, task.id, {
           status: 'SENT',
           last_message_sent: rendered,
+          ...(outboundMsgId ? { outbound_message_id: outboundMsgId } : {}),
         })
       : params.allowOfflinePreview && task.status === 'PENDING_CONFIRMATION'
         ? await updateCustomerFollowupStatus(params.userId, task.id, {
@@ -511,6 +643,15 @@ export function registerCommerceRoutes(app: express.Express) {
           profile.owner_confirm_mode === 'always' &&
           !body.skip_self_confirm);
 
+      const localCurrency = resolveLocalCurrencyCode({
+        explicitCurrency: typeof body.currency_code === 'string' ? body.currency_code : undefined,
+        requestCurrency: resolveRequestCurrency(req),
+        profileCurrency: profile.default_currency,
+        phoneDigits: customerContact || dev.phone_number,
+      });
+      const rawAmount = String(body.amount_display || '').trim();
+      const formattedAmount = rawAmount ? formatAmountWithCurrency(rawAmount, localCurrency) : '';
+
       const task = await createCustomerFollowup(req.user!.id, {
         device_id: deviceId,
         trigger_type: triggerType,
@@ -518,7 +659,8 @@ export function registerCommerceRoutes(app: express.Express) {
         customer_contact: customerContact,
         order_id: String(body.order_id || 'ORD-NEW'),
         product_name: String(body.product_name || 'Order Item'),
-        amount_display: String(body.amount_display || ''),
+        amount_display: formattedAmount,
+        currency_code: localCurrency,
         custom_payment_note: String(body.custom_payment_note || ''),
         custom_payment_link: customLink,
         custom_qr_data_url: customQr,
@@ -535,6 +677,8 @@ export function registerCommerceRoutes(app: express.Express) {
           order_id: task.order_id,
           product_name: task.product_name,
           amount_display: task.amount_display,
+          currency_code: localCurrency,
+          task_id: task.id,
           selected_payment_modes: task.selected_payment_modes,
           custom_payment_link: task.custom_payment_link,
           custom_qr_data_url: task.custom_qr_data_url,
@@ -552,7 +696,7 @@ export function registerCommerceRoutes(app: express.Express) {
         };
         const confirmationPrompt = buildOwnerBatchConfirmationPrompt(
           [confirmCmd],
-          profile.default_currency,
+          localCurrency,
           { previewBodies: [rendered], orderIds: [task.order_id] }
         );
         const selfPromptDispatched = await sendOwnerSelfConfirmationPrompt({
@@ -677,50 +821,63 @@ export function registerCommerceRoutes(app: express.Express) {
         chain.confirm_override || confirmOverrideReq || profile.owner_confirm_mode || 'smart';
       const needsConfirmation = shouldConfirmOwnerCommandBatch(chain.commands, effectiveMode);
 
-      const preparedItems = chain.commands.map((cmd) => {
-        const orderId = cmd.order_id || `ORD-${Math.floor(1000 + Math.random() * 9000)}`;
-        const triggerType: CustomerFollowupTask['trigger_type'] =
-          cmd.action === 'HELP' ? 'PAYMENT_REQUEST' : cmd.action;
-        const productName = cmd.note || 'Payment Reminder';
-        const amountDisplay = formatAmountWithCurrency(cmd.amount_display, profile.default_currency);
-        const { rendered } = renderFollowupCustomerBody({
-          profile,
-          rules,
-          trigger_type: triggerType,
-          customer_name: 'Customer',
-          order_id: orderId,
-          product_name: productName,
-          amount_display: amountDisplay,
-        });
-        return { cmd, orderId, triggerType, productName, amountDisplay, rendered };
+      const batchCurrency = resolveLocalCurrencyCode({
+        explicitCurrency: typeof body.currency_code === 'string' ? body.currency_code : undefined,
+        requestCurrency: resolveRequestCurrency(req),
+        profileCurrency: profile.default_currency,
+        phoneDigits: chain.commands[0]?.target_phone || connectedOwnerDigits,
       });
-
-      const confirmationPrompt = buildOwnerBatchConfirmationPrompt(
-        chain.commands,
-        profile.default_currency,
-        {
-          previewBodies: preparedItems.map((p) => p.rendered),
-          orderIds: preparedItems.map((p) => p.orderId),
-        }
-      );
 
       if (needsConfirmation) {
         const queuedTasks: CustomerFollowupTask[] = [];
-        for (const item of preparedItems) {
+        const previewBodies: string[] = [];
+        const orderIds: string[] = [];
+        for (const cmd of chain.commands) {
+          const orderId = cmd.order_id || `ORD-${Math.floor(1000 + Math.random() * 9000)}`;
+          const triggerType: CustomerFollowupTask['trigger_type'] =
+            cmd.action === 'HELP' ? 'PAYMENT_REQUEST' : cmd.action;
+          const productName = cmd.note || 'Payment Reminder';
+          const cmdCurrency = resolveLocalCurrencyCode({
+            explicitCurrency: typeof body.currency_code === 'string' ? body.currency_code : undefined,
+            requestCurrency: resolveRequestCurrency(req),
+            profileCurrency: profile.default_currency,
+            phoneDigits: cmd.target_phone || connectedOwnerDigits,
+          });
+          const amountDisplay = formatAmountWithCurrency(cmd.amount_display, cmdCurrency);
           const created = await createCustomerFollowup(req.user!.id, {
             device_id: dev.id,
-            trigger_type: item.triggerType,
+            trigger_type: triggerType,
             customer_name: 'Customer',
-            customer_contact: item.cmd.target_phone.startsWith('+')
-              ? item.cmd.target_phone
-              : `+${item.cmd.target_phone}`,
-            order_id: item.orderId,
-            product_name: item.productName,
-            amount_display: item.amountDisplay,
+            customer_contact: cmd.target_phone.startsWith('+')
+              ? cmd.target_phone
+              : `+${cmd.target_phone}`,
+            order_id: orderId,
+            product_name: productName,
+            amount_display: amountDisplay,
+            currency_code: cmdCurrency,
             status: 'PENDING_CONFIRMATION',
           });
+          const { rendered } = renderFollowupCustomerBody({
+            profile,
+            rules,
+            trigger_type: created.trigger_type,
+            customer_name: created.customer_name,
+            order_id: created.order_id,
+            product_name: created.product_name,
+            amount_display: created.amount_display,
+            currency_code: cmdCurrency,
+            task_id: created.id,
+          });
+          previewBodies.push(rendered);
+          orderIds.push(created.order_id);
           queuedTasks.push(created);
         }
+
+        const confirmationPrompt = buildOwnerBatchConfirmationPrompt(
+          chain.commands,
+          batchCurrency,
+          { previewBodies, orderIds }
+        );
 
         const selfPromptDispatched = await sendOwnerSelfConfirmationPrompt({
           device: dev,
@@ -738,18 +895,32 @@ export function registerCommerceRoutes(app: express.Express) {
       }
 
       const sentTasks: CustomerFollowupTask[] = [];
+      const sentBodies: string[] = [];
+      const sentOrderIds: string[] = [];
       let dispatchedCount = 0;
-      for (const item of preparedItems) {
+      for (const cmd of chain.commands) {
+        const orderId = cmd.order_id || `ORD-${Math.floor(1000 + Math.random() * 9000)}`;
+        const triggerType: CustomerFollowupTask['trigger_type'] =
+          cmd.action === 'HELP' ? 'PAYMENT_REQUEST' : cmd.action;
+        const productName = cmd.note || 'Payment Reminder';
+        const cmdCurrency = resolveLocalCurrencyCode({
+          explicitCurrency: typeof body.currency_code === 'string' ? body.currency_code : undefined,
+          requestCurrency: resolveRequestCurrency(req),
+          profileCurrency: profile.default_currency,
+          phoneDigits: cmd.target_phone || connectedOwnerDigits,
+        });
+        const amountDisplay = formatAmountWithCurrency(cmd.amount_display, cmdCurrency);
         const created = await createCustomerFollowup(req.user!.id, {
           device_id: dev.id,
-          trigger_type: item.triggerType,
+          trigger_type: triggerType,
           customer_name: 'Customer',
-          customer_contact: item.cmd.target_phone.startsWith('+')
-            ? item.cmd.target_phone
-            : `+${item.cmd.target_phone}`,
-          order_id: item.orderId,
-          product_name: item.productName,
-          amount_display: item.amountDisplay,
+          customer_contact: cmd.target_phone.startsWith('+')
+            ? cmd.target_phone
+            : `+${cmd.target_phone}`,
+          order_id: orderId,
+          product_name: productName,
+          amount_display: amountDisplay,
+          currency_code: cmdCurrency,
           status: 'SCHEDULED',
         });
         const sentRes = await dispatchFollowupTaskMessage({
@@ -759,7 +930,15 @@ export function registerCommerceRoutes(app: express.Express) {
         });
         if (sentRes.dispatched) dispatchedCount += 1;
         if (sentRes.task) sentTasks.push(sentRes.task);
+        sentBodies.push(sentRes.rendered_message);
+        sentOrderIds.push(orderId);
       }
+
+      const confirmationPrompt = buildOwnerBatchConfirmationPrompt(
+        chain.commands,
+        batchCurrency,
+        { previewBodies: sentBodies, orderIds: sentOrderIds }
+      );
 
       return res.status(201).json({
         kind: 'sent',
@@ -799,15 +978,21 @@ export function registerCommerceRoutes(app: express.Express) {
       }
 
       const profile = await getPaymentProfile(req.user!.id);
-      const formattedOverride = amountOverride
-        ? formatAmountWithCurrency(amountOverride, profile.default_currency)
-        : '';
-
       const updatedTasks: CustomerFollowupTask[] = [];
       let dispatchedCount = 0;
       for (const t of pending) {
-        if (formattedOverride && !t.amount_display) {
-          await updatePendingOwnerConfirmationAmount(req.user!.id, t.id, formattedOverride);
+        if (amountOverride && !t.amount_display) {
+          const tCurrency = resolveLocalCurrencyCode({
+            explicitCurrency: t.currency_code,
+            requestCurrency: resolveRequestCurrency(req),
+            profileCurrency: profile.default_currency,
+            phoneDigits: t.customer_contact,
+          });
+          await updatePendingOwnerConfirmationAmount(
+            req.user!.id,
+            t.id,
+            formatAmountWithCurrency(amountOverride, tCurrency)
+          );
         }
         const sentRes = await dispatchFollowupTaskMessage({
           userId: req.user!.id,
@@ -900,9 +1085,21 @@ export function registerCommerceRoutes(app: express.Express) {
         return res.status(400).json({ error: 'Customer contact phone or handle is required in order event.' });
       }
 
-      const rules = await listFollowupRules(found.device.user_id);
+      const [rules, profile] = await Promise.all([
+        listFollowupRules(found.device.user_id),
+        getPaymentProfile(found.device.user_id),
+      ]);
       const matchingRule = rules.find((r) => r.trigger_type === normalized.trigger_type);
       const targetDeviceId = matchingRule?.device_id || found.device.id;
+      const webhookCurrency = resolveLocalCurrencyCode({
+        explicitCurrency: typeof req.body?.currency === 'string' ? String(req.body.currency) : undefined,
+        requestCurrency: resolveRequestCurrency(req),
+        profileCurrency: profile.default_currency,
+        phoneDigits: normalized.customer_contact || found.device.phone_number,
+      });
+      const formattedWebhookAmount = normalized.amount_display
+        ? formatAmountWithCurrency(normalized.amount_display, webhookCurrency)
+        : '';
 
       const task = await createCustomerFollowup(found.device.user_id, {
         device_id: targetDeviceId,
@@ -911,7 +1108,8 @@ export function registerCommerceRoutes(app: express.Express) {
         customer_contact: normalized.customer_contact,
         order_id: normalized.order_id,
         product_name: normalized.product_name,
-        amount_display: normalized.amount_display,
+        amount_display: formattedWebhookAmount,
+        currency_code: webhookCurrency,
         custom_payment_link: normalized.custom_payment_link,
         status: 'SCHEDULED',
       });

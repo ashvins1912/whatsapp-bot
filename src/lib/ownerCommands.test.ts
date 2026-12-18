@@ -215,3 +215,19 @@ test('shouldConfirmOwnerCommandBatch confirms payment due self-messages by defau
     );
   }
 });
+
+test('local currency resolution and multi-currency formatting cover India, UAE, Europe, UK, and US cleanly', async () => {
+  const { resolveLocalCurrencyCode, inferCurrencyFromPhoneDigits } = await import('./geoCurrency');
+
+  assert.equal(inferCurrencyFromPhoneDigits('+919674222014'), 'INR');
+  assert.equal(inferCurrencyFromPhoneDigits('+971501234567'), 'AED');
+  assert.equal(inferCurrencyFromPhoneDigits('+447911123456'), 'GBP');
+  assert.equal(resolveLocalCurrencyCode({ profileCurrency: 'USD', phoneDigits: '+919674222014' }), 'INR');
+  assert.equal(resolveLocalCurrencyCode({ explicitCurrency: 'AED', profileCurrency: 'INR', phoneDigits: '+919674222014' }), 'AED');
+
+  assert.equal(formatAmountWithCurrency('100', 'INR'), '₹100');
+  assert.equal(formatAmountWithCurrency('100', 'AED'), 'AED 100');
+  assert.equal(formatAmountWithCurrency('100', 'GBP'), '£100');
+  assert.equal(formatAmountWithCurrency('100', 'EUR'), '€100');
+  assert.equal(formatAmountWithCurrency('AED 100', 'USD'), 'AED 100');
+});

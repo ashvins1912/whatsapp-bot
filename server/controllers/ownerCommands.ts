@@ -33,6 +33,7 @@ import {
 import { selectionFormat } from '../services/voiceMenu';
 import { matchKeywordIntelligent } from '../../src/lib/intelligentMatcher';
 import { tenantScope } from '../tenantScope';
+import { resolveLocalCurrencyCode } from '../../src/lib/geoCurrency';
 import {
   buildOwnerBatchConfirmationPrompt,
   formatAmountWithCurrency,
@@ -143,13 +144,18 @@ export function registerOwnerCommandRoutes(app: Express) {
       if (chat === owner && selectionId && !ownerOpDecision && SELF_KEYWORD_REPLIES_ENABLED) {
         const matchedChoice = resolveReplyChoice(device.keyword_rules, ownerScope, selectionId);
         if (matchedChoice) {
+          const ownerPayProfile = await getPaymentProfile(device.user_id).catch(() => null);
+          const resolvedCurrency = resolveLocalCurrencyCode({
+            profileCurrency: ownerPayProfile?.default_currency,
+            phoneDigits: owner,
+          });
           const result = await processInbound({
             device: deviceId,
             id,
             sender: owner,
             message: matchedChoice.trigger,
             selfKeyword: true,
-            currency: 'USD',
+            currency: resolvedCurrency,
           });
           if (result.status !== 200) return res.status(result.status).json(result.body);
           return outcome(
@@ -190,17 +196,23 @@ export function registerOwnerCommandRoutes(app: Express) {
               }
 
               const profile = await getPaymentProfile(device.user_id);
-              const overrideFormatted = decision.amountOverride
-                ? formatAmountWithCurrency(decision.amountOverride, profile.default_currency)
-                : '';
 
               let sentCount = 0;
               const sentLines: string[] = [];
               try {
                 for (let idx = 0; idx < pending.length; idx += 1) {
                   const task = pending[idx];
-                  if (overrideFormatted && !task.amount_display) {
-                    await updatePendingOwnerConfirmationAmount(device.user_id, task.id, overrideFormatted);
+                  if (decision.amountOverride && !task.amount_display) {
+                    const taskCurrency = resolveLocalCurrencyCode({
+                      explicitCurrency: task.currency_code,
+                      profileCurrency: profile.default_currency,
+                      phoneDigits: task.customer_contact || owner,
+                    });
+                    await updatePendingOwnerConfirmationAmount(
+                      device.user_id,
+                      task.id,
+                      formatAmountWithCurrency(decision.amountOverride, taskCurrency)
+                    );
                   }
                   const result = await dispatchFollowupTaskMessage({
                     userId: device.user_id,
@@ -209,7 +221,9 @@ export function registerOwnerCommandRoutes(app: Express) {
                   });
                   if (result.dispatched) {
                     sentCount += 1;
-                    sentLines.push(`• +${task.customer_contact.replace(/^\+/, '')}`);
+                    sentLines.push(
+                      `• +${task.customer_contact.replace(/^\+/, '')}${result.task?.amount_display ? ` (${result.task.amount_display})` : ''} · Ref: ${task.id}`
+                    );
                   }
                 }
               } catch (error) {
@@ -255,13 +269,18 @@ export function registerOwnerCommandRoutes(app: Express) {
         chain.commands.some((c) => Boolean(c.target_phone) && c.target_phone !== owner);
 
       if (selfRule && (!OWNER_COMMANDS_ENABLED || !hasTargetedCommand)) {
+        const ownerPayProfile = await getPaymentProfile(device.user_id).catch(() => null);
+        const resolvedCurrency = resolveLocalCurrencyCode({
+          profileCurrency: ownerPayProfile?.default_currency,
+          phoneDigits: owner,
+        });
         const result = await processInbound({
           device: deviceId,
           id,
           sender: owner,
           message: text,
           selfKeyword: true,
-          currency: 'USD',
+          currency: resolvedCurrency,
         });
         if (result.status !== 200) return res.status(result.status).json(result.body);
         return outcome(
@@ -312,12 +331,31 @@ export function registerOwnerCommandRoutes(app: Express) {
         const effectiveConfirmMode = chain.confirm_override || profile.owner_confirm_mode || 'smart';
         const needsConfirmation =
           chat === owner && shouldConfirmOwnerCommandBatch(validCommands, effectiveConfirmMode);
+        const batchCurrency = resolveLocalCurrencyCode({
+          profileCurrency: profile.default_currency,
+          phoneDigits: validCommands[0]?.target_phone || owner,
+        });
 
         if (needsConfirmation) {
           const previewBodies: string[] = [];
           for (const cmd of validCommands) {
             const triggerType = cmd.action === 'HELP' ? 'PAYMENT_REQUEST' : cmd.action;
-            const amountDisplay = formatAmountWithCurrency(cmd.amount_display, profile.default_currency);
+            const cmdCurrency = resolveLocalCurrencyCode({
+              profileCurrency: profile.default_currency,
+              phoneDigits: cmd.target_phone || owner,
+            });
+            const amountDisplay = formatAmountWithCurrency(cmd.amount_display, cmdCurrency);
+            const createdTask = await createCustomerFollowup(device.user_id, {
+              device_id: device.id,
+              trigger_type: triggerType,
+              customer_name: '',
+              customer_contact: cmd.target_phone,
+              order_id: cmd.order_id,
+              product_name: cmd.note,
+              amount_display: amountDisplay,
+              currency_code: cmdCurrency,
+              status: 'PENDING_CONFIRMATION',
+            });
             const { rendered } = renderFollowupCustomerBody({
               profile,
               rules,
@@ -326,22 +364,14 @@ export function registerOwnerCommandRoutes(app: Express) {
               order_id: cmd.order_id,
               product_name: cmd.note,
               amount_display: amountDisplay,
+              currency_code: cmdCurrency,
+              task_id: createdTask.id,
             });
             previewBodies.push(rendered);
-            await createCustomerFollowup(device.user_id, {
-              device_id: device.id,
-              trigger_type: triggerType,
-              customer_name: '',
-              customer_contact: cmd.target_phone,
-              order_id: cmd.order_id,
-              product_name: cmd.note,
-              amount_display: amountDisplay,
-              status: 'PENDING_CONFIRMATION',
-            });
           }
           const promptText = buildOwnerBatchConfirmationPrompt(
             validCommands,
-            profile.default_currency,
+            batchCurrency,
             { previewBodies }
           );
           const interactiveEnabled = found?.secrets.interactive_buttons !== false;
@@ -374,10 +404,15 @@ export function registerOwnerCommandRoutes(app: Express) {
         // Send directly to destination number(s)
         let sentCount = 0;
         const sentSummary: string[] = [];
+        const sentRefs: string[] = [];
         try {
           for (let idx = 0; idx < validCommands.length; idx += 1) {
             const cmd = validCommands[idx];
             const actionTrigger = cmd.action === 'HELP' ? 'PAYMENT_REQUEST' : cmd.action;
+            const cmdCurrency = resolveLocalCurrencyCode({
+              profileCurrency: profile.default_currency,
+              phoneDigits: cmd.target_phone || owner,
+            });
             const task = await createCustomerFollowup(device.user_id, {
               device_id: device.id,
               trigger_type: actionTrigger,
@@ -385,7 +420,8 @@ export function registerOwnerCommandRoutes(app: Express) {
               customer_contact: cmd.target_phone,
               order_id: cmd.order_id,
               product_name: cmd.note,
-              amount_display: formatAmountWithCurrency(cmd.amount_display, profile.default_currency),
+              amount_display: formatAmountWithCurrency(cmd.amount_display, cmdCurrency),
+              currency_code: cmdCurrency,
               status: 'SCHEDULED',
             });
             const suffix = validCommands.length === 1 ? `owner-send:${id}` : `owner-send:${id}:${idx}`;
@@ -397,6 +433,7 @@ export function registerOwnerCommandRoutes(app: Express) {
             if (result.dispatched) {
               sentCount += 1;
               sentSummary.push(`+${cmd.target_phone}`);
+              sentRefs.push(task.id);
             }
           }
         } catch (error) {
@@ -414,7 +451,7 @@ export function registerOwnerCommandRoutes(app: Express) {
             const label = OWNER_COMMAND_LABELS[actionTrigger];
             await sendSelfMessage(
               sentCount > 0
-                ? `✅ ${label} sent to +${single.target_phone}`
+                ? `✅ ${label} sent to +${single.target_phone}${sentRefs[0] ? `\n• Ref UUID: ${sentRefs[0]}` : ''}`
                 : `⚠️ ${label} saved. Delivery is unconfirmed. Verify the chat before resending from Orders & Payments.`
             );
           } else {

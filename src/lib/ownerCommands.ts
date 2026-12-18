@@ -399,9 +399,9 @@ export function findPhoneSpan(text: string, ownerDigits = ''): { start: number; 
 const ORDER_RE =
   /(?:^|\s)(?:#([A-Za-z0-9][\w-]{0,40})|(?:order|ord)\s*(?:no\.?|id)?\s*[:#-]?\s*([A-Za-z0-9][\w-]{0,40}))(?=\s|$|[,;])/i;
 const CURRENCY_AMOUNT_RE =
-  /(?:^|\s)((?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp)\s*\d[\d,]*(?:\.\d{1,2})?|\d[\d,]*(?:\.\d{1,2})?\s*(?:₹|rs\.?|inr|\/-|usd|eur|gbp))(?=\s|$|[,;])/i;
+  /(?:^|\s)((?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp|¥|jpy|aed|sar|sgd|s\$|cad|c\$|aud|a\$|brl|r\$|mxn|mx\$|idr|rp)\s*\d[\d,]*(?:\.\d{1,2})?|\d[\d,]*(?:\.\d{1,2})?\s*(?:₹|rs\.?|inr|\/-|usd|eur|gbp|jpy|aed|sar|sgd|cad|aud|brl|mxn|idr))(?=\s|$|[,;])/i;
 const CONTEXT_AMOUNT_RE =
-  /(?:^|\s)(?:amount(?:\s+of)?|amt(?:\s+of)?|payment\s+due(?:\s+(?:amount\s+)?of)?|due(?:\s+amount)?(?:\s+of)?|balance(?:\s+of)?|pending(?:\s+of)?|bill(?:\s+of)?|total(?:\s+of)?)\s*[:=-]?\s*((?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp)?\s*\d[\d,]*(?:\.\d{1,2})?)(?=\s|$|[,;.])/i;
+  /(?:^|\s)(?:amount(?:\s+of)?|amt(?:\s+of)?|payment\s+due(?:\s+(?:amount\s+)?of)?|due(?:\s+amount)?(?:\s+of)?|balance(?:\s+of)?|pending(?:\s+of)?|bill(?:\s+of)?|total(?:\s+of)?)\s*[:=-]?\s*((?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp|¥|jpy|aed|sar|sgd|s\$|cad|c\$|aud|a\$|brl|r\$|mxn|mx\$|idr|rp)?\s*\d[\d,]*(?:\.\d{1,2})?)(?=\s|$|[,;.])/i;
 const TRAILING_CONTEXT_AMOUNT_RE =
   /(?:^|\s)(\d[\d,]*(?:\.\d{1,2})?)\s*(?:due|payable|pending|only|rupees|dollars)(?=\s|$|[,;.])/i;
 const BARE_NUMBER_RE = /(?:^|\s)(\d[\d,]*(?:\.\d{1,2})?)(?=\s|$|[,;.])/i;
@@ -411,18 +411,44 @@ function formatAmount(raw: string): string {
   const num = (s.match(/\d[\d,]*(?:\.\d{1,2})?/) || [''])[0];
   if (!num) return '';
   const lower = s.toLowerCase();
-  if (/₹|rs|inr/.test(lower)) return `₹${num}`;
-  if (/\$|usd/.test(lower)) return `$${num}`;
-  if (/€|eur/.test(lower)) return `€${num}`;
-  if (/£|gbp/.test(lower)) return `£${num}`;
+  if (/₹|\brs\.?\b|\binr\b/.test(lower)) return `₹${num}`;
+  if (/\bs\$|\bsgd\b/.test(lower)) return `S$${num}`;
+  if (/\bc\$|\bcad\b/.test(lower)) return `C$${num}`;
+  if (/\ba\$|\baud\b/.test(lower)) return `A$${num}`;
+  if (/\br\$|\bbrl\b/.test(lower)) return `R$${num}`;
+  if (/\bmx\$|\bmxn\b/.test(lower)) return `MX$${num}`;
+  if (/\$|\busd\b/.test(lower)) return `$${num}`;
+  if (/€|\beur\b/.test(lower)) return `€${num}`;
+  if (/£|\bgbp\b/.test(lower)) return `£${num}`;
+  if (/¥|\bjpy\b/.test(lower)) return `¥${num}`;
+  if (/\baed\b/.test(lower)) return `AED ${num}`;
+  if (/\bsar\b/.test(lower)) return `SAR ${num}`;
+  if (/\bidr\b|\brp\b/.test(lower)) return `Rp ${num}`;
   return num;
 }
 
 export function formatAmountWithCurrency(amount: string, currencyCode: string): string {
-  if (!amount || !/^\d/.test(amount)) return amount;
-  const symbols: Record<string, string> = { INR: '₹', USD: '$', EUR: '€', GBP: '£' };
+  const trimmed = String(amount || '').trim();
+  if (!trimmed) return '';
+  if (!/^\d/.test(trimmed)) return trimmed;
+  const symbols: Record<string, string> = {
+    INR: '₹',
+    USD: '$',
+    EUR: '€',
+    GBP: '£',
+    SGD: 'S$',
+    JPY: '¥',
+    BRL: 'R$',
+    MXN: 'MX$',
+    CAD: 'C$',
+    AUD: 'A$',
+    AED: 'AED ',
+    SAR: 'SAR ',
+    IDR: 'Rp ',
+  };
   const code = (currencyCode || '').toUpperCase();
-  return symbols[code] ? `${symbols[code]}${amount}` : code ? `${code} ${amount}` : amount;
+  if (code in symbols) return `${symbols[code]}${trimmed}`;
+  return code ? `${code} ${trimmed}` : trimmed;
 }
 
 function escapeRegExp(s: string): string {

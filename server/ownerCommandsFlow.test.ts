@@ -10,23 +10,42 @@ import express from 'express';
 test('self-message "9674222014 payment due amount of 100" confirms to self first and sends to destination after confirmation', async () => {
   const prevCwd = process.cwd();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relaywa-owner-flow-'));
-  const sentMessages: Array<{ url: string; phone: string; text: string; buttons?: unknown[] }> = [];
+  const sentMessages: Array<{
+    url: string;
+    phone: string;
+    text: string;
+    buttons?: unknown[];
+    isMultipartImage?: boolean;
+  }> = [];
 
   const mockGowa = http.createServer(async (req, res) => {
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    const parsed = JSON.parse(body || '{}') as {
-      phone: string;
-      message?: string;
-      body?: string;
-      buttons?: unknown[];
-    };
-    sentMessages.push({
-      url: req.url || '',
-      phone: parsed.phone,
-      text: parsed.message || parsed.body || '',
-      buttons: parsed.buttons,
-    });
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    const contentType = String(req.headers['content-type'] || '');
+    if (contentType.includes('multipart/form-data')) {
+      const phoneMatch = /name="phone"\r?\n\r?\n([^\r\n]+)/i.exec(rawBody);
+      const captionMatch = /name="caption"\r?\n\r?\n([\s\S]*?)\r?\n--/i.exec(rawBody);
+      sentMessages.push({
+        url: req.url || '',
+        phone: (phoneMatch?.[1] || '').trim(),
+        text: (captionMatch?.[1] || '').trim(),
+        isMultipartImage: true,
+      });
+    } else {
+      const parsed = JSON.parse(rawBody || '{}') as {
+        phone: string;
+        message?: string;
+        body?: string;
+        buttons?: unknown[];
+      };
+      sentMessages.push({
+        url: req.url || '',
+        phone: parsed.phone,
+        text: parsed.message || parsed.body || '',
+        buttons: parsed.buttons,
+      });
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({
@@ -55,6 +74,7 @@ test('self-message "9674222014 payment due amount of 100" confirms to self first
 
   const { registerOwnerCommandRoutes } = await import('./controllers/ownerCommands');
   const { registerCommerceRoutes } = await import('./controllers/commerce');
+  const { registerMessagingRoutes } = await import('./controllers/messaging');
   const { INTERNAL_N8N_SECRET, OWNER_COMMANDS_ENABLED } = await import('./runtime');
 
   assert.equal(OWNER_COMMANDS_ENABLED, true);
@@ -73,10 +93,37 @@ test('self-message "9674222014 payment due amount of 100" confirms to self first
   );
   await db.updateDeviceConnection(device.id, 'CONNECTED', '+919876543210');
 
+  const sampleQrPng =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  await db.upsertPaymentProfile(created.user.id, {
+    business_display_name: 'Test Merchant Studio',
+    allow_customer_choice: true,
+    default_currency: 'INR',
+    owner_confirm_mode: 'smart',
+    owner_send_self_receipt: true,
+    payment_link_enabled: false,
+    payment_link_url: '',
+    payment_link_label: 'Pay Online',
+    upi_enabled: true,
+    upi_id: 'merchant@upi',
+    upi_payee_name: 'Test Merchant',
+    qr_enabled: true,
+    qr_image_data_url: sampleQrPng,
+    qr_caption: 'Scan QR with any UPI app',
+    bank_enabled: false,
+    bank_name: '',
+    bank_account_holder: '',
+    bank_account_number: '',
+    bank_routing_code: '',
+    cod_enabled: false,
+    cod_note: '',
+  });
+
   const app = express();
   app.use(express.json());
   registerOwnerCommandRoutes(app);
   registerCommerceRoutes(app);
+  registerMessagingRoutes(app);
 
   const apiServer = http.createServer(app);
   apiServer.listen(0, '127.0.0.1');
@@ -147,8 +194,15 @@ test('self-message "9674222014 payment due amount of 100" confirms to self first
     assert.equal(step2.sent, true);
     assert.equal(step2.reason, 'OWNER_BATCH_CONFIRMED');
 
-    // Destination message goes cleanly to 919674222014 without any links and matches previewed body; receipt goes to owner self-chat
-    const destMsg = sentMessages[1];
+    // Destination receives QR image (/send/image) + exact previewed payment body (/send/interactive) without any links; receipt goes to owner self-chat
+    const destQrMsg = sentMessages[1];
+    assert.equal(destQrMsg.url, '/send/image');
+    assert.equal(destQrMsg.isMultipartImage, true);
+    assert.equal(destQrMsg.phone, '919674222014');
+    assert.match(destQrMsg.text, /₹100/);
+
+    const destMsg = sentMessages[2];
+    assert.equal(destMsg.url, '/send/interactive');
     assert.equal(destMsg.phone, '919674222014');
     assert.doesNotMatch(destMsg.text, /https?:\/\/|wa\.me/i);
     assert.match(destMsg.text, /100/);
@@ -157,12 +211,17 @@ test('self-message "9674222014 payment due amount of 100" confirms to self first
       'Self confirmation message should contain exact body sent to customer'
     );
 
-    const receiptMsg = sentMessages[2];
+    const receiptMsg = sentMessages[3];
     assert.equal(receiptMsg.phone, '919876543210');
     assert.match(receiptMsg.text, /\+919674222014/);
+    assert.match(receiptMsg.text, new RegExp(pending[0].id));
 
     const taskAfter = await db.findCustomerFollowupById(pending[0].id, created.user.id);
     assert.equal(taskAfter?.status, 'SENT');
+    assert.equal(taskAfter?.currency_code, 'INR');
+    assert.ok(taskAfter?.outbound_message_id);
+    assert.match(destMsg.text, new RegExp(pending[0].id));
+    assert.match(destMsg.text, /₹100/);
 
     // 3. Reject button cancels without sending to customer
     const countBeforeRejectFlow = sentMessages.length;
@@ -260,6 +319,82 @@ test('self-message "9674222014 payment due amount of 100" confirms to self first
     const dropBtns = selfDrop.buttons as Array<{ params: { display_text: string } }>;
     assert.equal(dropBtns[0].params.display_text, 'Confirm / Send');
     assert.equal(dropBtns[1].params.display_text, 'Reject');
+
+    // 5. Customer 919674222014 texts "get qr" -> receives QR image (/send/image) + ₹100 payment instructions & Payment Done button
+    const callCustomerInbound = async (payload: Record<string, unknown>) => {
+      const resp = await fetch(`${baseUrl}/api/internal/n8n/process-and-send`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-secret': INTERNAL_N8N_SECRET,
+        },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(resp.status, 200);
+      return (await resp.json()) as { allowed?: boolean; sent?: boolean; reason?: string };
+    };
+
+    const countBeforeQr = sentMessages.length;
+    const qrRes = await callCustomerInbound({
+      gowa_device_id: 'wa-test-device',
+      sender_phone: '919674222014',
+      message_text: 'get qr',
+      message_id: 'cust-in-getqr-1',
+    });
+    assert.equal(qrRes.allowed, true);
+    assert.equal(qrRes.sent, true);
+
+    const qrSlice = sentMessages.slice(countBeforeQr);
+    assert.equal(qrSlice.length, 2);
+    assert.equal(qrSlice[0].url, '/send/image');
+    assert.equal(qrSlice[0].isMultipartImage, true);
+    assert.equal(qrSlice[0].phone, '919674222014');
+    assert.match(qrSlice[0].text, /₹100/);
+    assert.match(qrSlice[0].text, new RegExp(pending[0].id));
+
+    assert.equal(qrSlice[1].url, '/send/interactive');
+    assert.equal(qrSlice[1].phone, '919674222014');
+    assert.match(qrSlice[1].text, /₹100/);
+    assert.match(qrSlice[1].text, new RegExp(pending[0].id));
+    const qrButtons = qrSlice[1].buttons as Array<{ params: { display_text: string; id: string } }>;
+    assert.equal(qrButtons[0].params.display_text, 'Payment Done');
+
+    const taskAfterQr = await db.findCustomerFollowupById(pending[0].id, created.user.id);
+    assert.ok(taskAfterQr?.outbound_message_id);
+
+    // 6. Customer replies quoting the QR payment message with "payment done" -> task becomes PAID & owner self-chat receives Customer Paid receipt with all identifiers + ₹100
+    const countBeforePaid = sentMessages.length;
+    const paidRes = await callCustomerInbound({
+      gowa_device_id: 'wa-test-device',
+      sender_phone: '919674222014',
+      message_text: 'payment done',
+      message_id: 'cust-in-paid-1',
+      quoted_message_id: taskAfterQr!.outbound_message_id,
+    });
+    assert.equal(paidRes.allowed, true);
+    assert.equal(paidRes.sent, true);
+
+    const paidSlice = sentMessages.slice(countBeforePaid);
+    // Owner self receipt is sent during payment confirmation, followed by customer confirmation message
+    const ownerReceipt = paidSlice.find((m) => m.phone === '919876543210');
+    const custConfirm = paidSlice.find((m) => m.phone === '919674222014');
+    assert.ok(ownerReceipt, 'Owner self number must receive Customer Paid notification');
+    assert.match(ownerReceipt.text, /Customer Paid/i);
+    assert.match(ownerReceipt.text, /₹100/);
+    assert.match(ownerReceipt.text, /INR/);
+    assert.match(ownerReceipt.text, /"payment done"/i);
+    assert.match(ownerReceipt.text, new RegExp(pending[0].id));
+    assert.match(ownerReceipt.text, /cust-in-paid-1/);
+    assert.match(ownerReceipt.text, new RegExp(taskAfterQr!.outbound_message_id!));
+    assert.match(ownerReceipt.text, /Ledger Key:/i);
+
+    assert.ok(custConfirm);
+    assert.match(custConfirm.text, /₹100/);
+    assert.match(custConfirm.text, new RegExp(pending[0].id));
+
+    const taskAfterPaid = await db.findCustomerFollowupById(pending[0].id, created.user.id);
+    assert.equal(taskAfterPaid?.status, 'PAID');
+    assert.equal(taskAfterPaid?.customer_feedback, 'payment done');
   } finally {
     apiServer.closeAllConnections?.();
     mockGowa.closeAllConnections?.();

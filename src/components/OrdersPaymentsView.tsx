@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { ApiError, api, type WhatsAppDevice } from '../lib/api';
 import { CHANNEL_META } from '../lib/channelMeta';
-import { CURRENCY_CATALOG, formatCurrencyAmount } from '../lib/geoCurrency';
+import { CURRENCY_CATALOG, formatCurrencyAmount, resolveLocalCurrencyCode } from '../lib/geoCurrency';
 import { useLocale } from '../lib/LocaleContext';
 import { DIAL_COUNTRY_OPTIONS, validatePhoneInput, type PhoneValidationResult } from '../lib/phoneNumber';
 import { PhoneNumberField } from './PhoneNumberField';
@@ -196,6 +196,16 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
       : dialCountry.dialCode);
   const syntheticOwnerDigits =
     (!selfDialOverride && linkedPhoneDigits) || `${activeLocalDialCode}0000000000`;
+  const effectiveCurrency = resolveLocalCurrencyCode({
+    profileCurrency: paymentProfile.default_currency,
+    requestCurrency: currency,
+    phoneDigits: formContactValidation?.gowaDigits || linkedPhoneDigits || syntheticOwnerDigits,
+  });
+  const selfChainCurrency = resolveLocalCurrencyCode({
+    profileCurrency: paymentProfile.default_currency,
+    requestCurrency: currency,
+    phoneDigits: syntheticOwnerDigits,
+  });
   const parsedSelfChain = parseOwnerCommandChain(selfChainText, {
     chat: 'self',
     ownerDigits: syntheticOwnerDigits,
@@ -317,6 +327,9 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
     setCreatingTask(true);
     setNotice(null);
     try {
+      const formattedAmount = formAmount.trim()
+        ? formatAmountWithCurrency(formAmount.trim(), effectiveCurrency)
+        : '';
       const res = await api.createFollowupTask({
         device_id: formDeviceId,
         trigger_type: formTrigger,
@@ -324,7 +337,8 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
         customer_contact: contactValidation.e164,
         order_id: formOrderId.trim() || `ORD-${Math.floor(1000 + Math.random() * 9000)}`,
         product_name: formProduct.trim() || 'Order Item',
-        amount_display: formAmount.trim(),
+        amount_display: formattedAmount,
+        currency_code: effectiveCurrency,
         custom_payment_note: formCustomNote.trim(),
         custom_qr_data_url: formCustomQr,
         custom_payment_link: formCustomLink.trim(),
@@ -476,6 +490,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
         raw_message: selfChainText.trim(),
         default_dial_digits: activeLocalDialCode,
         prefer_dial_digits: Boolean(selfDialOverride),
+        currency_code: selfChainCurrency,
         confirm_mode_override: confirmOverride,
       });
 
@@ -746,7 +761,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     Send Order Check-In or Payment Request
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Region default {dialCountry.flag} +{dialCountry.dialCode} and {currency} applied automatically.
+                    Region default {dialCountry.flag} +{dialCountry.dialCode} and {effectiveCurrency} applied automatically.
                   </p>
                 </div>
 
@@ -958,7 +973,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                                 </div>
                                 <div className="font-mono text-slate-800">
                                   {cmd.amount_display
-                                    ? formatAmountWithCurrency(cmd.amount_display, currency)
+                                    ? formatAmountWithCurrency(cmd.amount_display, selfChainCurrency)
                                     : 'No amount'}
                                 </div>
                               </li>
@@ -968,14 +983,21 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                             const firstCmd = parsedSelfChain.commands[0];
                             const trigger = firstCmd.action === 'HELP' ? 'PAYMENT_REQUEST' : firstCmd.action;
                             const rule = rules.find((r) => r.trigger_type === trigger);
+                            const formattedAmt = formatAmountWithCurrency(
+                              firstCmd.amount_display,
+                              selfChainCurrency
+                            );
                             const previewBody = renderFollowupTemplate({
                               template:
                                 rule?.message_template || FOLLOWUP_TRIGGER_META[trigger].defaultTemplate,
                               customerName: 'Customer',
                               orderId: firstCmd.order_id || 'ORD-NEW',
                               productName: firstCmd.note || 'Payment Reminder',
-                              amountDisplay: formatAmountWithCurrency(firstCmd.amount_display, currency),
+                              amountDisplay: formattedAmt,
                               paymentInstructions: formatPaymentInstructionsText(paymentProfile, {
+                                orderId: firstCmd.order_id || 'ORD-NEW',
+                                amountDisplay: formattedAmt,
+                                currencyCode: selfChainCurrency,
                                 omitLinksInText: true,
                               }),
                             });
@@ -1124,7 +1146,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                   </div>
                   <div>
                     <label htmlFor="req-amount" className="block text-xs font-medium text-slate-700">
-                      Amount
+                      Amount ({effectiveCurrency})
                     </label>
                     <input
                       id="req-amount"
@@ -1132,8 +1154,8 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                       value={formAmount}
                       onChange={(e) => setFormAmount(e.target.value)}
                       placeholder={formatCurrencyAmount(
-                        Math.round(49 * (CURRENCY_CATALOG[currency]?.fxRateFromUsd || 1)),
-                        currency,
+                        Math.round(49 * (CURRENCY_CATALOG[effectiveCurrency]?.fxRateFromUsd || 1)),
+                        effectiveCurrency,
                         language
                       )}
                       className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
@@ -1372,7 +1394,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                         type="text"
                         value={pendingAmountOverride}
                         onChange={(e) => setPendingAmountOverride(e.target.value)}
-                        placeholder={`e.g. 500 (${currency})`}
+                        placeholder={`e.g. 500 (${effectiveCurrency})`}
                         className="w-40 rounded-lg border border-violet-300 bg-white px-2.5 py-1 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
                       />
                     </div>
@@ -1426,7 +1448,10 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                             <div className="mt-1 text-xs text-slate-600">
                               <strong className="text-slate-800">{meta.title}</strong> · {task.product_name}
                               {task.amount_display ? ` · ${task.amount_display}` : ''} ·{' '}
-                              <span className="font-mono">{task.customer_contact}</span>
+                              <span className="font-mono">{task.customer_contact}</span> ·{' '}
+                              <span className="font-mono text-[11px] text-slate-500" title={`UUID: ${task.id}`}>
+                                Ref: {task.id.slice(0, 8)}
+                              </span>
                             </div>
                           </div>
 
@@ -1600,7 +1625,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
                   <label htmlFor="pay-biz-name" className="block text-xs font-medium text-slate-700">
                     Business / Payee Name
@@ -1615,9 +1640,28 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                   />
                 </div>
+                <div>
+                  <label htmlFor="pay-default-currency" className="block text-xs font-medium text-slate-700">
+                    Local Currency
+                  </label>
+                  <select
+                    id="pay-default-currency"
+                    value={paymentProfile.default_currency || 'USD'}
+                    onChange={(e) =>
+                      setPaymentProfile((p) => ({ ...p, default_currency: e.target.value }))
+                    }
+                    className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                  >
+                    {Object.values(CURRENCY_CATALOG).map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
                 <div className="flex items-end">
-                  <label className="w-full flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs font-medium text-slate-800 cursor-pointer">
-                    <span>Let customers pick their preferred mode in chat</span>
+                  <label className="w-full flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-medium text-slate-800 cursor-pointer">
+                    <span>Let customers pick mode in chat</span>
                     <input
                       type="checkbox"
                       checked={paymentProfile.allow_customer_choice}
@@ -2153,31 +2197,52 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
               <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
                 <p className="text-sm text-slate-800 whitespace-pre-wrap leading-relaxed">
                   {previewTask.last_message_sent ||
-                    renderFollowupTemplate({
-                      template:
-                        rules.find((r) => r.trigger_type === previewTask.trigger_type)?.message_template ||
-                        FOLLOWUP_TRIGGER_META[previewTask.trigger_type].defaultTemplate,
-                      customerName: previewTask.customer_name,
-                      orderId: previewTask.order_id,
-                      productName: previewTask.product_name,
-                      amountDisplay: previewTask.amount_display,
-                      paymentInstructions:
-                        previewTask.trigger_type === 'PAYMENT_REQUEST' ||
-                        previewTask.selected_payment_modes.length > 0 ||
-                        previewTask.custom_payment_link ||
-                        previewTask.custom_qr_data_url
-                          ? formatPaymentInstructionsText(paymentProfile, {
-                              custom_payment_link: previewTask.custom_payment_link || undefined,
-                              custom_qr_data_url: previewTask.custom_qr_data_url || undefined,
-                              custom_payment_note: previewTask.custom_payment_note || undefined,
-                              selected_payment_modes:
-                                previewTask.selected_payment_modes.length > 0
-                                  ? previewTask.selected_payment_modes
-                                  : undefined,
-                            })
-                          : '',
-                    })}
+                    (() => {
+                      const previewCurrency = resolveLocalCurrencyCode({
+                        explicitCurrency: previewTask.currency_code,
+                        profileCurrency: paymentProfile.default_currency,
+                        requestCurrency: currency,
+                        phoneDigits: previewTask.customer_contact,
+                      });
+                      const previewAmount = previewTask.amount_display
+                        ? formatAmountWithCurrency(previewTask.amount_display, previewCurrency)
+                        : '';
+                      return renderFollowupTemplate({
+                        template:
+                          rules.find((r) => r.trigger_type === previewTask.trigger_type)?.message_template ||
+                          FOLLOWUP_TRIGGER_META[previewTask.trigger_type].defaultTemplate,
+                        customerName: previewTask.customer_name,
+                        orderId: previewTask.order_id,
+                        productName: previewTask.product_name,
+                        amountDisplay: previewAmount,
+                        paymentInstructions:
+                          previewTask.trigger_type === 'PAYMENT_REQUEST' ||
+                          previewTask.selected_payment_modes.length > 0 ||
+                          previewTask.custom_payment_link ||
+                          previewTask.custom_qr_data_url
+                            ? formatPaymentInstructionsText(paymentProfile, {
+                                custom_payment_link: previewTask.custom_payment_link || undefined,
+                                custom_qr_data_url: previewTask.custom_qr_data_url || undefined,
+                                custom_payment_note: previewTask.custom_payment_note || undefined,
+                                selected_payment_modes:
+                                  previewTask.selected_payment_modes.length > 0
+                                    ? previewTask.selected_payment_modes
+                                    : undefined,
+                                orderId: previewTask.order_id,
+                                amountDisplay: previewAmount,
+                                currencyCode: previewCurrency,
+                                taskId: previewTask.id,
+                              })
+                            : '',
+                      });
+                    })()}
                 </p>
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] font-mono text-slate-600 space-y-0.5">
+                  <div>Request UUID: {previewTask.id}</div>
+                  {previewTask.outbound_message_id && (
+                    <div>WhatsApp Msg ID: {previewTask.outbound_message_id}</div>
+                  )}
+                </div>
 
                 {(previewTask.custom_qr_data_url ||
                   (paymentProfile.qr_enabled && paymentProfile.qr_image_data_url)) && (

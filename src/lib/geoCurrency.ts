@@ -289,3 +289,57 @@ export function formatUsdPriceInCurrency(
 ): string {
   return formatCurrencyAmount(convertUsdAmount(usdAmount, currencyCode), currencyCode, uiLang);
 }
+
+const DIAL_PREFIX_TO_CURRENCY: Array<{ dialPrefix: string; currency: SupportedCurrencyCode }> = [
+  { dialPrefix: '971', currency: 'AED' },
+  { dialPrefix: '966', currency: 'SAR' },
+  { dialPrefix: '91', currency: 'INR' },
+  { dialPrefix: '81', currency: 'JPY' },
+  { dialPrefix: '65', currency: 'SGD' },
+  { dialPrefix: '62', currency: 'IDR' },
+  { dialPrefix: '61', currency: 'AUD' },
+  { dialPrefix: '55', currency: 'BRL' },
+  { dialPrefix: '52', currency: 'MXN' },
+  { dialPrefix: '49', currency: 'EUR' },
+  { dialPrefix: '44', currency: 'GBP' },
+  { dialPrefix: '39', currency: 'EUR' },
+  { dialPrefix: '34', currency: 'EUR' },
+  { dialPrefix: '33', currency: 'EUR' },
+  { dialPrefix: '31', currency: 'EUR' },
+  { dialPrefix: '1', currency: 'USD' },
+];
+
+export function inferCurrencyFromPhoneDigits(phone?: string | null): SupportedCurrencyCode | null {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (!digits || digits.length < 10) return null;
+  for (const entry of DIAL_PREFIX_TO_CURRENCY) {
+    if (digits.startsWith(entry.dialPrefix)) {
+      return entry.currency;
+    }
+  }
+  return null;
+}
+
+export function resolveLocalCurrencyCode(input: {
+  explicitCurrency?: string | null;
+  requestCurrency?: string | null;
+  profileCurrency?: string | null;
+  phoneDigits?: string | null;
+}): SupportedCurrencyCode {
+  const explicit = String(input.explicitCurrency || '').trim().toUpperCase();
+  if (isValidCurrencyCode(explicit)) return explicit;
+
+  const profile = String(input.profileCurrency || '').trim().toUpperCase();
+  const req = String(input.requestCurrency || '').trim().toUpperCase();
+  const inferred = inferCurrencyFromPhoneDigits(input.phoneDigits);
+
+  // Respect explicit non-USD store profile currency first; if profile is still default USD,
+  // prefer the non-USD request locale or phone-country currency (e.g. +91 -> INR).
+  if (isValidCurrencyCode(profile) && profile !== 'USD') return profile;
+  if (isValidCurrencyCode(req) && req !== 'USD') return req;
+  if (inferred) return inferred;
+  if (isValidCurrencyCode(profile)) return profile;
+  if (isValidCurrencyCode(req)) return req;
+  return 'USD';
+}
+

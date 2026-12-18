@@ -171,6 +171,8 @@ CREATE TABLE IF NOT EXISTS customer_followups (
   order_id               VARCHAR(64) NOT NULL DEFAULT '',
   product_name           VARCHAR(160) NOT NULL DEFAULT '',
   amount_display         VARCHAR(48) NOT NULL DEFAULT '',
+  currency_code          VARCHAR(8) NOT NULL DEFAULT '',
+  outbound_message_id    TEXT NOT NULL DEFAULT '',
   status                 VARCHAR(24) NOT NULL DEFAULT 'SCHEDULED',
   custom_payment_note    TEXT NOT NULL DEFAULT '',
   custom_qr_data_url     TEXT NOT NULL DEFAULT '',
@@ -183,8 +185,13 @@ CREATE TABLE IF NOT EXISTS customer_followups (
   completed_at           TIMESTAMPTZ
 );
 
+ALTER TABLE customer_followups ADD COLUMN IF NOT EXISTS currency_code VARCHAR(8) NOT NULL DEFAULT '';
+ALTER TABLE customer_followups ADD COLUMN IF NOT EXISTS outbound_message_id TEXT NOT NULL DEFAULT '';
+
 CREATE INDEX IF NOT EXISTS idx_customer_followups_user_created
   ON customer_followups (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_customer_followups_outbound_msg
+  ON customer_followups (user_id, outbound_message_id);
 
 -- Durable inbound delivery ledger; uncertain sends require reconciliation.
 CREATE TABLE IF NOT EXISTS inbound_delivery (

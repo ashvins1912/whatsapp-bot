@@ -610,6 +610,79 @@ export async function fetchGowaVoiceAudio(ctx: GowaClientContext, device: string
   return audio;
 }
 
+export async function sendGowaImageMessage(
+  ctx: GowaClientContext,
+  gowaDeviceId: string,
+  phone: string,
+  imageDataUrlOrUrl: string,
+  caption = '',
+  idempotencyKey?: string
+): Promise<Record<string, unknown>> {
+  const trimmedImage = String(imageDataUrlOrUrl || '').trim();
+  const baseUrl = normalizeGowaBaseUrl(ctx.baseUrl);
+  const fetchFn =
+    ctx.fetchImpl ||
+    trackedFetch(
+      'gowa_http',
+      process.env.GOWA_TLS_PINS
+        ? pinnedFetch(
+            process.env.GOWA_TLS_PINS.split(',').map((p) => p.trim()),
+            process.env.GOWA_TLS_CA_PEM
+          )
+        : fetch
+    );
+
+  const form = new FormData();
+  form.append('phone', phone);
+  if (caption.trim()) {
+    form.append('caption', caption.trim().slice(0, 1024));
+  }
+
+  const dataMatch = /^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=]+)$/i.exec(trimmedImage);
+  if (dataMatch) {
+    const mime = dataMatch[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : dataMatch[1].toLowerCase();
+    const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+    const bytes = Buffer.from(dataMatch[2], 'base64');
+    form.append('image', new Blob([bytes], { type: mime }), `payment-qr.${ext}`);
+  } else if (/^https:\/\//i.test(trimmedImage)) {
+    form.append('image_url', trimmedImage);
+  } else {
+    throw new GowaHttpError('Invalid QR image payload for WhatsApp dispatch', 400);
+  }
+
+  const headers: Record<string, string> = {
+    'X-Device-Id': gowaDeviceId,
+    ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+  };
+  if (ctx.basicAuth?.trim()) {
+    headers['Authorization'] = `Basic ${Buffer.from(ctx.basicAuth.trim()).toString('base64')}`;
+  }
+
+  const res = await fetchFn(`${baseUrl}/send/image`, {
+    method: 'POST',
+    headers,
+    body: form,
+    redirect: 'error',
+    signal: AbortSignal.timeout(12_000),
+  });
+
+  const text = await res.text();
+  let json: Record<string, unknown> = {};
+  try {
+    json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch {
+    json = { raw: text };
+  }
+  if (!res.ok) {
+    const msg = String(json?.message || json?.error || `GOWA HTTP ${res.status}`);
+    const code = typeof json?.code === 'string' ? json.code : undefined;
+    throw new GowaHttpError(msg, res.status, code);
+  }
+
+  gowaSendMessageId(json);
+  return json;
+}
+
 export async function sendGowaMenu(ctx:GowaClientContext, device:string, phone:string,
   menu:{body:string;buttons:unknown[]}, idempotencyKey:string) {
   const result=await requestGowaJson(ctx,'/send/interactive',{
@@ -624,7 +697,26 @@ export async function sendGowaMenu(ctx:GowaClientContext, device:string, phone:s
  * explicit validation error is safe to downgrade; a timeout or ambiguous
  * acknowledgement stays in REVIEW and is never resent. */
 export async function sendGowaPresentedReply(ctx:GowaClientContext,device:string,phone:string,
-  presentation:{body:string;buttons:unknown[]},idempotencyKey:string) {
+  presentation:{body:string;buttons:unknown[];image_data_url?:string;image_caption?:string},idempotencyKey:string) {
+  if (presentation.image_data_url) {
+    try {
+      const imageResult = await sendGowaImageMessage(
+        ctx,
+        device,
+        phone,
+        presentation.image_data_url,
+        presentation.image_caption || (presentation.buttons.length === 0 ? presentation.body : 'Scan QR code to pay'),
+        `${idempotencyKey}:qr`
+      );
+      if (!presentation.buttons.length && !presentation.image_caption) {
+        return imageResult;
+      }
+    } catch (error) {
+      if (!(error instanceof GowaHttpError && (error.status===400 || error.status===404 || error.status===405 || error.status===501))) {
+        throw error;
+      }
+    }
+  }
   if(presentation.buttons.length){
     try {return await sendGowaMenu(ctx,device,phone,presentation,idempotencyKey);}
     catch(error){

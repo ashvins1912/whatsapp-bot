@@ -67,6 +67,8 @@ export interface CustomerFollowupTask {
   order_id: string;
   product_name: string;
   amount_display: string;
+  currency_code?: string;
+  outbound_message_id?: string;
   status: FollowupStatus;
   custom_payment_note: string;
   custom_qr_data_url: string;
@@ -324,6 +326,8 @@ export function formatPaymentInstructionsText(
     focusMode?: PaymentModeKey | null;
     orderId?: string;
     amountDisplay?: string;
+    currencyCode?: string;
+    taskId?: string;
     omitLinksInText?: boolean;
   }
 ): string {
@@ -331,11 +335,31 @@ export function formatPaymentInstructionsText(
   const targetModes =
     override?.focusMode && enabled.includes(override.focusMode) ? [override.focusMode] : enabled;
 
-  if (targetModes.length === 0) {
-    return 'Tap a button below or reply here and our team will assist with your payment right away.';
+  const lines: string[] = [];
+  const headerParts: string[] = [];
+  if (override?.orderId?.trim()) {
+    headerParts.push(`Order #${override.orderId.trim().replace(/^#/, '')}`);
+  }
+  if (override?.amountDisplay?.trim()) {
+    headerParts.push(`Amount Due: ${override.amountDisplay.trim()}`);
+  } else if (override?.currencyCode?.trim()) {
+    headerParts.push(`Currency: ${override.currencyCode.trim().toUpperCase()}`);
+  }
+  if (headerParts.length > 0) {
+    lines.push(headerParts.join(' · '));
   }
 
-  const lines: string[] = [];
+  if (targetModes.length === 0) {
+    if (lines.length === 0) {
+      return 'Tap a button below or reply here and our team will assist with your payment right away.';
+    }
+    lines.push('Tap a button below or reply here and our team will assist with your payment right away.');
+    if (override?.taskId?.trim()) {
+      lines.push(`Ref: ${override.taskId.trim()}`);
+    }
+    return lines.join('\n');
+  }
+
   const effectiveLink =
     override?.custom_payment_link && isSafeHttpUrl(override.custom_payment_link)
       ? override.custom_payment_link
@@ -373,6 +397,9 @@ export function formatPaymentInstructionsText(
   if (override?.custom_payment_note?.trim()) {
     lines.push(`Note: ${override.custom_payment_note.trim()}`);
   }
+  if (override?.taskId?.trim()) {
+    lines.push(`Ref: ${override.taskId.trim()}`);
+  }
 
   return lines.join('\n');
 }
@@ -409,6 +436,58 @@ export function detectFocusedPaymentMode(messageText: string): PaymentModeKey | 
   if (/\b(link|card|checkout|online|stripe|razorpay|paypal)\b/.test(lower)) hits.push('payment_link');
   if (/\b(cod|cash on delivery|doorstep)\b/.test(lower)) hits.push('cod');
   return hits.length === 1 ? hits[0] : null;
+}
+
+export function detectGetQrMessage(messageText: string): boolean {
+  const clean = String(messageText || '').trim().toLowerCase();
+  if (!clean || detectPaymentDoneMessage(clean)) return false;
+  return /^(?:get\s*qr(?:\s*code)?|send\s*qr(?:\s*code)?|show\s*qr(?:\s*code)?|qr(?:\s*code)?|pay\s*(?:by|via|with)?\s*qr(?:\s*code)?|scan\s*(?:and\s*pay|qr)|qr\s*bhejo|qr\s*code\s*bhejo)\b/i.test(
+    clean
+  ) || /\b(?:get|send|share|show|give)\s+(?:me\s+)?(?:the\s+|your\s+|a\s+)?qr(?:\s*code)?\b/i.test(clean);
+}
+
+export function detectPaymentDoneMessage(messageText: string): boolean {
+  const clean = String(messageText || '').trim().toLowerCase();
+  if (!clean || clean.length > 240) return false;
+  if (
+    /\b(?:not\s+paid|not\s+done|didn['’]?t\s+pay|did\s+not\s+pay|haven['’]?t\s+paid|have\s+not\s+paid|unpaid|failed|declined|pending|cannot\s+pay|can['’]?t\s+pay|unable\s+to\s+pay|how\s+to\s+pay|nahi\s+(?:kiya|hua|bheja)|mat)\b/i.test(
+      clean
+    )
+  ) {
+    return false;
+  }
+  return (
+    /\b(?:payment\s+(?:is\s+)?(?:done|completed?|made|sent|transferred|success(?:ful)?|received)|paid(?:\s+(?:now|already|today|via|by|through|on))?|i\s+(?:have\s+|just\s+)?paid|already\s+paid|just\s+paid|(?:amount|bill|due|invoice)\s+(?:is\s+)?paid|(?:upi|qr|gpay|phonepe|paytm|transfer)\s+(?:is\s+)?(?:done|paid|completed?|sent)|done\s+(?:with\s+)?payment|sent\s+(?:the\s+)?payment|transferred\s+(?:the\s+)?amount|bhugtan\s+(?:ho\s+gaya|kar\s+diya)|payment\s+kar\s+diya|paise?\s+bhej\s+diy[ae])\b/i.test(
+      clean
+    ) || /^(?:paid|done\s+payment)$/i.test(clean)
+  );
+}
+
+export function extractMessageIdentifiers(text: string): {
+  uuids: string[];
+  orderIds: string[];
+} {
+  const src = String(text || '');
+  const uuids = Array.from(
+    new Set(
+      (src.match(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi) || []).map((u) =>
+        u.toLowerCase()
+      )
+    )
+  );
+  const orderIds: string[] = [];
+  const hashOrdMatches = src.matchAll(/(?:#|order\s*(?:id|no\.?|#)?\s*[:#-]?\s*)(ORD-[A-Za-z0-9_-]{2,32}|[A-Za-z]{2,5}-\d{2,10}|[A-Za-z0-9_-]{3,24})/gi);
+  for (const m of hashOrdMatches) {
+    if (m[1]) orderIds.push(m[1].trim().toUpperCase());
+  }
+  const bareOrdMatches = src.matchAll(/\b(ORD-[A-Za-z0-9_-]{2,32})\b/gi);
+  for (const m of bareOrdMatches) {
+    if (m[1]) orderIds.push(m[1].trim().toUpperCase());
+  }
+  return {
+    uuids,
+    orderIds: Array.from(new Set(orderIds)),
+  };
 }
 
 export function renderFollowupTemplate(params: {

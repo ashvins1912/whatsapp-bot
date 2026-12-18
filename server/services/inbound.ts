@@ -3,12 +3,14 @@ import {
   claimInboundDelivery,
   consumeMessageQuota,
   findChannelWithSecretsBySlug,
+  findMatchingCustomerFollowupByIdentifiers,
   getPaymentProfile,
   listCustomerFollowups,
   menuAvailability,
   prepareInboundSend,
   resolveMenuDigit,
   transitionInboundDelivery,
+  updateCustomerFollowupOutboundMessageId,
   updateCustomerFollowupStatus,
   type InboundJobPayload,
   type MenuSession,
@@ -21,21 +23,31 @@ import {
   stripLinksFromMessageText,
   type QuickReplyButton,
 } from './replyPresentation';
-import { formatPaymentInstructionsText } from '../../src/lib/commerceFollowup';
+import {
+  detectFocusedPaymentMode,
+  detectGetQrMessage,
+  detectPaymentDoneMessage,
+  extractMessageIdentifiers,
+  formatPaymentInstructionsText,
+  getEnabledPaymentModes,
+  isValidQrImageDataUrl,
+} from '../../src/lib/commerceFollowup';
+import { formatAmountWithCurrency } from '../../src/lib/ownerCommands';
 import { matchKeywordIntelligent } from '../../src/lib/intelligentMatcher';
 import { effectiveVoiceMode, voiceMenu, numberedMenu, keyboardGuidance } from './voiceMenu';
 import { INTERNAL_N8N_SECRET } from '../runtime';
+import { notifyOwnerSelfCustomerPaid } from '../controllers/commerce';
 import { executeChannelReply } from './replies';
 import { recognizeVoice, voiceGrammar } from '../voiceReply.mjs';
 import { deliveryKey, gowaSendMessageId } from '../gowaWebhook.mjs';
 import { sendGowaPresentedReply, fetchGowaVoiceAudio } from '../gowaClient';
 import { GOWA_BASE_URL, VOICE_ENABLED, VOICE_URL, VOICE_INTERNAL_SECRET, getGowaContext } from '../runtime';
-import { type SupportedCurrencyCode } from '../../src/lib/geoCurrency';
+import { resolveLocalCurrencyCode, type SupportedCurrencyCode } from '../../src/lib/geoCurrency';
 import { traced, trackedFetch } from '../telemetry';
 
 function reply(status:number,body:{sent?:boolean;allowed?:boolean;deduplicated?:boolean;reason?:string;error?:string;state?:string}) {return {status,body};}
 export async function processInbound(payload:InboundJobPayload) {
-  const {device,id,sender,message,audioPath,selectionId,audioOnly,selfKeyword}=payload;
+  const {device,id,sender,message,audioPath,selectionId,audioOnly,selfKeyword,quotedMessageId,senderLid}=payload;
   const voice=audioPath!==undefined || audioOnly===true;
   if(!GOWA_BASE_URL)return reply(503,{error:'GOWA unavailable'});
   return traced('inbound_process',async()=>{
@@ -63,7 +75,214 @@ export async function processInbound(payload:InboundJobPayload) {
       const digit=!selfKeyword && mode==='numbered' && /^[0-9]$/.test(message)
         ? await resolveMenuDigit(channel.device,sender,message) : undefined;
       let operationButtons: QuickReplyButton[] | undefined;
-      const result = voice || selectionId || digit!==undefined || selfKeyword ? await (async () => {
+      let outboundImageUrl: string | undefined;
+      let outboundImageCaption: string | undefined;
+      let outboundFollowupTaskId: string | undefined;
+
+      const buildQrCaption = (opts: {
+        orderId?: string;
+        amountDisplay?: string;
+        currencyCode: string;
+        qrCaption?: string;
+        taskId?: string;
+      }) =>
+        [
+          opts.orderId ? `Order #${opts.orderId}` : 'Payment QR Code',
+          opts.amountDisplay ? `Amount: ${opts.amountDisplay} (${opts.currencyCode})` : `Currency: ${opts.currencyCode}`,
+          opts.qrCaption || 'Scan QR code to complete payment.',
+          opts.taskId ? `Ref: ${opts.taskId}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+          .slice(0, 1024);
+
+      const isNaturalText =
+        !voice && !selectionId && digit === undefined && !selfKeyword && Boolean(message.trim());
+      const naturalPaymentDone =
+        isNaturalText && channel.device.bot_active && detectPaymentDoneMessage(message);
+      const naturalGetQr =
+        isNaturalText &&
+        channel.device.bot_active &&
+        !naturalPaymentDone &&
+        (detectGetQrMessage(message) || detectFocusedPaymentMode(message) === 'qr_code');
+
+      let preHandledPaymentResult:
+        | { allowed: boolean; reason: string; deduplicated: boolean; reply_text: string }
+        | null = null;
+
+      if (naturalPaymentDone) {
+        const auth = await consumeMessageQuota(
+          device,
+          sender,
+          'payment_done',
+          deliveryKey(device, id),
+          true,
+          true
+        );
+        if (!auth.allowed) {
+          preHandledPaymentResult = {
+            allowed: false,
+            reason: auth.reason || 'BLOCKED',
+            deduplicated: !!auth.deduplicated,
+            reply_text: '',
+          };
+        } else {
+          const identifiers = extractMessageIdentifiers(message);
+          const matchedTask = await findMatchingCustomerFollowupByIdentifiers(channel.device.user_id, {
+            quotedMessageId,
+            uuids: identifiers.uuids,
+            orderIds: identifiers.orderIds,
+            sender,
+            senderLid,
+            preferPayment: true,
+          }).catch(() => null);
+          const payProfile = await getPaymentProfile(channel.device.user_id).catch(() => null);
+          const localCurrency = resolveLocalCurrencyCode({
+            explicitCurrency: matchedTask?.currency_code,
+            profileCurrency: payProfile?.default_currency,
+            requestCurrency: payload.currency,
+            phoneDigits: matchedTask?.customer_contact || sender || businessPhone,
+          });
+          const formattedAmount = matchedTask?.amount_display
+            ? formatAmountWithCurrency(matchedTask.amount_display, localCurrency)
+            : '';
+          const updatedTask = matchedTask
+            ? await updateCustomerFollowupStatus(channel.device.user_id, matchedTask.id, {
+                status: 'PAID',
+                customer_feedback: message.trim().slice(0, 350),
+              }).catch(() => matchedTask)
+            : null;
+          await notifyOwnerSelfCustomerPaid({
+            userId: channel.device.user_id,
+            device: channel.device,
+            task: updatedTask || matchedTask,
+            customerContact: matchedTask?.customer_contact || sender,
+            customerReply: message,
+            inboundMessageId: id,
+            quotedMessageId,
+            currencyCode: localCurrency,
+            amountDisplay: formattedAmount,
+          }).catch(() => {});
+
+          const replyLines = [
+            'Thank you! We have recorded your payment confirmation and notified our team.',
+            matchedTask?.order_id ? `Order #${matchedTask.order_id}` : '',
+            formattedAmount ? `Amount: ${formattedAmount} (${localCurrency})` : '',
+            matchedTask?.id ? `Ref: ${matchedTask.id}` : '',
+          ].filter(Boolean);
+
+          preHandledPaymentResult = {
+            allowed: true,
+            reason: 'PAYMENT_DONE_CONFIRMED',
+            deduplicated: !!auth.deduplicated,
+            reply_text: replyLines.join('\n'),
+          };
+        }
+      } else if (naturalGetQr) {
+        const payProfile = await getPaymentProfile(channel.device.user_id).catch(() => null);
+        const identifiers = extractMessageIdentifiers(message);
+        const matchedTask = await findMatchingCustomerFollowupByIdentifiers(channel.device.user_id, {
+          quotedMessageId,
+          uuids: identifiers.uuids,
+          orderIds: identifiers.orderIds,
+          sender,
+          senderLid,
+          preferPayment: true,
+        }).catch(() => null);
+        const effectiveQr =
+          (matchedTask?.custom_qr_data_url && isValidQrImageDataUrl(matchedTask.custom_qr_data_url)
+            ? matchedTask.custom_qr_data_url
+            : '') ||
+          (payProfile?.qr_enabled && isValidQrImageDataUrl(payProfile.qr_image_data_url)
+            ? payProfile.qr_image_data_url
+            : '');
+        const enabledModes = payProfile
+          ? getEnabledPaymentModes(payProfile, {
+              custom_qr_data_url: effectiveQr || undefined,
+              custom_payment_link: matchedTask?.custom_payment_link || undefined,
+            })
+          : [];
+
+        if (payProfile && (effectiveQr || enabledModes.length > 0)) {
+          const auth = await consumeMessageQuota(
+            device,
+            sender,
+            'pay_qr',
+            deliveryKey(device, id),
+            true,
+            true
+          );
+          if (!auth.allowed) {
+            preHandledPaymentResult = {
+              allowed: false,
+              reason: auth.reason || 'BLOCKED',
+              deduplicated: !!auth.deduplicated,
+              reply_text: '',
+            };
+          } else {
+            const localCurrency = resolveLocalCurrencyCode({
+              explicitCurrency: matchedTask?.currency_code,
+              profileCurrency: payProfile.default_currency,
+              requestCurrency: payload.currency,
+              phoneDigits: matchedTask?.customer_contact || sender || businessPhone,
+            });
+            const formattedAmount = matchedTask?.amount_display
+              ? formatAmountWithCurrency(matchedTask.amount_display, localCurrency)
+              : '';
+            const details = formatPaymentInstructionsText(payProfile, {
+              focusMode: effectiveQr ? 'qr_code' : detectFocusedPaymentMode(message),
+              orderId: matchedTask?.order_id || identifiers.orderIds[0] || undefined,
+              amountDisplay: formattedAmount || undefined,
+              currencyCode: localCurrency,
+              taskId: matchedTask?.id || undefined,
+              custom_qr_data_url: effectiveQr || undefined,
+              custom_payment_link: matchedTask?.custom_payment_link || undefined,
+              custom_payment_note: matchedTask?.custom_payment_note || undefined,
+              omitLinksInText: true,
+            });
+            if (effectiveQr) {
+              outboundImageUrl = effectiveQr;
+              outboundImageCaption = buildQrCaption({
+                orderId: matchedTask?.order_id || identifiers.orderIds[0],
+                amountDisplay: formattedAmount,
+                currencyCode: localCurrency,
+                qrCaption: payProfile.qr_caption,
+                taskId: matchedTask?.id,
+              });
+            }
+            outboundFollowupTaskId = matchedTask?.id;
+            operationButtons = [
+              {
+                name: 'quick_reply',
+                params: {
+                  display_text: 'Payment Done',
+                  id: operationSelectionId(scope, { kind: 'followup_paid', taskId: matchedTask?.id }),
+                },
+              },
+              {
+                name: 'quick_reply',
+                params: {
+                  display_text: 'Need Help',
+                  id: operationSelectionId(scope, {
+                    kind: 'followup_need_help',
+                    taskId: matchedTask?.id,
+                  }),
+                },
+              },
+            ];
+            preHandledPaymentResult = {
+              allowed: true,
+              reason: 'GET_QR_PAYMENT',
+              deduplicated: !!auth.deduplicated,
+              reply_text: details,
+            };
+          }
+        }
+      }
+
+      const result = preHandledPaymentResult
+        ? preHandledPaymentResult
+        : voice || selectionId || digit!==undefined || selfKeyword ? await (async () => {
         if(selfKeyword){
           if(!selfMatch)return skip('NO_MATCHING_RULE');
           const auth=await consumeMessageQuota(device,sender,selfMatch.trigger,deliveryKey(device,id),true,false,selfMatch);
@@ -84,7 +303,7 @@ export async function processInbound(payload:InboundJobPayload) {
           }
 
           if (interactiveEnabled) {
-            const recentTasks = await listCustomerFollowups(channel.device.user_id, 40).catch(() => []);
+            const recentTasks = await listCustomerFollowups(channel.device.user_id, 60).catch(() => []);
             const opMatch = resolveButtonOperation(
               scope,
               selectionId,
@@ -103,6 +322,15 @@ export async function processInbound(payload:InboundJobPayload) {
                 return { allowed: false as const, reason: auth.reason || 'BLOCKED', deduplicated: !!auth.deduplicated, reply_text: '' };
               }
 
+              const matchedTask = await findMatchingCustomerFollowupByIdentifiers(channel.device.user_id, {
+                taskId: opMatch.taskId,
+                quotedMessageId,
+                sender,
+                senderLid,
+                preferPayment: true,
+              }).catch(() => null);
+              const targetTaskId = matchedTask?.id || opMatch.taskId;
+
               if (
                 opMatch.kind === 'pay_upi' ||
                 opMatch.kind === 'pay_qr' ||
@@ -118,23 +346,57 @@ export async function processInbound(payload:InboundJobPayload) {
                       : opMatch.kind === 'pay_bank'
                         ? 'bank_transfer'
                         : 'cod';
+                const localCurrency = resolveLocalCurrencyCode({
+                  explicitCurrency: matchedTask?.currency_code,
+                  profileCurrency: payProfile.default_currency,
+                  requestCurrency: payload.currency,
+                  phoneDigits: matchedTask?.customer_contact || sender || businessPhone,
+                });
+                const formattedAmount = matchedTask?.amount_display
+                  ? formatAmountWithCurrency(matchedTask.amount_display, localCurrency)
+                  : '';
+                const effectiveQr =
+                  (matchedTask?.custom_qr_data_url && isValidQrImageDataUrl(matchedTask.custom_qr_data_url)
+                    ? matchedTask.custom_qr_data_url
+                    : '') ||
+                  (payProfile.qr_enabled && isValidQrImageDataUrl(payProfile.qr_image_data_url)
+                    ? payProfile.qr_image_data_url
+                    : '');
                 const details = formatPaymentInstructionsText(payProfile, {
                   focusMode,
+                  orderId: matchedTask?.order_id || undefined,
+                  amountDisplay: formattedAmount || undefined,
+                  currencyCode: localCurrency,
+                  taskId: targetTaskId,
+                  custom_qr_data_url: effectiveQr || undefined,
+                  custom_payment_link: matchedTask?.custom_payment_link || undefined,
+                  custom_payment_note: matchedTask?.custom_payment_note || undefined,
                   omitLinksInText: true,
                 });
+                if (focusMode === 'qr_code' && effectiveQr) {
+                  outboundImageUrl = effectiveQr;
+                  outboundImageCaption = buildQrCaption({
+                    orderId: matchedTask?.order_id,
+                    amountDisplay: formattedAmount,
+                    currencyCode: localCurrency,
+                    qrCaption: payProfile.qr_caption,
+                    taskId: targetTaskId,
+                  });
+                }
+                outboundFollowupTaskId = targetTaskId;
                 operationButtons = [
                   {
                     name: 'quick_reply',
                     params: {
                       display_text: 'Payment Done',
-                      id: operationSelectionId(scope, { kind: 'followup_paid', taskId: opMatch.taskId }),
+                      id: operationSelectionId(scope, { kind: 'followup_paid', taskId: targetTaskId }),
                     },
                   },
                   {
                     name: 'quick_reply',
                     params: {
                       display_text: 'Need Help',
-                      id: operationSelectionId(scope, { kind: 'followup_need_help', taskId: opMatch.taskId }),
+                      id: operationSelectionId(scope, { kind: 'followup_need_help', taskId: targetTaskId }),
                     },
                   },
                 ];
@@ -147,23 +409,52 @@ export async function processInbound(payload:InboundJobPayload) {
               }
 
               if (opMatch.kind === 'followup_paid') {
-                if (opMatch.taskId) {
-                  await updateCustomerFollowupStatus(channel.device.user_id, opMatch.taskId, {
-                    status: 'PAID',
-                    customer_feedback: 'Customer tapped Payment Done button',
-                  }).catch(() => {});
-                }
+                const payProfile = await getPaymentProfile(channel.device.user_id).catch(() => null);
+                const localCurrency = resolveLocalCurrencyCode({
+                  explicitCurrency: matchedTask?.currency_code,
+                  profileCurrency: payProfile?.default_currency,
+                  requestCurrency: payload.currency,
+                  phoneDigits: matchedTask?.customer_contact || sender || businessPhone,
+                });
+                const formattedAmount = matchedTask?.amount_display
+                  ? formatAmountWithCurrency(matchedTask.amount_display, localCurrency)
+                  : '';
+                const updatedTask = targetTaskId
+                  ? await updateCustomerFollowupStatus(channel.device.user_id, targetTaskId, {
+                      status: 'PAID',
+                      customer_feedback: 'Customer tapped Payment Done button',
+                    }).catch(() => matchedTask)
+                  : null;
+                await notifyOwnerSelfCustomerPaid({
+                  userId: channel.device.user_id,
+                  device: channel.device,
+                  task: updatedTask || matchedTask,
+                  customerContact: matchedTask?.customer_contact || sender,
+                  customerReply: 'Customer tapped Payment Done button',
+                  inboundMessageId: id,
+                  quotedMessageId,
+                  currencyCode: localCurrency,
+                  amountDisplay: formattedAmount,
+                }).catch(() => {});
+
+                const replyLines = [
+                  'Thank you! We have noted your payment confirmation and notified our team.',
+                  matchedTask?.order_id ? `Order #${matchedTask.order_id}` : '',
+                  formattedAmount ? `Amount: ${formattedAmount} (${localCurrency})` : '',
+                  targetTaskId ? `Ref: ${targetTaskId}` : '',
+                ].filter(Boolean);
+
                 return {
                   allowed: true,
                   reason: 'BUTTON_OPERATION',
                   deduplicated: !!auth.deduplicated,
-                  reply_text: 'Thank you! We have noted your payment confirmation and our team will verify it shortly.',
+                  reply_text: replyLines.join('\n'),
                 };
               }
 
               if (opMatch.kind === 'followup_confirm_ok') {
-                if (opMatch.taskId) {
-                  await updateCustomerFollowupStatus(channel.device.user_id, opMatch.taskId, {
+                if (targetTaskId) {
+                  await updateCustomerFollowupStatus(channel.device.user_id, targetTaskId, {
                     status: 'COMPLETED',
                     customer_feedback: 'Customer tapped Confirmed / All Good button',
                   }).catch(() => {});
@@ -177,8 +468,8 @@ export async function processInbound(payload:InboundJobPayload) {
               }
 
               if (opMatch.kind === 'followup_need_help') {
-                if (opMatch.taskId) {
-                  await updateCustomerFollowupStatus(channel.device.user_id, opMatch.taskId, {
+                if (targetTaskId) {
+                  await updateCustomerFollowupStatus(channel.device.user_id, targetTaskId, {
                     status: 'REPLIED',
                     customer_feedback: 'Customer tapped Need Help button',
                   }).catch(() => {});
@@ -229,7 +520,7 @@ export async function processInbound(payload:InboundJobPayload) {
         const authorization = await consumeMessageQuota(device,sender,selected.trigger,deliveryKey(device,id),true,false,selected);
         return {allowed:authorization.allowed,reason:authorization.reason || 'BLOCKED',
           deduplicated:Boolean(authorization.deduplicated),reply_text:authorization.matched_rule?.reply || ''};
-      })() : await executeChannelReply({gowaDeviceId:device,senderPhone:sender,messageText:message,idempotencyKey:deliveryKey(device,id),deferOutboundLog:true,allowDefaultReply:true,regionalCurrency:payload.currency as SupportedCurrencyCode});
+      })() : await executeChannelReply({gowaDeviceId:device,senderPhone:sender,messageText:message,idempotencyKey:deliveryKey(device,id),deferOutboundLog:true,allowDefaultReply:true,regionalCurrency:payload.currency as SupportedCurrencyCode,quotedMessageId,senderLid});
       if (result.deduplicated) {
         await transitionInboundDelivery(device,id,state,'REVIEW',undefined,undefined,'PRIOR_QUOTA_CLAIM');
         return reply(409,{error:'Prior quota consumption requires reconciliation'});
@@ -239,20 +530,37 @@ export async function processInbound(payload:InboundJobPayload) {
         await transitionInboundDelivery(device,id,state,'SKIPPED',undefined,undefined,reason);
         return reply(200,{allowed:result.allowed,sent:false,reason});
       }
+      const effectiveImage =
+        outboundImageUrl ||
+        ('payment_qr_url' in result && result.payment_qr_url ? result.payment_qr_url : undefined);
+      const imageAddon = effectiveImage
+        ? {
+            image_data_url: effectiveImage,
+            ...(outboundImageCaption ? { image_caption: outboundImageCaption } : {}),
+          }
+        : {};
       const presentation=voice && menu
         ? {body:menu.body,buttons:menu.buttons}
         : operationButtons && interactiveEnabled
-          ? {body:stripLinksFromMessageText(result.reply_text),buttons:operationButtons}
+          ? {body:stripLinksFromMessageText(result.reply_text),buttons:operationButtons,...imageAddon}
           : !voice && digit===undefined
-            ? presentWhatsAppReply({text:result.reply_text,rules:channel.device.keyword_rules,
+            ? {...presentWhatsAppReply({text:result.reply_text,rules:channel.device.keyword_rules,
                 options:'interactive_options' in result?result.interactive_options:undefined,scope,
-                enabled:interactiveEnabled,native:!selfKeyword,businessPhone})
-            : {body:stripLinksFromMessageText(result.reply_text),buttons:[]};
+                enabled:interactiveEnabled,native:!selfKeyword,businessPhone}),...imageAddon}
+            : {body:stripLinksFromMessageText(result.reply_text),buttons:[],...imageAddon};
       await prepareInboundSend(device,id,presentation.body);
       state = 'SENDING';
       const sent=await traced(presentation.buttons.length?'gowa_menu':'gowa_send',
         ()=>sendGowaPresentedReply(getGowaContext(),device,sender,presentation,deliveryKey(device,id)));
-      await transitionInboundDelivery(device,id,state,'SENT',gowaSendMessageId(sent),sender,undefined,session);
+      const providerMsgId = gowaSendMessageId(sent);
+      await transitionInboundDelivery(device,id,state,'SENT',providerMsgId,sender,undefined,session);
+      if (outboundFollowupTaskId && providerMsgId) {
+        await updateCustomerFollowupOutboundMessageId(
+          channel.device.user_id,
+          outboundFollowupTaskId,
+          providerMsgId
+        ).catch(() => {});
+      }
       return reply(200,{allowed:true,sent:true});
     } catch {
       if (claimed) await transitionInboundDelivery(device,id,state,'REVIEW',undefined,undefined,'DELIVERY_UNCONFIRMED').catch(() => {});

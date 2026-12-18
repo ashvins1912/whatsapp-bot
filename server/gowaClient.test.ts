@@ -13,6 +13,7 @@ import {
   normalizeGowaBaseUrl,
   requestGowaPairingCode,
   resolveGowaAssetUrl,
+  sendGowaImageMessage,
   sendGowaPresentedReply,
   type GowaClientContext,
 } from './gowaClient';
@@ -376,4 +377,41 @@ test('sendGowaPresentedReply downgrades cleanly to plain text on 404/400 interac
     { status: 503 }
   );
   assert.deepEqual(calls503, ['/send/interactive']);
+});
+
+test('sendGowaImageMessage dispatches multipart /send/image and sendGowaPresentedReply follows with buttons cleanly', async () => {
+  const sampleQr =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const calls: Array<{ path: string; isFormData: boolean }> = [];
+  const ctx: GowaClientContext = {
+    baseUrl: 'https://gowa.example',
+    fetchImpl: async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      const isFormData = init?.body instanceof FormData;
+      calls.push({ path, isFormData });
+      return jsonResponse({ code: 'SUCCESS', results: { message_id: `img-${calls.length}` } });
+    },
+  };
+
+  const direct = await sendGowaImageMessage(ctx, 'dev-1', '919674222014', sampleQr, 'Order #ORD-1 · ₹100', 'idem-img-1');
+  assert.equal((direct as { results: { message_id: string } }).results.message_id, 'img-1');
+
+  const presented = await sendGowaPresentedReply(
+    ctx,
+    'dev-1',
+    '919674222014',
+    {
+      body: 'Payment instructions',
+      buttons: [{ name: 'quick_reply', params: { display_text: 'Payment Done', id: 'rw1_' + 'd'.repeat(24) } }],
+      image_data_url: sampleQr,
+      image_caption: 'Scan QR · ₹100',
+    },
+    'idem-qr-btn'
+  );
+  assert.equal((presented as { results: { message_id: string } }).results.message_id, 'img-3');
+  assert.deepEqual(calls, [
+    { path: '/send/image', isFormData: true },
+    { path: '/send/image', isFormData: true },
+    { path: '/send/interactive', isFormData: false },
+  ]);
 });

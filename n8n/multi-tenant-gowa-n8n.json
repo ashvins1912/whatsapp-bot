@@ -42,7 +42,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify($json.body.owner_command === true ? { owner_command: true, gowa_device_id: $json.body.gowa_device_id, chat_jid: $json.body.chat_jid, sender_jid: $json.body.sender_jid, owner_jid: $json.body.owner_jid, message_id: $json.body.message_id, message_text: $json.body.message_text, selection_id: $json.body.selection_id } : { gowa_device_id: $json.body.gowa_device_id, sender_phone: $json.body.sender_phone, message_text: $json.body.message_text, message_id: $json.body.message_id, audio_path: $json.body.audio_path, audio_only: $json.body.audio_only, selection_id: $json.body.selection_id }) }}",
+        "jsonBody": "={{ JSON.stringify($json.body.owner_command === true ? { owner_command: true, gowa_device_id: $json.body.gowa_device_id, chat_jid: $json.body.chat_jid, sender_jid: $json.body.sender_jid, owner_jid: $json.body.owner_jid, message_id: $json.body.message_id, message_text: $json.body.message_text, selection_id: $json.body.selection_id } : { gowa_device_id: $json.body.gowa_device_id, sender_phone: $json.body.sender_phone, message_text: $json.body.message_text, message_id: $json.body.message_id, audio_path: $json.body.audio_path, audio_only: $json.body.audio_only, selection_id: $json.body.selection_id, quoted_message_id: $json.body.quoted_message_id, sender_lid: $json.body.sender_lid }) }}",
         "options": {
           "timeout": 30000,
           "redirect": {

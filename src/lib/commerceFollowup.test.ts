@@ -136,3 +136,45 @@ test('confirmation statuses and owner confirmation mode preferences validate and
   });
   assert.equal(sanitizedInvalid.owner_confirm_mode, 'smart');
 });
+
+test('get qr detection, payment done negation guard, UUID/order extraction, and local currency formatting', async () => {
+  const mod = await import('./commerceFollowup');
+
+  assert.equal(mod.detectGetQrMessage('get qr'), true);
+  assert.equal(mod.detectGetQrMessage('Please send me the QR code'), true);
+  assert.equal(mod.detectGetQrMessage('qr bhejo'), true);
+  assert.equal(mod.detectGetQrMessage('payment done'), false);
+
+  assert.equal(mod.detectPaymentDoneMessage('payment done'), true);
+  assert.equal(mod.detectPaymentDoneMessage('Paid ₹100 via UPI just now'), true);
+  assert.equal(mod.detectPaymentDoneMessage('upi done #ORD-101'), true);
+  assert.equal(mod.detectPaymentDoneMessage('not paid yet'), false);
+  assert.equal(mod.detectPaymentDoneMessage('payment failed'), false);
+  assert.equal(mod.detectPaymentDoneMessage('how to pay?'), false);
+
+  const ids = mod.extractMessageIdentifiers(
+    'Payment done for #ORD-901 Ref: 11111111-2222-3333-4444-555555555555'
+  );
+  assert.deepEqual(ids.uuids, ['11111111-2222-3333-4444-555555555555']);
+  assert.deepEqual(ids.orderIds, ['ORD-901']);
+
+  const profile = mod.sanitizePaymentProfile({
+    ...mod.createDefaultPaymentProfile(),
+    default_currency: 'INR',
+    qr_enabled: true,
+    qr_image_data_url: SAMPLE_PNG_QR,
+    upi_enabled: true,
+    upi_id: 'shop@upi',
+  });
+  const text = mod.formatPaymentInstructionsText(profile, {
+    focusMode: 'qr_code',
+    orderId: 'ORD-901',
+    amountDisplay: '₹799',
+    currencyCode: 'INR',
+    taskId: '11111111-2222-3333-4444-555555555555',
+    omitLinksInText: true,
+  });
+  assert.match(text, /Order #ORD-901/);
+  assert.match(text, /Amount Due: ₹799/);
+  assert.match(text, /Ref: 11111111-2222-3333-4444-555555555555/);
+});

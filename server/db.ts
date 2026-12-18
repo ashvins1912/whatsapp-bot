@@ -504,6 +504,8 @@ export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; s
       order_id TEXT NOT NULL DEFAULT '',
       product_name TEXT NOT NULL DEFAULT '',
       amount_display TEXT NOT NULL DEFAULT '',
+      currency_code TEXT NOT NULL DEFAULT '',
+      outbound_message_id TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'SCHEDULED',
       custom_payment_note TEXT NOT NULL DEFAULT '',
       custom_qr_data_url TEXT NOT NULL DEFAULT '',
@@ -514,6 +516,18 @@ export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; s
       created_at TEXT NOT NULL,
       sent_at TEXT,
       completed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS inbound_delivery (
+      device_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      state TEXT NOT NULL,
+      payload_enc TEXT NOT NULL DEFAULT '',
+      reply_enc TEXT NOT NULL DEFAULT '',
+      provider_message_id TEXT,
+      reason_code TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (device_id, message_id)
     );
   `);
 
@@ -541,6 +555,15 @@ export async function initDatabase(): Promise<{ engine: 'postgres' | 'sqlite'; s
   }
   if (!devColNames.has('channel_config')) {
     sqliteDb.exec("ALTER TABLE whatsapp_devices ADD COLUMN channel_config TEXT NOT NULL DEFAULT '';");
+  }
+
+  const followupCols = sqliteDb.prepare('PRAGMA table_info(customer_followups)').all() as Array<{ name: string }>;
+  const followupColNames = new Set(followupCols.map((c) => c.name));
+  if (!followupColNames.has('currency_code')) {
+    sqliteDb.exec("ALTER TABLE customer_followups ADD COLUMN currency_code TEXT NOT NULL DEFAULT '';");
+  }
+  if (!followupColNames.has('outbound_message_id')) {
+    sqliteDb.exec("ALTER TABLE customer_followups ADD COLUMN outbound_message_id TEXT NOT NULL DEFAULT '';");
   }
 
   await seedDemoDataSqlite(sqliteDb);
@@ -3044,6 +3067,8 @@ function mapFollowupTask(row: Record<string, unknown>): CustomerFollowupTask {
     order_id: String(row.order_id || ''),
     product_name: String(row.product_name || ''),
     amount_display: String(row.amount_display || ''),
+    currency_code: row.currency_code ? String(row.currency_code) : '',
+    outbound_message_id: row.outbound_message_id ? String(row.outbound_message_id) : '',
     status,
     custom_payment_note: decryptField(String(row.custom_payment_note || ''), fieldKey),
     custom_qr_data_url: isValidQrImageDataUrl(rawQr) ? rawQr : '',
@@ -3122,6 +3147,8 @@ export async function createCustomerFollowup(
     order_id: string;
     product_name: string;
     amount_display: string;
+    currency_code?: string;
+    outbound_message_id?: string;
     custom_payment_note?: string;
     custom_qr_data_url?: string;
     custom_payment_link?: string;
@@ -3140,14 +3167,16 @@ export async function createCustomerFollowup(
   const status = payload.status || 'SCHEDULED';
   const encSentMsg = payload.last_message_sent ? encryptField(payload.last_message_sent.slice(0, 1500), fieldKey) : '';
   const sentAt = status === 'SENT' ? now : null;
+  const currencyCode = String(payload.currency_code || '').trim().toUpperCase().slice(0, 8);
+  const outboundMsgId = String(payload.outbound_message_id || '').trim().slice(0, 200);
 
   if (pgPool) {
     const res = await scopedQuery(pgPool,
       `INSERT INTO customer_followups (
          id, user_id, device_id, trigger_type, customer_name, customer_contact, order_id, product_name,
-         amount_display, status, custom_payment_note, custom_qr_data_url, custom_payment_link, selected_payment_modes,
-         last_message_sent, sent_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16)
+         amount_display, currency_code, outbound_message_id, status, custom_payment_note, custom_qr_data_url,
+         custom_payment_link, selected_payment_modes, last_message_sent, sent_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, $18)
        RETURNING *`,
       [
         id,
@@ -3159,6 +3188,8 @@ export async function createCustomerFollowup(
         payload.order_id.trim().slice(0, 48),
         payload.product_name.trim().slice(0, 140),
         payload.amount_display.trim().slice(0, 40),
+        currencyCode,
+        outboundMsgId,
         status,
         encNote,
         encQr,
@@ -3175,9 +3206,9 @@ export async function createCustomerFollowup(
     .prepare(
       `INSERT INTO customer_followups (
          id, user_id, device_id, trigger_type, customer_name, customer_contact, order_id, product_name,
-         amount_display, status, custom_payment_note, custom_qr_data_url, custom_payment_link, selected_payment_modes,
-         customer_feedback, last_message_sent, created_at, sent_at, completed_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, NULL)`
+         amount_display, currency_code, outbound_message_id, status, custom_payment_note, custom_qr_data_url,
+         custom_payment_link, selected_payment_modes, customer_feedback, last_message_sent, created_at, sent_at, completed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, NULL)`
     )
     .run(
       id,
@@ -3189,6 +3220,8 @@ export async function createCustomerFollowup(
       payload.order_id.trim().slice(0, 48),
       payload.product_name.trim().slice(0, 140),
       payload.amount_display.trim().slice(0, 40),
+      currencyCode,
+      outboundMsgId,
       status,
       encNote,
       encQr,
@@ -3209,6 +3242,7 @@ export async function updateCustomerFollowupStatus(
     status: FollowupStatus;
     last_message_sent?: string;
     customer_feedback?: string;
+    outbound_message_id?: string;
   }
 ): Promise<CustomerFollowupTask | null> {
   const now = new Date().toISOString();
@@ -3218,6 +3252,10 @@ export async function updateCustomerFollowupStatus(
   const encFeedback = typeof params.customer_feedback === 'string'
     ? encryptField(params.customer_feedback.slice(0, 400), fieldKey)
     : null;
+  const outboundMsgId =
+    typeof params.outbound_message_id === 'string' && params.outbound_message_id.trim()
+      ? params.outbound_message_id.trim().slice(0, 200)
+      : null;
   const isCompleted = params.status === 'PAID' || params.status === 'COMPLETED';
   const isSent = params.status === 'SENT';
 
@@ -3227,10 +3265,11 @@ export async function updateCustomerFollowupStatus(
        SET status = $3,
            last_message_sent = COALESCE($4, last_message_sent),
            customer_feedback = COALESCE($5, customer_feedback),
+           outbound_message_id = COALESCE($8, outbound_message_id),
            sent_at = CASE WHEN $6 THEN COALESCE(sent_at, NOW()) ELSE sent_at END,
            completed_at = CASE WHEN $7 THEN NOW() ELSE completed_at END
        WHERE id = $1 AND user_id = $2`,
-      [taskId, userId, params.status, encMsg, encFeedback, isSent, isCompleted]
+      [taskId, userId, params.status, encMsg, encFeedback, isSent, isCompleted, outboundMsgId]
     );
     return findCustomerFollowupById(taskId, userId);
   }
@@ -3241,6 +3280,7 @@ export async function updateCustomerFollowupStatus(
        SET status = ?,
            last_message_sent = COALESCE(?, last_message_sent),
            customer_feedback = COALESCE(?, customer_feedback),
+           outbound_message_id = COALESCE(?, outbound_message_id),
            sent_at = CASE WHEN ? = 1 THEN COALESCE(sent_at, ?) ELSE sent_at END,
            completed_at = CASE WHEN ? = 1 THEN ? ELSE completed_at END
        WHERE id = ? AND user_id = ?`
@@ -3249,6 +3289,7 @@ export async function updateCustomerFollowupStatus(
       params.status,
       encMsg,
       encFeedback,
+      outboundMsgId,
       isSent ? 1 : 0,
       now,
       isCompleted ? 1 : 0,
@@ -3259,42 +3300,157 @@ export async function updateCustomerFollowupStatus(
   return findCustomerFollowupById(taskId, userId);
 }
 
-export async function recordCustomerFeedbackByContact(
+export async function updateCustomerFollowupOutboundMessageId(
   userId: string,
-  customerContact: string,
-  feedbackText: string
+  taskId: string,
+  outboundMessageId: string
 ): Promise<void> {
-  const cleanContact = customerContact.trim().slice(0, 64);
-  if (!cleanContact || !feedbackText.trim()) return;
-  const encFeedback = encryptField(feedbackText.trim().slice(0, 350), fieldKey);
-  const now = new Date().toISOString();
-
+  const cleanId = outboundMessageId.trim().slice(0, 200);
+  if (!cleanId) return;
   if (pgPool) {
-    await scopedQuery(pgPool,
-      `UPDATE customer_followups
-       SET status = CASE WHEN status IN ('SENT', 'SCHEDULED') THEN 'REPLIED' ELSE status END,
-           customer_feedback = $3
-       WHERE id = (
-         SELECT id FROM customer_followups
-         WHERE user_id = $1 AND customer_contact = $2
-         ORDER BY created_at DESC LIMIT 1
-       )`,
-      [userId, cleanContact, encFeedback]
+    await scopedQuery(
+      pgPool,
+      `UPDATE customer_followups SET outbound_message_id = $3 WHERE id = $1 AND user_id = $2`,
+      [taskId, userId, cleanId]
     );
     return;
   }
-
-  const latest = sqliteDb!
-    .prepare(
-      `SELECT id, status FROM customer_followups WHERE user_id = ? AND customer_contact = ? ORDER BY created_at DESC LIMIT 1`
-    )
-    .get(userId, cleanContact) as { id: string; status: string } | undefined;
-  if (!latest) return;
-
-  const nextStatus = latest.status === 'SENT' || latest.status === 'SCHEDULED' ? 'REPLIED' : latest.status;
   sqliteDb!
-    .prepare(`UPDATE customer_followups SET status = ?, customer_feedback = ?, sent_at = COALESCE(sent_at, ?) WHERE id = ?`)
-    .run(nextStatus, encFeedback, now, latest.id);
+    .prepare(`UPDATE customer_followups SET outbound_message_id = ? WHERE id = ? AND user_id = ?`)
+    .run(cleanId, taskId, userId);
+}
+
+function buildContactVariants(contact?: string | null, extraLid?: string | null): Set<string> {
+  const out = new Set<string>();
+  for (const raw of [contact, extraLid]) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) continue;
+    out.add(trimmed.toLowerCase());
+    const userPart = trimmed.split('@')[0].split(':')[0];
+    if (userPart) out.add(userPart.toLowerCase());
+    if (!/@lid$/i.test(trimmed)) {
+      const digits = userPart.replace(/\D/g, '');
+      if (digits) {
+        out.add(digits);
+        out.add(`+${digits}`);
+        if (digits.length > 10) {
+          out.add(digits.slice(-10));
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export async function findMatchingCustomerFollowupByIdentifiers(
+  userId: string,
+  opts: {
+    taskId?: string;
+    quotedMessageId?: string;
+    uuids?: string[];
+    orderIds?: string[];
+    sender?: string;
+    senderLid?: string;
+    preferPayment?: boolean;
+    includeSettled?: boolean;
+  }
+): Promise<CustomerFollowupTask | null> {
+  const tasks = await listCustomerFollowups(userId, 120);
+  if (tasks.length === 0) return null;
+
+  const candidateTasks = opts.includeSettled
+    ? tasks
+    : tasks.filter((t) => t.status !== 'CANCELLED');
+  if (candidateTasks.length === 0) return null;
+
+  // 1. Direct button payload task UUID
+  if (opts.taskId) {
+    const direct = candidateTasks.find((t) => t.id === opts.taskId);
+    if (direct) return direct;
+  }
+
+  // 2. Explicit UUID mentioned inside message text (e.g. "Ref: <uuid>" or pasted UUID)
+  const uuidSet = new Set((opts.uuids || []).map((u) => u.toLowerCase()));
+  if (uuidSet.size > 0) {
+    const byUuid = candidateTasks.find((t) => uuidSet.has(t.id.toLowerCase()));
+    if (byUuid) return byUuid;
+  }
+
+  // 3. WhatsApp quoted/reply stanza message ID match against outbound_message_id
+  const quotedId = String(opts.quotedMessageId || '').trim();
+  if (quotedId) {
+    const byQuoted = candidateTasks.find(
+      (t) => t.outbound_message_id && t.outbound_message_id === quotedId
+    );
+    if (byQuoted) return byQuoted;
+  }
+
+  // 4. Explicit Order ID match (#ORD-123)
+  const orderSet = new Set((opts.orderIds || []).map((o) => o.trim().toUpperCase()).filter(Boolean));
+  const senderVariants = buildContactVariants(opts.sender, opts.senderLid);
+
+  const contactMatches = (t: CustomerFollowupTask): boolean => {
+    if (senderVariants.size === 0) return false;
+    const taskVariants = buildContactVariants(t.customer_contact);
+    for (const v of senderVariants) {
+      if (taskVariants.has(v)) return true;
+    }
+    return false;
+  };
+
+  if (orderSet.size > 0) {
+    const byOrderAndContact = candidateTasks.find(
+      (t) => orderSet.has(t.order_id.trim().toUpperCase()) && contactMatches(t)
+    );
+    if (byOrderAndContact) return byOrderAndContact;
+
+    const byOrderOnly = candidateTasks.find((t) => orderSet.has(t.order_id.trim().toUpperCase()));
+    if (byOrderOnly) return byOrderOnly;
+  }
+
+  // 5. Fallback to sender phone / normalized variants / LID
+  const matchingByContact = candidateTasks.filter(contactMatches);
+  if (matchingByContact.length === 0) return null;
+
+  const isOpen = (t: CustomerFollowupTask) =>
+    t.status === 'SENT' || t.status === 'REPLIED' || t.status === 'SCHEDULED' || t.status === 'PENDING_CONFIRMATION';
+
+  matchingByContact.sort((a, b) => {
+    const openDiff = Number(isOpen(b)) - Number(isOpen(a));
+    if (openDiff !== 0) return openDiff;
+    if (opts.preferPayment) {
+      const payDiff =
+        Number(b.trigger_type === 'PAYMENT_REQUEST') - Number(a.trigger_type === 'PAYMENT_REQUEST');
+      if (payDiff !== 0) return payDiff;
+    }
+    return b.created_at.localeCompare(a.created_at);
+  });
+
+  return matchingByContact[0] || null;
+}
+
+export async function recordCustomerFeedbackByContact(
+  userId: string,
+  customerContact: string,
+  feedbackText: string,
+  extra?: { quotedMessageId?: string; senderLid?: string; uuids?: string[]; orderIds?: string[] }
+): Promise<void> {
+  const cleanContact = customerContact.trim().slice(0, 64);
+  if (!cleanContact || !feedbackText.trim()) return;
+  const matched = await findMatchingCustomerFollowupByIdentifiers(userId, {
+    sender: cleanContact,
+    senderLid: extra?.senderLid,
+    quotedMessageId: extra?.quotedMessageId,
+    uuids: extra?.uuids,
+    orderIds: extra?.orderIds,
+  });
+  if (!matched) return;
+  const nextStatus: FollowupStatus =
+    matched.status === 'SENT' || matched.status === 'SCHEDULED' ? 'REPLIED' : matched.status;
+  await updateCustomerFollowupStatus(userId, matched.id, {
+    status: nextStatus,
+    customer_feedback: feedbackText.trim().slice(0, 350),
+  });
 }
 
 export async function deleteCustomerFollowup(userId: string, taskId: string): Promise<boolean> {
@@ -3525,14 +3681,66 @@ export async function claimOwnerCommandKey(device:string,id:string):Promise<bool
 }
 
 export async function claimInboundDelivery(device: string, id: string, sender: string, message: string): Promise<string> {
-  if (!pgPool) throw new Error('Durable delivery requires PostgreSQL');
+  if (!pgPool) {
+    if (!sqliteDb) throw new Error('Durable delivery requires PostgreSQL');
+    const now = new Date().toISOString();
+    const info = sqliteDb
+      .prepare(
+        "INSERT OR IGNORE INTO inbound_delivery(device_id,message_id,state,payload_enc,reply_enc,updated_at) VALUES(?,?,'PROCESSING',?,'',?)"
+      )
+      .run(device, id, encryptField(JSON.stringify({ sender, message }), fieldKey), now);
+    if (Number(info.changes) === 1) return 'CLAIMED';
+    const existing = sqliteDb
+      .prepare('SELECT state FROM inbound_delivery WHERE device_id = ? AND message_id = ?')
+      .get(device, id) as { state?: string } | undefined;
+    return existing?.state || 'REVIEW';
+  }
   const inserted = await scopedQuery(pgPool, "INSERT INTO inbound_delivery(device_id,message_id,state,payload_enc) VALUES($1,$2,'PROCESSING',$3) ON CONFLICT DO NOTHING RETURNING state", [device,id,encryptField(JSON.stringify({sender,message}),fieldKey)]);
   if (inserted.rowCount) return 'CLAIMED';
   const existing = await scopedQuery(pgPool, "SELECT state FROM inbound_delivery WHERE device_id=$1 AND message_id=$2", [device,id]);
   return existing.rows[0]?.state || 'REVIEW';
 }
 export async function transitionInboundDelivery(device: string,id: string,from: string,to: string,providerId?: string,sender?: string,reason?: string,menu?:MenuSession): Promise<void> {
-  if (!pgPool) throw new Error('Durable delivery requires PostgreSQL');
+  if (!pgPool) {
+    if (!sqliteDb) throw new Error('Durable delivery requires PostgreSQL');
+    const now = new Date().toISOString();
+    if (to !== 'SENT') {
+      const upd = sqliteDb
+        .prepare(
+          'UPDATE inbound_delivery SET state=?, provider_message_id=COALESCE(?,provider_message_id), reason_code=COALESCE(?,reason_code), updated_at=? WHERE device_id=? AND message_id=? AND state=?'
+        )
+        .run(to, providerId ?? null, reason ?? null, now, device, id, from);
+      if (Number(upd.changes) !== 1) throw new Error('Delivery state conflict');
+      return;
+    }
+    if (!providerId || !sender || from !== 'SENDING') throw new Error('Provider acknowledgement required');
+    const db = sqliteDb;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = db
+        .prepare('SELECT reply_enc FROM inbound_delivery WHERE device_id=? AND message_id=? AND state=?')
+        .get(device, id, from) as { reply_enc?: string } | undefined;
+      if (!row?.reply_enc) throw new Error('Delivery state conflict or missing prepared reply');
+      const upd = db
+        .prepare(
+          'UPDATE inbound_delivery SET state=?, provider_message_id=?, reason_code=COALESCE(?,reason_code), updated_at=? WHERE device_id=? AND message_id=? AND state=?'
+        )
+        .run(to, providerId, reason ?? null, now, device, id, from);
+      if (Number(upd.changes) !== 1) throw new Error('Delivery state conflict');
+      const dev = db
+        .prepare("SELECT id, user_id FROM whatsapp_devices WHERE gowa_device_id=? AND channel_type='WHATSAPP_GOWA' LIMIT 1")
+        .get(device) as { id: string; user_id: string } | undefined;
+      if (!dev) throw new Error('Delivery log device missing');
+      db.prepare(
+        "INSERT INTO message_logs (id,user_id,device_id,recipient_phone,direction,status,message_preview,created_at) VALUES(?,?,?,?,'OUTBOUND','SENT',?,?)"
+      ).run(crypto.randomUUID(), dev.user_id, dev.id, sender, row.reply_enc, now);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    return;
+  }
   const sql = 'UPDATE inbound_delivery SET state=$4,provider_message_id=COALESCE($5,provider_message_id),reason_code=COALESCE($6,reason_code),updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state=$3';
   const args = [device,id,from,to,providerId ?? null,reason ?? null];
   if (to !== 'SENT') {
@@ -3568,23 +3776,41 @@ export async function transitionInboundDelivery(device: string,id: string,from: 
 }
 
 export async function prepareInboundSend(device:string,id:string,reply:string):Promise<void> {
- if (!pgPool) throw new Error('PostgreSQL required');
+ if (!pgPool) {
+   if (!sqliteDb) throw new Error('PostgreSQL required');
+   const now = new Date().toISOString();
+   const info = sqliteDb
+     .prepare("UPDATE inbound_delivery SET state='SENDING', reply_enc=?, updated_at=? WHERE device_id=? AND message_id=? AND state='PROCESSING'")
+     .run(encryptField(JSON.stringify({ reply }), fieldKey), now, device, id);
+   if (Number(info.changes) !== 1) throw new Error('Delivery state conflict');
+   return;
+ }
  const result=await scopedQuery(pgPool, "UPDATE inbound_delivery SET state='SENDING',reply_enc=$3,updated_at=NOW() WHERE device_id=$1 AND message_id=$2 AND state='PROCESSING'",[device,id,encryptField(JSON.stringify({reply}),fieldKey)]);
  if(result.rowCount!==1) throw new Error('Delivery state conflict');
 }
 export async function listUnresolvedInboundDeliveries() {
- if (!pgPool) throw new Error('PostgreSQL required');
+ if (!pgPool) {
+   if (!sqliteDb) throw new Error('PostgreSQL required');
+   return sqliteDb
+     .prepare("SELECT device_id,message_id,state,provider_message_id,reason_code,updated_at FROM inbound_delivery WHERE state='REVIEW' ORDER BY updated_at LIMIT 200")
+     .all();
+ }
  const result=await scopedQuery(pgPool, "SELECT device_id,message_id,state,provider_message_id,reason_code,updated_at FROM inbound_delivery WHERE state='REVIEW' OR (state IN ('PROCESSING','SENDING') AND updated_at < NOW()-INTERVAL '10 minutes') ORDER BY updated_at LIMIT 200");
  return result.rows;
 }
 
 export async function listDeviceInboundDeliveries(device: string) {
-  if (!pgPool) throw new Error('PostgreSQL required');
+  if (!pgPool) {
+    if (!sqliteDb) throw new Error('PostgreSQL required');
+    return sqliteDb
+      .prepare('SELECT message_id,state,provider_message_id,reason_code,updated_at FROM inbound_delivery WHERE device_id=? ORDER BY updated_at DESC LIMIT 50')
+      .all(device);
+  }
   const result=await scopedQuery(pgPool, 'SELECT message_id,state,provider_message_id,reason_code,updated_at FROM inbound_delivery WHERE device_id=$1 ORDER BY updated_at DESC LIMIT 50',[device]);
   return result.rows;
 }
 
-export type InboundJobPayload={device:string;id:string;sender:string;message:string;audioPath?:string;audioOnly?:boolean;selectionId?:string;selfKeyword?:boolean;currency:string;traceparent?:string};
+export type InboundJobPayload={device:string;id:string;sender:string;message:string;audioPath?:string;audioOnly?:boolean;selectionId?:string;selfKeyword?:boolean;quotedMessageId?:string;senderLid?:string;currency:string;traceparent?:string};
 export async function enqueueInboundJob(payload:InboundJobPayload) {
   if(!pgPool)throw Error('PostgreSQL required for queue');
   // Serialize admission, not processing. A global and per-device cap prevents

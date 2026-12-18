@@ -100,8 +100,27 @@ export function normalizeGowaWebhook(event, allowAudioMetadata = false, allowOwn
   if (typeof event.device_id !== 'string' || !event.device_id.trim() || event.device_id.length > 100
     || event.device_id !== event.device_id.trim() || typeof p.id !== 'string' || !p.id.trim()
     || p.id !== p.id.trim() || p.id.length > 200 || text.length > 1000) return { kind: 'invalid' };
+  const rawQuotedId =
+    p.replied_to_id ??
+    p.quoted_message_id ??
+    p.reply_to?.id ??
+    p.quoted?.id ??
+    p.context?.stanza_id ??
+    p.context?.id;
+  const quotedMessageId =
+    typeof rawQuotedId === 'string' && rawQuotedId.trim() && rawQuotedId.trim().length <= 200
+      ? rawQuotedId.trim()
+      : '';
+  const senderLid =
+    typeof p.from_lid === 'string' && lid.test(p.from_lid.trim()) ? p.from_lid.trim() : '';
+
   return { kind: 'message', body: {
-    gowa_device_id: event.device_id, sender_phone: recipient, message_id: p.id, ...(choice ? {selection_id:choice} : text ? {message_text:text} : audioOnly ? {audio_only:true} : {audio_path:p.audio})
+    gowa_device_id: event.device_id,
+    sender_phone: recipient,
+    message_id: p.id,
+    ...(choice ? {selection_id:choice} : text ? {message_text:text} : audioOnly ? {audio_only:true} : {audio_path:p.audio}),
+    ...(quotedMessageId ? { quoted_message_id: quotedMessageId } : {}),
+    ...(senderLid && recipient !== senderLid ? { sender_lid: senderLid } : {}),
   }};
 }
 

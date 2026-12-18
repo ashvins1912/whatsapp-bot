@@ -51,6 +51,14 @@ export function registerMessagingRoutes(app: express.Express) {
     const audioPath = req.body?.audio_path;
     const audioOnly=req.body?.audio_only===true;
     const selectionId=req.body?.selection_id;
+    const quotedMessageId =
+      typeof req.body?.quoted_message_id === 'string'
+        ? req.body.quoted_message_id.trim().slice(0, 200)
+        : '';
+    const senderLid =
+      typeof req.body?.sender_lid === 'string' && /^\d{5,20}@lid$/.test(req.body.sender_lid.trim())
+        ? req.body.sender_lid.trim()
+        : '';
     if ((req.body?.audio_only!==undefined && !audioOnly) ||
         (selectionId!==undefined && (typeof selectionId!=='string'||!selectionFormat.test(selectionId))) ||
         [!!message,audioOnly,audioPath!==undefined,selectionId!==undefined].filter(Boolean).length!==1)
@@ -60,7 +68,7 @@ export function registerMessagingRoutes(app: express.Express) {
     if (!device || device.length > 100 || !/^(?:\+?\d{5,15}|\d{5,20}@lid)$/.test(sender) || message.length > 1000 || !id || id.length > 200) return res.status(400).json({error:'Invalid inbound message'});
     if (!GOWA_BASE_URL) return res.status(503).json({error:'GOWA unavailable'});
 
-    const payload={device,id,sender,message,...(voice?{audioPath}:{}),...(audioOnly?{audioOnly}:{}),...(selectionId?{selectionId}:{}),currency:resolveRequestCurrency(req),traceparent:currentTraceparent()};
+    const payload={device,id,sender,message,...(voice?{audioPath}:{}),...(audioOnly?{audioOnly}:{}),...(selectionId?{selectionId}:{}),...(quotedMessageId?{quotedMessageId}:{}),...(senderLid?{senderLid}:{}),currency:resolveRequestCurrency(req),traceparent:currentTraceparent()};
     if(!INBOUND_QUEUE_ENABLED){
       const result=await processInbound(payload);
       return res.status(result.status).json(result.body);

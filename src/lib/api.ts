@@ -668,6 +668,7 @@ export const api = {
     order_id: string;
     product_name: string;
     amount_display: string;
+    currency_code?: string;
     custom_payment_note?: string;
     custom_qr_data_url?: string;
     custom_payment_link?: string;
@@ -728,6 +729,7 @@ export const api = {
     raw_message: string;
     default_dial_digits?: string;
     prefer_dial_digits?: boolean;
+    currency_code?: string;
     confirm_mode_override?: 'always' | 'smart' | 'never';
   }) {
     return request<{

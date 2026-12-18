@@ -321,3 +321,35 @@ test('multi-device companion JID suffixes (:0) on owner self-messages and button
     normalizedBtn.body
   );
 });
+
+test('customer reply webhooks forward quoted_message_id and sender_lid when present', () => {
+  const quotedEvent = {
+    ...fixture,
+    payload: {
+      ...fixture.payload,
+      replied_to_id: 'outbound-msg-uuid-42',
+      from_lid: '551199887766@lid',
+    },
+  };
+  const norm1 = normalizeGowaWebhook(quotedEvent, true);
+  assert.equal(norm1.kind, 'message');
+  assert.equal(norm1.body.quoted_message_id, 'outbound-msg-uuid-42');
+  assert.equal(norm1.body.sender_lid, '551199887766@lid');
+
+  const stanzaEvent = {
+    ...fixture,
+    payload: {
+      ...fixture.payload,
+      context: { stanza_id: 'stanza-msg-99' },
+    },
+  };
+  const norm2 = normalizeGowaWebhook(stanzaEvent, true);
+  assert.equal(norm2.kind, 'message');
+  assert.equal(norm2.body.quoted_message_id, 'stanza-msg-99');
+
+  const http = workflow.nodes[1].parameters;
+  assert.deepEqual(
+    JSON.parse(evaluate(http.jsonBody, { body: norm1.body, headers: {} })),
+    norm1.body
+  );
+});
