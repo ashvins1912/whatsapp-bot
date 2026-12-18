@@ -69,7 +69,9 @@ test('N8N_BYPASS_ENABLED=true routes verified GOWA webhooks directly in-process 
   const { registerOwnerCommandRoutes } = await import('./controllers/ownerCommands');
 
   assert.equal(runtime.N8N_BYPASS_ENABLED, true);
+  assert.equal(runtime.INBOUND_RELAY_MODE, 'direct');
   assert.equal(runtime.N8N_INBOUND_URL, '');
+  assert.equal(runtime.ACTIVE_INBOUND_RELAY_URL, '');
 
   const created = await db.createUserWithFreeSubscription(
     'bypass@test.local',

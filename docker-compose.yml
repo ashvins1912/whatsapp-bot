@@ -80,6 +80,25 @@ services:
     networks:
       - relaywa_net
 
+  nodered:
+    profiles: [nodered]
+    build:
+      context: .
+      dockerfile: services/nodered/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      relaywa:
+        condition: service_healthy
+    environment:
+      PORT: 1880
+      BACKEND_URL: http://relaywa:3000
+      RELAYWA_ALLOW_PRIVATE_HTTP: "true"
+      NODE_OPTIONS: ${NODERED_NODE_OPTIONS:---max-old-space-size=192}
+    ports:
+      - "127.0.0.1:${NODERED_PORT:-1880}:1880"
+    networks:
+      - relaywa_net
+
   voice:
     profiles: [voice]
     build:

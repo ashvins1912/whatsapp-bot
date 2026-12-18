@@ -1,0 +1,170 @@
+[
+  {
+    "id": "relaywa-nodered-tab",
+    "type": "tab",
+    "label": "RelayWA Managed GOWA Relay",
+    "disabled": false,
+    "info": "Headless multi-tenant GOWA inbound relay mirroring n8n/multi-tenant-gowa-n8n.json."
+  },
+  {
+    "id": "nr-health-in",
+    "type": "http in",
+    "z": "relaywa-nodered-tab",
+    "name": "Readiness Check",
+    "url": "/healthz/readiness",
+    "method": "get",
+    "upload": false,
+    "swaggerDoc": "",
+    "x": 160,
+    "y": 100,
+    "wires": [
+      [
+        "nr-health-fn"
+      ]
+    ]
+  },
+  {
+    "id": "nr-health-fn",
+    "type": "function",
+    "z": "relaywa-nodered-tab",
+    "name": "Format Health Response",
+    "func": "msg.statusCode = 200;\nmsg.headers = { 'content-type': 'application/json' };\nmsg.payload = { status: 'ok', relay: 'nodered' };\nreturn msg;",
+    "outputs": 1,
+    "timeout": 5,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 400,
+    "y": 100,
+    "wires": [
+      [
+        "nr-health-out"
+      ]
+    ]
+  },
+  {
+    "id": "nr-health-out",
+    "type": "http response",
+    "z": "relaywa-nodered-tab",
+    "name": "Send Health Response",
+    "statusCode": "",
+    "headers": {},
+    "x": 650,
+    "y": 100,
+    "wires": []
+  },
+  {
+    "id": "nr-webhook-in",
+    "type": "http in",
+    "z": "relaywa-nodered-tab",
+    "name": "Verified GOWA Inbound",
+    "url": "/webhook/relaywa-managed-gowa-inbound",
+    "method": "post",
+    "upload": false,
+    "swaggerDoc": "",
+    "x": 170,
+    "y": 240,
+    "wires": [
+      [
+        "nr-prepare-req"
+      ]
+    ]
+  },
+  {
+    "id": "nr-prepare-req",
+    "type": "function",
+    "z": "relaywa-nodered-tab",
+    "name": "Prepare RelayWA Request",
+    "func": "const rawBase = String(env.get('BACKEND_URL') || '').trim().replace(/\\/+$/, '');\nconst allowPrivateHttp = String(env.get('RELAYWA_ALLOW_PRIVATE_HTTP') || 'false') === 'true';\nconst isValidBase = rawBase.startsWith('https://') || (allowPrivateHttp && rawBase === 'http://relaywa:3000');\nif (!isValidBase) {\n  msg.statusCode = 503;\n  msg.headers = { 'content-type': 'application/json' };\n  msg.payload = { error: 'BACKEND_URL must use HTTPS (or explicit local Compose relaywa)' };\n  return [null, msg];\n}\n\nconst input = msg.payload;\nif (!input || typeof input !== 'object' || Array.isArray(input)) {\n  msg.statusCode = 400;\n  msg.headers = { 'content-type': 'application/json' };\n  msg.payload = { error: 'Invalid inbound payload' };\n  return [null, msg];\n}\n\nconst isOwner = input.owner_command === true;\nconst allowed = isOwner\n  ? ['owner_command', 'gowa_device_id', 'chat_jid', 'sender_jid', 'owner_jid', 'message_id', 'message_text', 'selection_id']\n  : ['gowa_device_id', 'sender_phone', 'message_text', 'message_id', 'audio_path', 'audio_only', 'selection_id', 'quoted_message_id', 'sender_lid'];\nconst forwarded = {};\nfor (const key of allowed) {\n  if (input[key] !== undefined) forwarded[key] = input[key];\n}\n\nconst incomingHeaders = (msg.req && msg.req.headers) || {};\nconst secret = incomingHeaders['x-internal-secret'] || incomingHeaders['X-Internal-Secret'] || '';\nconst traceparent = incomingHeaders['traceparent'] || incomingHeaders['Traceparent'] || '';\n\nmsg.method = 'POST';\nmsg.url = rawBase + (isOwner ? '/api/internal/n8n/owner-command' : '/api/internal/n8n/process-and-send');\nmsg.payload = forwarded;\nmsg.headers = {\n  'content-type': 'application/json',\n  'x-internal-secret': String(secret)\n};\nif (traceparent) msg.headers.traceparent = String(traceparent);\nmsg.requestTimeout = 30000;\nmsg.followRedirects = false;\nreturn [msg, null];",
+    "outputs": 2,
+    "timeout": 10,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 420,
+    "y": 240,
+    "wires": [
+      [
+        "nr-http-forward"
+      ],
+      [
+        "nr-webhook-out"
+      ]
+    ]
+  },
+  {
+    "id": "nr-http-forward",
+    "type": "http request",
+    "z": "relaywa-nodered-tab",
+    "name": "Process and Send WhatsApp",
+    "method": "use",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "",
+    "tls": "",
+    "persist": false,
+    "proxy": "",
+    "insecureHTTPParser": false,
+    "authType": "",
+    "senderr": false,
+    "headers": [],
+    "followRedirects": false,
+    "x": 690,
+    "y": 220,
+    "wires": [
+      [
+        "nr-webhook-out"
+      ]
+    ]
+  },
+  {
+    "id": "nr-webhook-out",
+    "type": "http response",
+    "z": "relaywa-nodered-tab",
+    "name": "Send Relay Response",
+    "statusCode": "",
+    "headers": {},
+    "x": 960,
+    "y": 240,
+    "wires": []
+  },
+  {
+    "id": "nr-catch-forward",
+    "type": "catch",
+    "z": "relaywa-nodered-tab",
+    "name": "Catch Upstream Error",
+    "scope": [
+      "nr-http-forward"
+    ],
+    "uncaught": false,
+    "x": 680,
+    "y": 320,
+    "wires": [
+      [
+        "nr-error-fn"
+      ]
+    ]
+  },
+  {
+    "id": "nr-error-fn",
+    "type": "function",
+    "z": "relaywa-nodered-tab",
+    "name": "Format Upstream Error",
+    "func": "msg.statusCode = 502;\nmsg.headers = { 'content-type': 'application/json' };\nmsg.payload = { error: 'Relay upstream execution failed' };\nreturn msg;",
+    "outputs": 1,
+    "timeout": 5,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 910,
+    "y": 320,
+    "wires": [
+      [
+        "nr-webhook-out"
+      ]
+    ]
+  }
+]

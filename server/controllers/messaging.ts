@@ -11,7 +11,7 @@ import { extractOwnerPhoneFromDeviceJid, syncSingleDeviceWithGowa } from '../ser
 import { composeAffectiveScenarioReply, type BotResponseLanguage, type BusinessMode } from '../../src/lib/affectiveEngine';
 import { type SupportedCurrencyCode } from '../../src/lib/geoCurrency';
 import { matchKeywordIntelligent } from '../../src/lib/intelligentMatcher';
-import { INTERNAL_N8N_SECRET, GOWA_BASE_URL, GOWA_WEBHOOK_SECRET, N8N_BYPASS_ENABLED, N8N_INBOUND_URL, OWNER_COMMANDS_ENABLED, SELF_KEYWORD_REPLIES_ENABLED, getGowaContext, type AuthedRequest, type RawBodyRequest, authMiddleware, adminMiddleware, internalSecretMiddleware, resolveRequestCurrency } from '../runtime';
+import { INTERNAL_N8N_SECRET, GOWA_BASE_URL, GOWA_WEBHOOK_SECRET, INBOUND_RELAY_MODE, ACTIVE_INBOUND_RELAY_URL, OWNER_COMMANDS_ENABLED, SELF_KEYWORD_REPLIES_ENABLED, getGowaContext, type AuthedRequest, type RawBodyRequest, authMiddleware, adminMiddleware, internalSecretMiddleware, resolveRequestCurrency } from '../runtime';
 import { handleNormalizedOwnerCommand, type HandlerResult } from './ownerCommands';
 
 export async function handleNormalizedInboundMessage(
@@ -96,9 +96,9 @@ export function registerMessagingRoutes(app: express.Express) {
     } catch { return res.status(503).json({error:'Inbound diagnostics unavailable'}); }
   });
 
-  // GOWA sends signed v10 webhooks here; authenticate raw bytes before routing directly or forwarding to n8n.
+  // GOWA sends signed v10 webhooks here; authenticate raw bytes before routing directly, via Node-RED, or via n8n.
   app.post('/api/webhooks/gowa/inbound', async (req: RawBodyRequest, res) => {
-    if (!GOWA_WEBHOOK_SECRET || (!N8N_BYPASS_ENABLED && !N8N_INBOUND_URL)) return res.status(503).json({error:'Inbound integration unavailable'});
+    if (!GOWA_WEBHOOK_SECRET || (INBOUND_RELAY_MODE !== 'direct' && !ACTIVE_INBOUND_RELAY_URL)) return res.status(503).json({error:'Inbound integration unavailable'});
     if (!verifyGowaWebhook(req.rawBody, req.headers, GOWA_WEBHOOK_SECRET)) return res.status(401).json({error:'Invalid GOWA signature'});
     const event = normalizeGowaWebhook(req.body,true,OWNER_COMMANDS_ENABLED,SELF_KEYWORD_REPLIES_ENABLED);
     if (event.kind === 'ignored') return res.json({ignored:true});
@@ -118,7 +118,7 @@ export function registerMessagingRoutes(app: express.Express) {
         })
         .catch(() => {});
     }
-    if (N8N_BYPASS_ENABLED) {
+    if (INBOUND_RELAY_MODE === 'direct') {
       try {
         const direct =
           event.kind === 'owner'
@@ -133,10 +133,12 @@ export function registerMessagingRoutes(app: express.Express) {
       }
     }
     try {
-      const result=await dispatchToN8n(N8N_INBOUND_URL, INTERNAL_N8N_SECRET, event.body, trackedFetch("n8n_dispatch"));
-      return res.status(result.queued?202:200).json(result);
+      const span = INBOUND_RELAY_MODE === 'nodered' ? 'nodered_dispatch' : 'n8n_dispatch';
+      const result = await dispatchToN8n(ACTIVE_INBOUND_RELAY_URL, INTERNAL_N8N_SECRET, event.body, trackedFetch(span));
+      return res.status(result.queued ? 202 : 200).json(result);
     } catch {
-      return res.status(502).json({error:'n8n delivery execution not confirmed'});
+      const relayLabel = INBOUND_RELAY_MODE === 'nodered' ? 'Node-RED' : 'n8n';
+      return res.status(502).json({ error: `${relayLabel} delivery execution not confirmed` });
     }
   });
 

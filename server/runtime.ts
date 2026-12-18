@@ -16,8 +16,25 @@ export const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toStr
 export const INTERNAL_N8N_SECRET = process.env.INTERNAL_N8N_SECRET || crypto.randomBytes(24).toString('hex');
 export const GOWA_BASE_URL = normalizeGowaBaseUrl(process.env.GOWA_BASE_URL || '');
 export const GOWA_WEBHOOK_SECRET = process.env.WHATSAPP_WEBHOOK_SECRET || '';
+export type InboundRelayMode = 'direct' | 'nodered' | 'n8n';
 export const N8N_BYPASS_ENABLED = process.env.N8N_BYPASS_ENABLED === 'true';
-export const N8N_INBOUND_URL = !N8N_BYPASS_ENABLED && process.env.N8N_INBOUND_URL ? validateN8nInboundUrl(process.env.N8N_INBOUND_URL) : '';
+const rawRelayMode = (process.env.INBOUND_RELAY_MODE || '').trim().toLowerCase();
+export const INBOUND_RELAY_MODE: InboundRelayMode =
+  N8N_BYPASS_ENABLED || rawRelayMode === 'direct'
+    ? 'direct'
+    : rawRelayMode === 'nodered' || (rawRelayMode !== 'n8n' && Boolean(process.env.NODERED_INBOUND_URL?.trim()))
+      ? 'nodered'
+      : 'n8n';
+export const NODERED_INBOUND_URL =
+  INBOUND_RELAY_MODE === 'nodered' && process.env.NODERED_INBOUND_URL
+    ? validateN8nInboundUrl(process.env.NODERED_INBOUND_URL)
+    : '';
+export const N8N_INBOUND_URL =
+  INBOUND_RELAY_MODE === 'n8n' && process.env.N8N_INBOUND_URL
+    ? validateN8nInboundUrl(process.env.N8N_INBOUND_URL)
+    : '';
+export const ACTIVE_INBOUND_RELAY_URL =
+  INBOUND_RELAY_MODE === 'nodered' ? NODERED_INBOUND_URL : N8N_INBOUND_URL;
 export const GOWA_BASIC_AUTH = (process.env.GOWA_BASIC_AUTH || '').trim();
 export const SELF_KEYWORD_REPLIES_ENABLED = process.env.SELF_KEYWORD_REPLIES_ENABLED !== 'false';
 export const OWNER_COMMANDS_ENABLED = process.env.OWNER_COMMANDS_ENABLED !== 'false';
@@ -43,7 +60,12 @@ if (process.env.GOWA_TLS_REQUIRED === 'true') {
 export const allowedOrigins = new Set((process.env.CORS_ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean));
 if (process.env.NODE_ENV === 'production' && process.env.RELAYWA_SPLIT_DEPLOYMENT === 'true') {
   const requiredKeys = ['DATABASE_URL','JWT_SECRET','DATA_ENCRYPTION_KEY','GOWA_BASIC_AUTH','ADMIN_BOOTSTRAP_PASSCODE','CORS_ALLOWED_ORIGINS','WHATSAPP_WEBHOOK_SECRET'];
-  if (!N8N_BYPASS_ENABLED) requiredKeys.push('INTERNAL_N8N_SECRET','N8N_INBOUND_URL');
+  if (INBOUND_RELAY_MODE !== 'direct') {
+    requiredKeys.push('INTERNAL_N8N_SECRET');
+    if (!ACTIVE_INBOUND_RELAY_URL) {
+      throw new Error('Missing required configuration: ' + (INBOUND_RELAY_MODE === 'nodered' ? 'NODERED_INBOUND_URL' : 'N8N_INBOUND_URL'));
+    }
+  }
   for (const key of requiredKeys) {
     if (!process.env[key]?.trim()) throw new Error('Missing required configuration: ' + key);
   }
