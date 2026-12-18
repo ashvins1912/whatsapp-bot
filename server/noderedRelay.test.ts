@@ -171,7 +171,8 @@ test('INBOUND_RELAY_MODE=nodered dispatches verified GOWA webhooks to Node-RED',
   process.env.NODE_ENV = 'test';
   process.env.N8N_BYPASS_ENABLED = 'false';
   process.env.INBOUND_RELAY_MODE = 'nodered';
-  process.env.NODERED_INBOUND_URL = `http://127.0.0.1:${nrPort}/webhook/relaywa-managed-gowa-inbound`;
+  const expectedNrUrl = `http://127.0.0.1:${nrPort}/webhook/relaywa-managed-gowa-inbound`;
+  process.env.NODERED_INBOUND_URL = `  ${expectedNrUrl}/  `;
   process.env.N8N_INBOUND_URL = '';
   process.env.INTERNAL_N8N_SECRET = internalSecret;
   process.env.WHATSAPP_WEBHOOK_SECRET = webhookSecret;
@@ -185,7 +186,7 @@ test('INBOUND_RELAY_MODE=nodered dispatches verified GOWA webhooks to Node-RED',
   const { registerMessagingRoutes } = await import('./controllers/messaging');
 
   assert.equal(runtime.INBOUND_RELAY_MODE, 'nodered');
-  assert.equal(runtime.ACTIVE_INBOUND_RELAY_URL, process.env.NODERED_INBOUND_URL);
+  assert.equal(runtime.ACTIVE_INBOUND_RELAY_URL, expectedNrUrl);
 
   const app = express();
   app.use(

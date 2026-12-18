@@ -25,13 +25,29 @@ export const INBOUND_RELAY_MODE: InboundRelayMode =
     : rawRelayMode === 'nodered' || (rawRelayMode !== 'n8n' && Boolean(process.env.NODERED_INBOUND_URL?.trim()))
       ? 'nodered'
       : 'n8n';
+function parseRelayInboundUrl(
+  envName: 'NODERED_INBOUND_URL' | 'N8N_INBOUND_URL',
+  rawValue?: string
+): string {
+  const trimmed = (rawValue || '').trim();
+  if (!trimmed) return '';
+  const normalized = trimmed.replace(/\/+$/, '');
+  try {
+    return validateN8nInboundUrl(normalized);
+  } catch {
+    throw new Error(
+      `Invalid ${envName}: must be http(s)://<host>/webhook/relaywa-managed-gowa-inbound with no credentials or query string (or set N8N_BYPASS_ENABLED=true)`
+    );
+  }
+}
+
 export const NODERED_INBOUND_URL =
-  INBOUND_RELAY_MODE === 'nodered' && process.env.NODERED_INBOUND_URL
-    ? validateN8nInboundUrl(process.env.NODERED_INBOUND_URL)
+  INBOUND_RELAY_MODE === 'nodered'
+    ? parseRelayInboundUrl('NODERED_INBOUND_URL', process.env.NODERED_INBOUND_URL)
     : '';
 export const N8N_INBOUND_URL =
-  INBOUND_RELAY_MODE === 'n8n' && process.env.N8N_INBOUND_URL
-    ? validateN8nInboundUrl(process.env.N8N_INBOUND_URL)
+  INBOUND_RELAY_MODE === 'n8n'
+    ? parseRelayInboundUrl('N8N_INBOUND_URL', process.env.N8N_INBOUND_URL)
     : '';
 export const ACTIVE_INBOUND_RELAY_URL =
   INBOUND_RELAY_MODE === 'nodered' ? NODERED_INBOUND_URL : N8N_INBOUND_URL;
