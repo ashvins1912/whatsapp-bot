@@ -632,23 +632,10 @@ export async function sendGowaImageMessage(
         : fetch
     );
 
-  const form = new FormData();
-  form.append('phone', phone);
-  if (caption.trim()) {
-    form.append('caption', caption.trim().slice(0, 1024));
-  }
-
-  const dataMatch = /^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=]+)$/i.exec(trimmedImage);
-  if (dataMatch) {
-    const mime = dataMatch[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : dataMatch[1].toLowerCase();
-    const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
-    const bytes = Buffer.from(dataMatch[2], 'base64');
-    form.append('image', new Blob([bytes], { type: mime }), `payment-qr.${ext}`);
-  } else if (/^https:\/\//i.test(trimmedImage)) {
-    form.append('image_url', trimmedImage);
-  } else {
-    throw new GowaHttpError('Invalid QR image payload for WhatsApp dispatch', 400);
-  }
+  const compactDataCandidate = trimmedImage.replace(/\s+/g, '');
+  const dataMatch = /^data:(image\/(?:png|jpeg|jpg|webp))(?:;[^;,]+)*;base64,([A-Za-z0-9+/=]+)$/i.exec(
+    compactDataCandidate
+  );
 
   const headers: Record<string, string> = {
     'X-Device-Id': gowaDeviceId,
@@ -658,10 +645,36 @@ export async function sendGowaImageMessage(
     headers['Authorization'] = `Basic ${Buffer.from(ctx.basicAuth.trim()).toString('base64')}`;
   }
 
+  let body: BodyInit;
+  if (dataMatch) {
+    const rawMime = dataMatch[1].toLowerCase();
+    const mime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+    const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+    const bytes = Buffer.from(dataMatch[2], 'base64');
+    const form = new FormData();
+    form.append('phone', phone);
+    if (caption.trim()) {
+      form.append('caption', caption.trim().slice(0, 1024));
+    }
+    form.append('compress', 'false');
+    form.append('image', new Blob([bytes], { type: mime }), `payment-qr.${ext}`);
+    body = form;
+  } else if (/^https:\/\//i.test(trimmedImage)) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify({
+      phone,
+      caption: caption.trim().slice(0, 1024),
+      image_url: trimmedImage,
+      compress: false,
+    });
+  } else {
+    throw new GowaHttpError('Invalid QR image payload for WhatsApp dispatch', 400);
+  }
+
   const res = await fetchFn(`${baseUrl}/send/image`, {
     method: 'POST',
     headers,
-    body: form,
+    body,
     redirect: 'error',
     signal: AbortSignal.timeout(12_000),
   });
@@ -715,6 +728,7 @@ export async function sendGowaPresentedReply(ctx:GowaClientContext,device:string
       if (!(error instanceof GowaHttpError && (error.status===400 || error.status===404 || error.status===405 || error.status===501))) {
         throw error;
       }
+      console.warn(`GOWA /send/image failed (${error.status}), falling back to text/buttons`);
     }
   }
   if(presentation.buttons.length){

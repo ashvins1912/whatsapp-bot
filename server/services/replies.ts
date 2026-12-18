@@ -5,7 +5,16 @@ import { CURRENCY_CATALOG, formatUsdPriceInCurrency, resolveLocalCurrencyCode, t
 import { BUSINESS_MODE_META, analyzeAffectAndBehavior, auditAndPolishResponse, buildInteractiveOptions, buildSmartContextualFallback, composeAffectiveScenarioReply, defaultWhatsAppReply, type AffectiveAnalysis, type BotResponseLanguage, type BusinessMode, type InteractiveReplyOption } from '../../src/lib/affectiveEngine';
 import { matchKeywordIntelligent, type ExtractedEntities, type IntentKey } from '../../src/lib/intelligentMatcher';
 import type { KeywordRule } from '../../src/lib/quotaRules';
-import { buildInteractivePaymentOptions, detectFocusedPaymentMode, detectPaymentDoneMessage, extractMessageIdentifiers, formatPaymentInstructionsText, getEnabledPaymentModes, isValidQrImageDataUrl } from '../../src/lib/commerceFollowup';
+import {
+  buildInteractivePaymentOptions,
+  detectFocusedPaymentMode,
+  detectPaymentDoneMessage,
+  extractMessageIdentifiers,
+  formatPaymentInstructionsText,
+  formatShortTaskRef,
+  getEnabledPaymentModes,
+} from '../../src/lib/commerceFollowup';
+import { resolvePaymentQrImageDataUrl } from './paymentQr';
 import { formatAmountWithCurrency } from '../../src/lib/ownerCommands';
 import { stripLinksFromMessageText } from './replyPresentation';
 
@@ -431,6 +440,7 @@ export async function executeChannelReply(params: {
       quotedMessageId: params.quotedMessageId,
       senderLid: params.senderLid,
       uuids: msgIdentifiers.uuids,
+      shortRefs: msgIdentifiers.shortRefs,
       orderIds: msgIdentifiers.orderIds,
     }).catch(() => {});
   }
@@ -439,20 +449,33 @@ export async function executeChannelReply(params: {
     !detectPaymentDoneMessage(params.messageText) && intelligent.inferredIntent === 'payment';
 
   if (wantsPaymentInfo && authResult.user_id) {
-    const enabledModes = payProfile ? getEnabledPaymentModes(payProfile) : [];
-    if (payProfile && enabledModes.length > 0) {
-      const matchedTask = await findMatchingCustomerFollowupByIdentifiers(authResult.user_id, {
-        quotedMessageId: params.quotedMessageId,
-        uuids: msgIdentifiers.uuids,
-        orderIds: msgIdentifiers.orderIds.length > 0
-          ? msgIdentifiers.orderIds
-          : mergedEntities.orderId
-            ? [mergedEntities.orderId]
-            : [],
-        sender: params.senderPhone,
-        senderLid: params.senderLid,
-        preferPayment: true,
-      }).catch(() => null);
+    const matchedTask = await findMatchingCustomerFollowupByIdentifiers(authResult.user_id, {
+      quotedMessageId: params.quotedMessageId,
+      uuids: msgIdentifiers.uuids,
+      shortRefs: msgIdentifiers.shortRefs,
+      orderIds: msgIdentifiers.orderIds.length > 0
+        ? msgIdentifiers.orderIds
+        : mergedEntities.orderId
+          ? [mergedEntities.orderId]
+          : [],
+      sender: params.senderPhone,
+      senderLid: params.senderLid,
+      preferPayment: true,
+    }).catch(() => null);
+    const enabledModes = payProfile
+      ? getEnabledPaymentModes(payProfile, {
+          custom_qr_data_url: matchedTask?.custom_qr_data_url || undefined,
+          custom_payment_link: matchedTask?.custom_payment_link || undefined,
+        })
+      : [];
+    const hasPayableCredential = Boolean(
+      payProfile &&
+        (enabledModes.length > 0 ||
+          payProfile.qr_image_data_url?.trim() ||
+          payProfile.upi_id?.trim() ||
+          payProfile.payment_link_url?.trim())
+    );
+    if (payProfile && hasPayableCredential) {
       const effectiveCurrency = resolveLocalCurrencyCode({
         explicitCurrency: matchedTask?.currency_code,
         profileCurrency: payProfile.default_currency,
@@ -460,15 +483,33 @@ export async function executeChannelReply(params: {
         phoneDigits: matchedTask?.customer_contact || params.senderPhone,
       });
       const focusMode = detectFocusedPaymentMode(params.messageText);
+      const formattedAmt = matchedTask?.amount_display
+        ? formatAmountWithCurrency(matchedTask.amount_display, effectiveCurrency)
+        : '';
+      const orderRef = mergedEntities.orderId || matchedTask?.order_id || undefined;
+      const shouldAttachQr = focusMode !== 'bank_transfer' && focusMode !== 'cod';
+      const qrResolved = shouldAttachQr
+        ? await resolvePaymentQrImageDataUrl({
+            profile: payProfile,
+            task: matchedTask,
+            amountDisplay: formattedAmt,
+            currencyCode: effectiveCurrency,
+            orderId: orderRef,
+            shortRef: formatShortTaskRef(matchedTask?.id),
+            forceGenerate: focusMode === 'qr_code',
+          })
+        : { qrDataUrl: '', source: 'none' as const };
+      const effectiveFocusMode =
+        focusMode === 'qr_code' && !enabledModes.includes('qr_code') && qrResolved.qrDataUrl
+          ? null
+          : focusMode;
       const paymentBody = formatPaymentInstructionsText(payProfile, {
-        focusMode,
-        orderId: mergedEntities.orderId || matchedTask?.order_id || undefined,
-        amountDisplay: matchedTask?.amount_display
-          ? formatAmountWithCurrency(matchedTask.amount_display, effectiveCurrency)
-          : undefined,
+        focusMode: effectiveFocusMode,
+        orderId: orderRef,
+        amountDisplay: formattedAmt || undefined,
         currencyCode: effectiveCurrency,
         taskId: matchedTask?.id || undefined,
-        custom_qr_data_url: matchedTask?.custom_qr_data_url || undefined,
+        custom_qr_data_url: qrResolved.qrDataUrl || matchedTask?.custom_qr_data_url || undefined,
         custom_payment_link: matchedTask?.custom_payment_link || undefined,
         custom_payment_note: matchedTask?.custom_payment_note || undefined,
         omitLinksInText: true,
@@ -517,13 +558,8 @@ export async function executeChannelReply(params: {
         qualityAssurance: qa.qualityAssurance,
       };
       routeUsed = matched ? 'keyword' : authResult.ai_enabled ? 'ai_agent' : 'keyword';
-      const qrCandidate = matchedTask?.custom_qr_data_url || payProfile.qr_image_data_url;
-      if (
-        (focusMode === 'qr_code' || !focusMode) &&
-        (matchedTask?.custom_qr_data_url || payProfile.qr_enabled) &&
-        isValidQrImageDataUrl(qrCandidate)
-      ) {
-        paymentQrUrl = qrCandidate;
+      if (qrResolved.qrDataUrl) {
+        paymentQrUrl = qrResolved.qrDataUrl;
       }
     }
   }

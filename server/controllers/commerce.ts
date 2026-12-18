@@ -23,6 +23,7 @@ import { sendGowaPresentedReply } from '../gowaClient';
 import { isValidUuid } from '../../src/lib/securityRules';
 import {
   formatPaymentInstructionsText,
+  formatShortTaskRef,
   getEnabledPaymentModes,
   isSafeHttpUrl,
   isValidFollowupStatus,
@@ -34,6 +35,7 @@ import {
   type CustomerFollowupTask,
   type PaymentModeKey,
 } from '../../src/lib/commerceFollowup';
+import { resolvePaymentQrImageDataUrl } from '../services/paymentQr';
 import { deliveryKey, gowaSendMessageId } from '../gowaWebhook.mjs';
 import { resolveLocalCurrencyCode } from '../../src/lib/geoCurrency';
 import {
@@ -148,7 +150,9 @@ export async function notifyOwnerSelfCustomerPaid(params: {
     ? `${params.task.customer_name.trim()} (${params.customerContact})`
     : params.customerContact;
 
+  const shortRef = formatShortTaskRef(params.task?.id);
   const idLines = [
+    shortRef ? `• Ref: ${shortRef}` : '',
     params.task?.id ? `• Request UUID: ${params.task.id}` : '',
     params.task?.order_id ? `• Order ID: #${params.task.order_id.replace(/^#/, '')}` : '',
     params.inboundMessageId ? `• Customer Msg ID: ${params.inboundMessageId}` : '',
@@ -296,7 +300,26 @@ export async function dispatchFollowupTaskMessage(params: {
       ? formatAmountWithCurrency(task.amount_display, localCurrency)
       : '';
 
-    const { rendered, shouldIncludePayment, effectiveQr } = renderFollowupCustomerBody({
+    const shortRef = formatShortTaskRef(task.id);
+    const wantsQrMode =
+      task.selected_payment_modes.length === 0 ||
+      task.selected_payment_modes.includes('qr_code') ||
+      task.selected_payment_modes.includes('upi') ||
+      task.selected_payment_modes.includes('payment_link');
+    const resolvedQr = wantsQrMode
+      ? await resolvePaymentQrImageDataUrl({
+          profile,
+          task,
+          amountDisplay: displayAmount,
+          currencyCode: localCurrency,
+          orderId: task.order_id,
+          shortRef,
+          forceGenerate: task.selected_payment_modes.includes('qr_code'),
+        })
+      : { qrDataUrl: '', source: 'none' as const };
+    const effectiveQrForTask = resolvedQr.qrDataUrl || task.custom_qr_data_url || '';
+
+    const { rendered, shouldIncludePayment } = renderFollowupCustomerBody({
       profile,
       rules,
       trigger_type: task.trigger_type,
@@ -308,7 +331,7 @@ export async function dispatchFollowupTaskMessage(params: {
       task_id: task.id,
       selected_payment_modes: task.selected_payment_modes,
       custom_payment_link: task.custom_payment_link,
-      custom_qr_data_url: task.custom_qr_data_url,
+      custom_qr_data_url: effectiveQrForTask || undefined,
       custom_payment_note: task.custom_payment_note,
     });
 
@@ -324,7 +347,7 @@ export async function dispatchFollowupTaskMessage(params: {
       const out: QuickReplyButton[] = [];
       if (shouldIncludePayment) {
         const enabledModes = getEnabledPaymentModes(profile, {
-          custom_qr_data_url: task.custom_qr_data_url || undefined,
+          custom_qr_data_url: effectiveQrForTask || undefined,
           selected_payment_modes:
             task.selected_payment_modes.length > 0 ? task.selected_payment_modes : undefined,
         }).filter((m) => m !== 'payment_link');
@@ -390,7 +413,7 @@ export async function dispatchFollowupTaskMessage(params: {
         task: updatedTask,
         rendered_message: rendered,
         dispatched: false,
-        qr_included: Boolean(shouldIncludePayment && effectiveQr),
+        qr_included: Boolean(shouldIncludePayment && effectiveQrForTask),
         remaining_quota: 0,
       };
     }
@@ -406,9 +429,7 @@ export async function dispatchFollowupTaskMessage(params: {
 
     let dispatched = false;
     let outboundMsgId = '';
-    const attachQrOnDispatch =
-      Boolean(shouldIncludePayment && effectiveQr) &&
-      (task.selected_payment_modes.length === 0 || task.selected_payment_modes.includes('qr_code'));
+    const attachQrOnDispatch = Boolean(shouldIncludePayment && effectiveQrForTask) && wantsQrMode;
 
     if (device) {
       const channelLookup = await findChannelWithSecretsBySlug(device.gowa_device_id);
@@ -424,7 +445,7 @@ export async function dispatchFollowupTaskMessage(params: {
                 task.order_id ? `Order #${task.order_id}` : 'Payment QR Code',
                 displayAmount ? `Amount: ${displayAmount} (${localCurrency})` : `Currency: ${localCurrency}`,
                 profile.qr_caption || 'Scan QR code with your payment app.',
-                `Ref: ${task.id}`,
+                shortRef ? `Ref: ${shortRef}` : '',
               ]
                 .filter(Boolean)
                 .join('\n')
@@ -438,7 +459,7 @@ export async function dispatchFollowupTaskMessage(params: {
               body: rendered,
               buttons,
               ...(attachQrOnDispatch
-                ? { image_data_url: effectiveQr, image_caption: qrCaption }
+                ? { image_data_url: effectiveQrForTask, image_caption: qrCaption }
                 : {}),
             },
             params.idempotencyKey || `followup:${task.id}`
@@ -508,7 +529,7 @@ export async function dispatchFollowupTaskMessage(params: {
       task: updatedTask,
       rendered_message: rendered,
       dispatched,
-      qr_included: Boolean(shouldIncludePayment && effectiveQr),
+      qr_included: Boolean(shouldIncludePayment && effectiveQrForTask),
       remaining_quota: quotaRes.remaining_quota,
     };
   }
@@ -669,6 +690,15 @@ export function registerCommerceRoutes(app: express.Express) {
       });
 
       if (shouldAskSelfConfirm) {
+        const previewQr = await resolvePaymentQrImageDataUrl({
+          profile,
+          task,
+          amountDisplay: task.amount_display,
+          currencyCode: localCurrency,
+          orderId: task.order_id,
+          shortRef: formatShortTaskRef(task.id),
+          forceGenerate: task.selected_payment_modes.includes('qr_code'),
+        });
         const { rendered } = renderFollowupCustomerBody({
           profile,
           rules,
@@ -681,7 +711,7 @@ export function registerCommerceRoutes(app: express.Express) {
           task_id: task.id,
           selected_payment_modes: task.selected_payment_modes,
           custom_payment_link: task.custom_payment_link,
-          custom_qr_data_url: task.custom_qr_data_url,
+          custom_qr_data_url: previewQr.qrDataUrl || task.custom_qr_data_url || undefined,
           custom_payment_note: task.custom_payment_note,
         });
         const confirmCmd = {
@@ -857,6 +887,14 @@ export function registerCommerceRoutes(app: express.Express) {
             currency_code: cmdCurrency,
             status: 'PENDING_CONFIRMATION',
           });
+          const previewQr = await resolvePaymentQrImageDataUrl({
+            profile,
+            task: created,
+            amountDisplay: created.amount_display,
+            currencyCode: cmdCurrency,
+            orderId: created.order_id,
+            shortRef: formatShortTaskRef(created.id),
+          });
           const { rendered } = renderFollowupCustomerBody({
             profile,
             rules,
@@ -867,6 +905,7 @@ export function registerCommerceRoutes(app: express.Express) {
             amount_display: created.amount_display,
             currency_code: cmdCurrency,
             task_id: created.id,
+            custom_qr_data_url: previewQr.qrDataUrl || undefined,
           });
           previewBodies.push(rendered);
           orderIds.push(created.order_id);

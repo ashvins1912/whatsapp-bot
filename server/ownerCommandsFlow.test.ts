@@ -211,16 +211,19 @@ test('self-message "9674222014 payment due amount of 100" confirms to self first
       'Self confirmation message should contain exact body sent to customer'
     );
 
+    const shortRef1 = pending[0].id.replace(/[^a-z0-9]/gi, '').toUpperCase().slice(0, 6);
     const receiptMsg = sentMessages[3];
     assert.equal(receiptMsg.phone, '919876543210');
     assert.match(receiptMsg.text, /\+919674222014/);
+    assert.match(receiptMsg.text, new RegExp(`Ref: ${shortRef1}`));
     assert.match(receiptMsg.text, new RegExp(pending[0].id));
 
     const taskAfter = await db.findCustomerFollowupById(pending[0].id, created.user.id);
     assert.equal(taskAfter?.status, 'SENT');
     assert.equal(taskAfter?.currency_code, 'INR');
     assert.ok(taskAfter?.outbound_message_id);
-    assert.match(destMsg.text, new RegExp(pending[0].id));
+    assert.match(destMsg.text, new RegExp(`Ref: ${shortRef1}\\b`));
+    assert.doesNotMatch(destMsg.text, new RegExp(pending[0].id));
     assert.match(destMsg.text, /₹100/);
 
     // 3. Reject button cancels without sending to customer
@@ -350,12 +353,14 @@ test('self-message "9674222014 payment due amount of 100" confirms to self first
     assert.equal(qrSlice[0].isMultipartImage, true);
     assert.equal(qrSlice[0].phone, '919674222014');
     assert.match(qrSlice[0].text, /₹100/);
-    assert.match(qrSlice[0].text, new RegExp(pending[0].id));
+    assert.match(qrSlice[0].text, new RegExp(`Ref: ${shortRef1}\\b`));
+    assert.doesNotMatch(qrSlice[0].text, new RegExp(pending[0].id));
 
     assert.equal(qrSlice[1].url, '/send/interactive');
     assert.equal(qrSlice[1].phone, '919674222014');
     assert.match(qrSlice[1].text, /₹100/);
-    assert.match(qrSlice[1].text, new RegExp(pending[0].id));
+    assert.match(qrSlice[1].text, new RegExp(`Ref: ${shortRef1}\\b`));
+    assert.doesNotMatch(qrSlice[1].text, new RegExp(pending[0].id));
     const qrButtons = qrSlice[1].buttons as Array<{ params: { display_text: string; id: string } }>;
     assert.equal(qrButtons[0].params.display_text, 'Payment Done');
 
@@ -383,6 +388,7 @@ test('self-message "9674222014 payment due amount of 100" confirms to self first
     assert.match(ownerReceipt.text, /₹100/);
     assert.match(ownerReceipt.text, /INR/);
     assert.match(ownerReceipt.text, /"payment done"/i);
+    assert.match(ownerReceipt.text, new RegExp(`Ref: ${shortRef1}\\b`));
     assert.match(ownerReceipt.text, new RegExp(pending[0].id));
     assert.match(ownerReceipt.text, /cust-in-paid-1/);
     assert.match(ownerReceipt.text, new RegExp(taskAfterQr!.outbound_message_id!));
@@ -390,11 +396,96 @@ test('self-message "9674222014 payment due amount of 100" confirms to self first
 
     assert.ok(custConfirm);
     assert.match(custConfirm.text, /₹100/);
-    assert.match(custConfirm.text, new RegExp(pending[0].id));
+    assert.match(custConfirm.text, new RegExp(`Ref: ${shortRef1}\\b`));
+    assert.doesNotMatch(custConfirm.text, new RegExp(pending[0].id));
 
     const taskAfterPaid = await db.findCustomerFollowupById(pending[0].id, created.user.id);
     assert.equal(taskAfterPaid?.status, 'PAID');
     assert.equal(taskAfterPaid?.customer_feedback, 'payment done');
+
+    // 7. When QR image wasn't uploaded (UPI-only profile), "9674222019 qr 250" treats QR as payment,
+    // auto-generates a UPI QR PNG for /send/image, and unquoted "payment done Ref: <6char>" resolves cleanly.
+    await db.upsertPaymentProfile(created.user.id, {
+      business_display_name: 'Test Merchant Studio',
+      allow_customer_choice: true,
+      default_currency: 'INR',
+      owner_confirm_mode: 'smart',
+      owner_send_self_receipt: true,
+      payment_link_enabled: false,
+      payment_link_url: '',
+      payment_link_label: 'Pay Online',
+      upi_enabled: true,
+      upi_id: 'merchant@upi',
+      upi_payee_name: 'Test Merchant',
+      qr_enabled: false,
+      qr_image_data_url: '',
+      qr_caption: 'Scan UPI QR to pay',
+      bank_enabled: false,
+      bank_name: '',
+      bank_account_holder: '',
+      bank_account_number: '',
+      bank_routing_code: '',
+      cod_enabled: false,
+      cod_note: '',
+    });
+
+    const countBeforeQrCmd = sentMessages.length;
+    const qrCmdStep = await callOwnerEndpoint({
+      owner_command: true,
+      gowa_device_id: 'wa-test-device',
+      chat_jid: '919876543210@s.whatsapp.net',
+      sender_jid: '919876543210:0@s.whatsapp.net',
+      owner_jid: '919876543210:0@s.whatsapp.net',
+      message_id: 'msg-self-qr-250',
+      message_text: '9674222019 qr 250',
+    });
+    assert.equal(qrCmdStep.reason, 'OWNER_CONFIRMATION_REQUESTED');
+    const qrCmdBtns = sentMessages[countBeforeQrCmd].buttons as Array<{
+      params: { display_text: string; id: string };
+    }>;
+
+    const qrConfirmStep = await callOwnerEndpoint({
+      owner_command: true,
+      gowa_device_id: 'wa-test-device',
+      chat_jid: '919876543210@s.whatsapp.net',
+      sender_jid: '919876543210:0@s.whatsapp.net',
+      owner_jid: '919876543210:0@s.whatsapp.net',
+      message_id: 'msg-self-qr-confirm',
+      selection_id: qrCmdBtns[0].params.id,
+    });
+    assert.equal(qrConfirmStep.reason, 'OWNER_BATCH_CONFIRMED');
+
+    const sentAfterQrConfirm = sentMessages.slice(countBeforeQrCmd + 1);
+    const autoQrImg = sentAfterQrConfirm.find(
+      (m) => m.phone === '919674222019' && m.url === '/send/image'
+    );
+    const autoQrBody = sentAfterQrConfirm.find(
+      (m) => m.phone === '919674222019' && m.url === '/send/interactive'
+    );
+    assert.ok(autoQrImg, 'Generated UPI QR PNG must be dispatched when qr_image_data_url is empty');
+    assert.ok(autoQrBody);
+    assert.ok(
+      sentMessages[countBeforeQrCmd].text.includes(autoQrBody.text),
+      'Preview body and dispatched customer body must stay identical'
+    );
+
+    const refMatch = /Ref:\s*([A-Z0-9]{4,9})/.exec(autoQrBody.text);
+    assert.ok(refMatch, 'Customer body must include 4-9 char Ref');
+    const shortRef2 = refMatch[1];
+
+    const unquotedPaidRes = await callCustomerInbound({
+      gowa_device_id: 'wa-test-device',
+      sender_phone: '919674222019',
+      message_text: `payment done Ref: ${shortRef2}`,
+      message_id: 'cust-in-paid-shortref',
+    });
+    assert.equal(unquotedPaidRes.allowed, true);
+    assert.equal(unquotedPaidRes.sent, true);
+
+    const tasks2019 = (await db.listCustomerFollowups(created.user.id, 20)).filter(
+      (t) => t.customer_contact === '919674222019'
+    );
+    assert.equal(tasks2019[0]?.status, 'PAID');
   } finally {
     apiServer.closeAllConnections?.();
     mockGowa.closeAllConnections?.();

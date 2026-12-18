@@ -230,4 +230,11 @@ test('local currency resolution and multi-currency formatting cover India, UAE, 
   assert.equal(formatAmountWithCurrency('100', 'GBP'), '£100');
   assert.equal(formatAmountWithCurrency('100', 'EUR'), '€100');
   assert.equal(formatAmountWithCurrency('AED 100', 'USD'), 'AED 100');
+
+  const qrCmd = cmd('9674222014 qr 250');
+  assert.equal(qrCmd.action, 'PAYMENT_REQUEST');
+  assert.equal(qrCmd.explicit_keyword, true);
+  assert.equal(qrCmd.target_phone, '919674222014');
+  assert.equal(qrCmd.amount_display, '250');
+  assert.equal(qrCmd.note, '');
 });

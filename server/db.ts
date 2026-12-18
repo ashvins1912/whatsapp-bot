@@ -3348,6 +3348,7 @@ export async function findMatchingCustomerFollowupByIdentifiers(
     taskId?: string;
     quotedMessageId?: string;
     uuids?: string[];
+    shortRefs?: string[];
     orderIds?: string[];
     sender?: string;
     senderLid?: string;
@@ -3385,8 +3386,6 @@ export async function findMatchingCustomerFollowupByIdentifiers(
     if (byQuoted) return byQuoted;
   }
 
-  // 4. Explicit Order ID match (#ORD-123)
-  const orderSet = new Set((opts.orderIds || []).map((o) => o.trim().toUpperCase()).filter(Boolean));
   const senderVariants = buildContactVariants(opts.sender, opts.senderLid);
 
   const contactMatches = (t: CustomerFollowupTask): boolean => {
@@ -3398,6 +3397,24 @@ export async function findMatchingCustomerFollowupByIdentifiers(
     return false;
   };
 
+  // 4. Short 4-9 char reference prefix match (e.g. "Ref: E39D85")
+  const shortRefs = (opts.shortRefs || [])
+    .map((r) => r.trim().toLowerCase().replace(/[^a-z0-9]/g, ''))
+    .filter((r) => r.length >= 4 && r.length <= 9);
+  if (shortRefs.length > 0) {
+    const matchesShortRef = (t: CustomerFollowupTask) => {
+      const compactId = t.id.replace(/[^a-z0-9]/gi, '').toLowerCase();
+      return shortRefs.some((r) => compactId.startsWith(r));
+    };
+    const byShortAndContact = candidateTasks.find((t) => matchesShortRef(t) && contactMatches(t));
+    if (byShortAndContact) return byShortAndContact;
+
+    const byShortOnly = candidateTasks.filter(matchesShortRef);
+    if (byShortOnly.length === 1) return byShortOnly[0];
+  }
+
+  // 5. Explicit Order ID match (#ORD-123)
+  const orderSet = new Set((opts.orderIds || []).map((o) => o.trim().toUpperCase()).filter(Boolean));
   if (orderSet.size > 0) {
     const byOrderAndContact = candidateTasks.find(
       (t) => orderSet.has(t.order_id.trim().toUpperCase()) && contactMatches(t)
@@ -3408,7 +3425,7 @@ export async function findMatchingCustomerFollowupByIdentifiers(
     if (byOrderOnly) return byOrderOnly;
   }
 
-  // 5. Fallback to sender phone / normalized variants / LID
+  // 6. Fallback to sender phone / normalized variants / LID
   const matchingByContact = candidateTasks.filter(contactMatches);
   if (matchingByContact.length === 0) return null;
 
@@ -3433,7 +3450,7 @@ export async function recordCustomerFeedbackByContact(
   userId: string,
   customerContact: string,
   feedbackText: string,
-  extra?: { quotedMessageId?: string; senderLid?: string; uuids?: string[]; orderIds?: string[] }
+  extra?: { quotedMessageId?: string; senderLid?: string; uuids?: string[]; shortRefs?: string[]; orderIds?: string[] }
 ): Promise<void> {
   const cleanContact = customerContact.trim().slice(0, 64);
   if (!cleanContact || !feedbackText.trim()) return;
@@ -3442,6 +3459,7 @@ export async function recordCustomerFeedbackByContact(
     senderLid: extra?.senderLid,
     quotedMessageId: extra?.quotedMessageId,
     uuids: extra?.uuids,
+    shortRefs: extra?.shortRefs,
     orderIds: extra?.orderIds,
   });
   if (!matched) return;

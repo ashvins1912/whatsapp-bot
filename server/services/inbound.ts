@@ -29,9 +29,10 @@ import {
   detectPaymentDoneMessage,
   extractMessageIdentifiers,
   formatPaymentInstructionsText,
+  formatShortTaskRef,
   getEnabledPaymentModes,
-  isValidQrImageDataUrl,
 } from '../../src/lib/commerceFollowup';
+import { resolvePaymentQrImageDataUrl } from './paymentQr';
 import { formatAmountWithCurrency } from '../../src/lib/ownerCommands';
 import { matchKeywordIntelligent } from '../../src/lib/intelligentMatcher';
 import { effectiveVoiceMode, voiceMenu, numberedMenu, keyboardGuidance } from './voiceMenu';
@@ -85,16 +86,18 @@ export async function processInbound(payload:InboundJobPayload) {
         currencyCode: string;
         qrCaption?: string;
         taskId?: string;
-      }) =>
-        [
+      }) => {
+        const shortRef = formatShortTaskRef(opts.taskId);
+        return [
           opts.orderId ? `Order #${opts.orderId}` : 'Payment QR Code',
           opts.amountDisplay ? `Amount: ${opts.amountDisplay} (${opts.currencyCode})` : `Currency: ${opts.currencyCode}`,
           opts.qrCaption || 'Scan QR code to complete payment.',
-          opts.taskId ? `Ref: ${opts.taskId}` : '',
+          shortRef ? `Ref: ${shortRef}` : '',
         ]
           .filter(Boolean)
           .join('\n')
           .slice(0, 1024);
+      };
 
       const isNaturalText =
         !voice && !selectionId && digit === undefined && !selfKeyword && Boolean(message.trim());
@@ -131,6 +134,7 @@ export async function processInbound(payload:InboundJobPayload) {
           const matchedTask = await findMatchingCustomerFollowupByIdentifiers(channel.device.user_id, {
             quotedMessageId,
             uuids: identifiers.uuids,
+            shortRefs: identifiers.shortRefs,
             orderIds: identifiers.orderIds,
             sender,
             senderLid,
@@ -164,11 +168,12 @@ export async function processInbound(payload:InboundJobPayload) {
             amountDisplay: formattedAmount,
           }).catch(() => {});
 
+          const shortRef = formatShortTaskRef(matchedTask?.id);
           const replyLines = [
             'Thank you! We have recorded your payment confirmation and notified our team.',
             matchedTask?.order_id ? `Order #${matchedTask.order_id}` : '',
             formattedAmount ? `Amount: ${formattedAmount} (${localCurrency})` : '',
-            matchedTask?.id ? `Ref: ${matchedTask.id}` : '',
+            shortRef ? `Ref: ${shortRef}` : '',
           ].filter(Boolean);
 
           preHandledPaymentResult = {
@@ -184,18 +189,33 @@ export async function processInbound(payload:InboundJobPayload) {
         const matchedTask = await findMatchingCustomerFollowupByIdentifiers(channel.device.user_id, {
           quotedMessageId,
           uuids: identifiers.uuids,
+          shortRefs: identifiers.shortRefs,
           orderIds: identifiers.orderIds,
           sender,
           senderLid,
           preferPayment: true,
         }).catch(() => null);
-        const effectiveQr =
-          (matchedTask?.custom_qr_data_url && isValidQrImageDataUrl(matchedTask.custom_qr_data_url)
-            ? matchedTask.custom_qr_data_url
-            : '') ||
-          (payProfile?.qr_enabled && isValidQrImageDataUrl(payProfile.qr_image_data_url)
-            ? payProfile.qr_image_data_url
-            : '');
+        const localCurrency = resolveLocalCurrencyCode({
+          explicitCurrency: matchedTask?.currency_code,
+          profileCurrency: payProfile?.default_currency,
+          requestCurrency: payload.currency,
+          phoneDigits: matchedTask?.customer_contact || sender || businessPhone,
+        });
+        const formattedAmount = matchedTask?.amount_display
+          ? formatAmountWithCurrency(matchedTask.amount_display, localCurrency)
+          : '';
+        const orderIdResolved = matchedTask?.order_id || identifiers.orderIds[0] || undefined;
+        const shortRef = formatShortTaskRef(matchedTask?.id);
+        const qrResolution = await resolvePaymentQrImageDataUrl({
+          profile: payProfile,
+          task: matchedTask,
+          amountDisplay: formattedAmount,
+          currencyCode: localCurrency,
+          orderId: orderIdResolved,
+          shortRef,
+          forceGenerate: true,
+        });
+        const effectiveQr = qrResolution.qrDataUrl;
         const enabledModes = payProfile
           ? getEnabledPaymentModes(payProfile, {
               custom_qr_data_url: effectiveQr || undefined,
@@ -220,18 +240,9 @@ export async function processInbound(payload:InboundJobPayload) {
               reply_text: '',
             };
           } else {
-            const localCurrency = resolveLocalCurrencyCode({
-              explicitCurrency: matchedTask?.currency_code,
-              profileCurrency: payProfile.default_currency,
-              requestCurrency: payload.currency,
-              phoneDigits: matchedTask?.customer_contact || sender || businessPhone,
-            });
-            const formattedAmount = matchedTask?.amount_display
-              ? formatAmountWithCurrency(matchedTask.amount_display, localCurrency)
-              : '';
             const details = formatPaymentInstructionsText(payProfile, {
               focusMode: effectiveQr ? 'qr_code' : detectFocusedPaymentMode(message),
-              orderId: matchedTask?.order_id || identifiers.orderIds[0] || undefined,
+              orderId: orderIdResolved,
               amountDisplay: formattedAmount || undefined,
               currencyCode: localCurrency,
               taskId: matchedTask?.id || undefined,
@@ -243,7 +254,7 @@ export async function processInbound(payload:InboundJobPayload) {
             if (effectiveQr) {
               outboundImageUrl = effectiveQr;
               outboundImageCaption = buildQrCaption({
-                orderId: matchedTask?.order_id || identifiers.orderIds[0],
+                orderId: orderIdResolved,
                 amountDisplay: formattedAmount,
                 currencyCode: localCurrency,
                 qrCaption: payProfile.qr_caption,
@@ -355,13 +366,16 @@ export async function processInbound(payload:InboundJobPayload) {
                 const formattedAmount = matchedTask?.amount_display
                   ? formatAmountWithCurrency(matchedTask.amount_display, localCurrency)
                   : '';
-                const effectiveQr =
-                  (matchedTask?.custom_qr_data_url && isValidQrImageDataUrl(matchedTask.custom_qr_data_url)
-                    ? matchedTask.custom_qr_data_url
-                    : '') ||
-                  (payProfile.qr_enabled && isValidQrImageDataUrl(payProfile.qr_image_data_url)
-                    ? payProfile.qr_image_data_url
-                    : '');
+                const qrResolution = await resolvePaymentQrImageDataUrl({
+                  profile: payProfile,
+                  task: matchedTask,
+                  amountDisplay: formattedAmount,
+                  currencyCode: localCurrency,
+                  orderId: matchedTask?.order_id,
+                  shortRef: formatShortTaskRef(targetTaskId),
+                  forceGenerate: focusMode === 'qr_code',
+                });
+                const effectiveQr = qrResolution.qrDataUrl;
                 const details = formatPaymentInstructionsText(payProfile, {
                   focusMode,
                   orderId: matchedTask?.order_id || undefined,
@@ -437,11 +451,12 @@ export async function processInbound(payload:InboundJobPayload) {
                   amountDisplay: formattedAmount,
                 }).catch(() => {});
 
+                const shortRef = formatShortTaskRef(targetTaskId);
                 const replyLines = [
                   'Thank you! We have noted your payment confirmation and notified our team.',
                   matchedTask?.order_id ? `Order #${matchedTask.order_id}` : '',
                   formattedAmount ? `Amount: ${formattedAmount} (${localCurrency})` : '',
-                  targetTaskId ? `Ref: ${targetTaskId}` : '',
+                  shortRef ? `Ref: ${shortRef}` : '',
                 ].filter(Boolean);
 
                 return {

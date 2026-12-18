@@ -150,7 +150,7 @@ export const FOLLOWUP_TRIGGER_META: Record<
 export const PAYMENT_MODE_LABELS: Record<PaymentModeKey, string> = {
   payment_link: 'Online Payment Link',
   upi: 'UPI ID',
-  qr_code: 'Scan QR Code',
+  qr_code: 'Payment QR (Pay by Scan)',
   bank_transfer: 'Bank Transfer',
   cod: 'Pay on Delivery',
 };
@@ -316,6 +316,20 @@ export function getEnabledPaymentModes(
   return modes;
 }
 
+/**
+ * Returns a compact 6-char alphanumeric reference (4-9 chars) for customer messages.
+ * Full UUIDs remain internal (database, signed button payloads, and owner receipts).
+ */
+export function formatShortTaskRef(taskId?: string | null): string {
+  const clean = String(taskId || '')
+    .trim()
+    .replace(/[^a-z0-9]/gi, '')
+    .toUpperCase();
+  if (clean.length < 4) return clean;
+  if (clean.length <= 9) return clean;
+  return clean.slice(0, 6);
+}
+
 export function formatPaymentInstructionsText(
   profile: CustomerPaymentProfile,
   override?: {
@@ -334,6 +348,7 @@ export function formatPaymentInstructionsText(
   const enabled = getEnabledPaymentModes(profile, override);
   const targetModes =
     override?.focusMode && enabled.includes(override.focusMode) ? [override.focusMode] : enabled;
+  const shortRef = formatShortTaskRef(override?.taskId);
 
   const lines: string[] = [];
   const headerParts: string[] = [];
@@ -354,8 +369,8 @@ export function formatPaymentInstructionsText(
       return 'Tap a button below or reply here and our team will assist with your payment right away.';
     }
     lines.push('Tap a button below or reply here and our team will assist with your payment right away.');
-    if (override?.taskId?.trim()) {
-      lines.push(`Ref: ${override.taskId.trim()}`);
+    if (shortRef) {
+      lines.push(`Ref: ${shortRef}`);
     }
     return lines.join('\n');
   }
@@ -397,8 +412,8 @@ export function formatPaymentInstructionsText(
   if (override?.custom_payment_note?.trim()) {
     lines.push(`Note: ${override.custom_payment_note.trim()}`);
   }
-  if (override?.taskId?.trim()) {
-    lines.push(`Ref: ${override.taskId.trim()}`);
+  if (shortRef) {
+    lines.push(`Ref: ${shortRef}`);
   }
 
   return lines.join('\n');
@@ -441,9 +456,15 @@ export function detectFocusedPaymentMode(messageText: string): PaymentModeKey | 
 export function detectGetQrMessage(messageText: string): boolean {
   const clean = String(messageText || '').trim().toLowerCase();
   if (!clean || detectPaymentDoneMessage(clean)) return false;
-  return /^(?:get\s*qr(?:\s*code)?|send\s*qr(?:\s*code)?|show\s*qr(?:\s*code)?|qr(?:\s*code)?|pay\s*(?:by|via|with)?\s*qr(?:\s*code)?|scan\s*(?:and\s*pay|qr)|qr\s*bhejo|qr\s*code\s*bhejo)\b/i.test(
-    clean
-  ) || /\b(?:get|send|share|show|give)\s+(?:me\s+)?(?:the\s+|your\s+|a\s+)?qr(?:\s*code)?\b/i.test(clean);
+  return (
+    /^(?:get\s*qr(?:\s*code)?|send\s*qr(?:\s*code)?|show\s*qr(?:\s*code)?|qr(?:\s*code)?|pay\s*(?:by|via|with)?\s*qr(?:\s*code)?|scan\s*(?:and\s*pay|qr)|qr\s*bhejo|qr\s*code\s*bhejo)\b/i.test(
+      clean
+    ) ||
+    /\b(?:get|send|share|show|give)\s+(?:me\s+)?(?:the\s+|your\s+|a\s+)?(?:payment\s+|upi\s+)?qr(?:\s*code)?\b/i.test(
+      clean
+    ) ||
+    /\b(?:upi|payment|pay)\s+qr(?:\s*code)?\b/i.test(clean)
+  );
 }
 
 export function detectPaymentDoneMessage(messageText: string): boolean {
@@ -465,6 +486,7 @@ export function detectPaymentDoneMessage(messageText: string): boolean {
 
 export function extractMessageIdentifiers(text: string): {
   uuids: string[];
+  shortRefs: string[];
   orderIds: string[];
 } {
   const src = String(text || '');
@@ -475,6 +497,13 @@ export function extractMessageIdentifiers(text: string): {
       )
     )
   );
+  const shortRefs: string[] = [];
+  const explicitRefMatches = src.matchAll(
+    /\bref(?:\s*id|\s*no\.?)?\s*[:#-]?\s*([A-Za-z0-9]{4,9})(?![A-Za-z0-9-])\b/gi
+  );
+  for (const m of explicitRefMatches) {
+    if (m[1]) shortRefs.push(m[1].trim().toLowerCase());
+  }
   const orderIds: string[] = [];
   const hashOrdMatches = src.matchAll(/(?:#|order\s*(?:id|no\.?|#)?\s*[:#-]?\s*)(ORD-[A-Za-z0-9_-]{2,32}|[A-Za-z]{2,5}-\d{2,10}|[A-Za-z0-9_-]{3,24})/gi);
   for (const m of hashOrdMatches) {
@@ -486,6 +515,7 @@ export function extractMessageIdentifiers(text: string): {
   }
   return {
     uuids,
+    shortRefs: Array.from(new Set(shortRefs)),
     orderIds: Array.from(new Set(orderIds)),
   };
 }

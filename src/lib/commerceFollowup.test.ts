@@ -137,11 +137,12 @@ test('confirmation statuses and owner confirmation mode preferences validate and
   assert.equal(sanitizedInvalid.owner_confirm_mode, 'smart');
 });
 
-test('get qr detection, payment done negation guard, UUID/order extraction, and local currency formatting', async () => {
+test('get qr detection, payment done negation guard, short ref & order extraction, and local currency formatting', async () => {
   const mod = await import('./commerceFollowup');
 
   assert.equal(mod.detectGetQrMessage('get qr'), true);
   assert.equal(mod.detectGetQrMessage('Please send me the QR code'), true);
+  assert.equal(mod.detectGetQrMessage('upi qr please'), true);
   assert.equal(mod.detectGetQrMessage('qr bhejo'), true);
   assert.equal(mod.detectGetQrMessage('payment done'), false);
 
@@ -152,10 +153,14 @@ test('get qr detection, payment done negation guard, UUID/order extraction, and 
   assert.equal(mod.detectPaymentDoneMessage('payment failed'), false);
   assert.equal(mod.detectPaymentDoneMessage('how to pay?'), false);
 
+  assert.equal(mod.formatShortTaskRef('11111111-2222-3333-4444-555555555555'), '111111');
+  assert.equal(mod.formatShortTaskRef('ABC123'), 'ABC123');
+
   const ids = mod.extractMessageIdentifiers(
-    'Payment done for #ORD-901 Ref: 11111111-2222-3333-4444-555555555555'
+    'Payment done for #ORD-901 Ref: E39D85 Ref: 11111111-2222-3333-4444-555555555555'
   );
   assert.deepEqual(ids.uuids, ['11111111-2222-3333-4444-555555555555']);
+  assert.deepEqual(ids.shortRefs, ['e39d85']);
   assert.deepEqual(ids.orderIds, ['ORD-901']);
 
   const profile = mod.sanitizePaymentProfile({
@@ -176,5 +181,6 @@ test('get qr detection, payment done negation guard, UUID/order extraction, and 
   });
   assert.match(text, /Order #ORD-901/);
   assert.match(text, /Amount Due: ₹799/);
-  assert.match(text, /Ref: 11111111-2222-3333-4444-555555555555/);
+  assert.match(text, /Ref: 111111\b/);
+  assert.doesNotMatch(text, /11111111-2222-3333-4444-555555555555/);
 });

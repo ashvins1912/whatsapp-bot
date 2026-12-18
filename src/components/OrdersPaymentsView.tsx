@@ -31,6 +31,7 @@ import {
   createDefaultFollowupRules,
   createDefaultPaymentProfile,
   formatPaymentInstructionsText,
+  formatShortTaskRef,
   getEnabledPaymentModes,
   isValidQrImageDataUrl,
   renderFollowupTemplate,
@@ -76,13 +77,7 @@ const STATUS_BADGE: Record<FollowupStatus, { label: string; classes: string }> =
   CANCELLED: { label: 'Cancelled', classes: 'bg-slate-100 text-slate-600 border-slate-200' },
 };
 
-async function readImageFileAsSafeDataUrl(file: File): Promise<string> {
-  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-    throw new Error('Please upload a PNG, JPG, or WebP QR code image.');
-  }
-  if (file.size > 290_000) {
-    throw new Error('Please choose a smaller QR image (under 280 KB).');
-  }
+function readBlobAsDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -95,6 +90,64 @@ async function readImageFileAsSafeDataUrl(file: File): Promise<string> {
     };
     reader.onerror = () => reject(new Error('Failed to read the selected image.'));
     reader.readAsDataURL(file);
+  });
+}
+
+async function readImageFileAsSafeDataUrl(file: File): Promise<string> {
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+    throw new Error('Please upload a PNG, JPG, or WebP QR code image.');
+  }
+  if (file.size > 8 * 1024 * 1024) {
+    throw new Error('QR image must be under 8 MB.');
+  }
+  if (file.size <= 240_000 && file.type !== 'image/webp') {
+    return readBlobAsDataUrl(file);
+  }
+
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxSide = 720;
+        const scale = Math.min(1, maxSide / Math.max(img.width || maxSide, img.height || maxSide));
+        const width = Math.max(1, Math.round((img.width || 480) * scale));
+        const height = Math.max(1, Math.round((img.height || 480) * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(objectUrl);
+          reject(new Error('Could not process QR image in browser.'));
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+
+        const candidates = [
+          canvas.toDataURL('image/png'),
+          canvas.toDataURL('image/jpeg', 0.9),
+          canvas.toDataURL('image/jpeg', 0.78),
+        ];
+        URL.revokeObjectURL(objectUrl);
+        const valid = candidates.find((c) => isValidQrImageDataUrl(c));
+        if (!valid) {
+          reject(new Error('QR image is too complex; please crop closer to the QR square.'));
+          return;
+        }
+        resolve(valid);
+      } catch {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error('Failed to prepare QR image for WhatsApp delivery.'));
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('Selected file could not be decoded as an image.'));
+    };
+    img.src = objectUrl;
   });
 }
 
@@ -223,12 +276,19 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
     if (!file) return;
     try {
       const dataUrl = await readImageFileAsSafeDataUrl(file);
-      setPaymentProfile((prev) => ({
-        ...prev,
+      const nextProfile: CustomerPaymentProfile = {
+        ...paymentProfile,
         qr_enabled: true,
         qr_image_data_url: dataUrl,
-      }));
-      setNotice({ kind: 'success', text: 'QR code image ready! Click Save Payment Modes to publish it.' });
+      };
+      setPaymentProfile(nextProfile);
+      try {
+        const res = await api.savePaymentProfile(nextProfile);
+        setPaymentProfile(res.profile);
+        setNotice({ kind: 'success', text: 'Payment QR image uploaded and saved! Ready for payment chats.' });
+      } catch {
+        setNotice({ kind: 'success', text: 'QR code image ready! Click Save Payment Modes to publish it.' });
+      }
     } catch (err) {
       setNotice({
         kind: 'error',
@@ -1417,8 +1477,13 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     const badge = STATUS_BADGE[task.status];
                     const hasQr =
                       Boolean(task.custom_qr_data_url) ||
-                      (paymentProfile.qr_enabled &&
-                        (task.trigger_type === 'PAYMENT_REQUEST' || task.selected_payment_modes.includes('qr_code')));
+                      ((paymentProfile.qr_enabled ||
+                        (paymentProfile.upi_enabled && Boolean(paymentProfile.upi_id)) ||
+                        (paymentProfile.payment_link_enabled && Boolean(paymentProfile.payment_link_url))) &&
+                        (task.trigger_type === 'PAYMENT_REQUEST' ||
+                          task.selected_payment_modes.includes('qr_code') ||
+                          task.selected_payment_modes.includes('upi') ||
+                          task.selected_payment_modes.includes('payment_link')));
                     return (
                       <div
                         key={task.id}
@@ -1449,8 +1514,8 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                               <strong className="text-slate-800">{meta.title}</strong> · {task.product_name}
                               {task.amount_display ? ` · ${task.amount_display}` : ''} ·{' '}
                               <span className="font-mono">{task.customer_contact}</span> ·{' '}
-                              <span className="font-mono text-[11px] text-slate-500" title={`UUID: ${task.id}`}>
-                                Ref: {task.id.slice(0, 8)}
+                              <span className="font-mono text-[11px] text-slate-500" title={`Internal UUID: ${task.id}`}>
+                                Ref: {formatShortTaskRef(task.id)}
                               </span>
                             </div>
                           </div>
@@ -2238,7 +2303,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     })()}
                 </p>
                 <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] font-mono text-slate-600 space-y-0.5">
-                  <div>Request UUID: {previewTask.id}</div>
+                  <div>Customer Ref: {formatShortTaskRef(previewTask.id)} · Internal UUID: {previewTask.id}</div>
                   {previewTask.outbound_message_id && (
                     <div>WhatsApp Msg ID: {previewTask.outbound_message_id}</div>
                   )}

@@ -379,22 +379,34 @@ test('sendGowaPresentedReply downgrades cleanly to plain text on 404/400 interac
   assert.deepEqual(calls503, ['/send/interactive']);
 });
 
-test('sendGowaImageMessage dispatches multipart /send/image and sendGowaPresentedReply follows with buttons cleanly', async () => {
+test('sendGowaImageMessage dispatches multipart /send/image with compress=false, supports HTTPS image_url JSON, and sendGowaPresentedReply follows with buttons cleanly', async () => {
   const sampleQr =
     'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-  const calls: Array<{ path: string; isFormData: boolean }> = [];
+  const calls: Array<{ path: string; isFormData: boolean; compressField?: string; jsonBody?: unknown }> = [];
   const ctx: GowaClientContext = {
     baseUrl: 'https://gowa.example',
     fetchImpl: async (input, init) => {
       const path = new URL(String(input)).pathname;
       const isFormData = init?.body instanceof FormData;
-      calls.push({ path, isFormData });
+      const compressField = isFormData ? String((init.body as FormData).get('compress') ?? '') : undefined;
+      const jsonBody = !isFormData && typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      calls.push({ path, isFormData, compressField, jsonBody });
       return jsonResponse({ code: 'SUCCESS', results: { message_id: `img-${calls.length}` } });
     },
   };
 
   const direct = await sendGowaImageMessage(ctx, 'dev-1', '919674222014', sampleQr, 'Order #ORD-1 · ₹100', 'idem-img-1');
   assert.equal((direct as { results: { message_id: string } }).results.message_id, 'img-1');
+
+  const urlDispatch = await sendGowaImageMessage(
+    ctx,
+    'dev-1',
+    '919674222014',
+    'https://cdn.example.com/pay-qr.png',
+    'Scan QR · ₹100',
+    'idem-img-url'
+  );
+  assert.equal((urlDispatch as { results: { message_id: string } }).results.message_id, 'img-2');
 
   const presented = await sendGowaPresentedReply(
     ctx,
@@ -408,10 +420,24 @@ test('sendGowaImageMessage dispatches multipart /send/image and sendGowaPresente
     },
     'idem-qr-btn'
   );
-  assert.equal((presented as { results: { message_id: string } }).results.message_id, 'img-3');
-  assert.deepEqual(calls, [
-    { path: '/send/image', isFormData: true },
-    { path: '/send/image', isFormData: true },
-    { path: '/send/interactive', isFormData: false },
-  ]);
+  assert.equal((presented as { results: { message_id: string } }).results.message_id, 'img-4');
+  assert.equal(calls[0].path, '/send/image');
+  assert.equal(calls[0].isFormData, true);
+  assert.equal(calls[0].compressField, 'false');
+
+  assert.equal(calls[1].path, '/send/image');
+  assert.equal(calls[1].isFormData, false);
+  assert.deepEqual(calls[1].jsonBody, {
+    phone: '919674222014',
+    caption: 'Scan QR · ₹100',
+    image_url: 'https://cdn.example.com/pay-qr.png',
+    compress: false,
+  });
+
+  assert.equal(calls[2].path, '/send/image');
+  assert.equal(calls[2].isFormData, true);
+  assert.equal(calls[2].compressField, 'false');
+
+  assert.equal(calls[3].path, '/send/interactive');
+  assert.equal(calls[3].isFormData, false);
 });

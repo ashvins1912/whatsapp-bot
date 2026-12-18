@@ -14,6 +14,8 @@ import {
 import { dispatchFollowupTaskMessage, renderFollowupCustomerBody } from './commerce';
 import { deliveryKey } from '../gowaWebhook.mjs';
 import { sendGowaPresentedReply } from '../gowaClient';
+import { resolvePaymentQrImageDataUrl } from '../services/paymentQr';
+import { formatShortTaskRef } from '../../src/lib/commerceFollowup';
 import {
   getGowaContext,
   GOWA_BASE_URL,
@@ -221,8 +223,9 @@ export function registerOwnerCommandRoutes(app: Express) {
                   });
                   if (result.dispatched) {
                     sentCount += 1;
+                    const shortRef = formatShortTaskRef(task.id);
                     sentLines.push(
-                      `• +${task.customer_contact.replace(/^\+/, '')}${result.task?.amount_display ? ` (${result.task.amount_display})` : ''} · Ref: ${task.id}`
+                      `• +${task.customer_contact.replace(/^\+/, '')}${result.task?.amount_display ? ` (${result.task.amount_display})` : ''} · Ref: ${shortRef} · UUID: ${task.id}`
                     );
                   }
                 }
@@ -356,6 +359,15 @@ export function registerOwnerCommandRoutes(app: Express) {
               currency_code: cmdCurrency,
               status: 'PENDING_CONFIRMATION',
             });
+            const shortRef = formatShortTaskRef(createdTask.id);
+            const resolvedQr = await resolvePaymentQrImageDataUrl({
+              profile,
+              task: createdTask,
+              amountDisplay,
+              currencyCode: cmdCurrency,
+              orderId: cmd.order_id,
+              shortRef,
+            });
             const { rendered } = renderFollowupCustomerBody({
               profile,
               rules,
@@ -366,6 +378,7 @@ export function registerOwnerCommandRoutes(app: Express) {
               amount_display: amountDisplay,
               currency_code: cmdCurrency,
               task_id: createdTask.id,
+              custom_qr_data_url: resolvedQr.qrDataUrl || undefined,
             });
             previewBodies.push(rendered);
           }
@@ -451,7 +464,7 @@ export function registerOwnerCommandRoutes(app: Express) {
             const label = OWNER_COMMAND_LABELS[actionTrigger];
             await sendSelfMessage(
               sentCount > 0
-                ? `✅ ${label} sent to +${single.target_phone}${sentRefs[0] ? `\n• Ref UUID: ${sentRefs[0]}` : ''}`
+                ? `✅ ${label} sent to +${single.target_phone}${sentRefs[0] ? `\n• Ref: ${formatShortTaskRef(sentRefs[0])} · UUID: ${sentRefs[0]}` : ''}`
                 : `⚠️ ${label} saved. Delivery is unconfirmed. Verify the chat before resending from Orders & Payments.`
             );
           } else {
