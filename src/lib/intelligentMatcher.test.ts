@@ -179,3 +179,72 @@ test('specific commands win, ambiguous alternatives abstain, negated intents do 
   assert.equal(negated.rule?.id,'r3');
   assert.notEqual(negated.secondaryRule?.id,'r1');
 });
+
+import {
+  charNgramDice,
+  chunkTextForSimilarity,
+  rankContentChunksBySimilarity,
+} from './intelligentMatcher';
+
+test('compact multi-word n-gram Dice, 3-char transposition, and matchEvidence work accurately without short-word false positives', () => {
+  const rules: KeywordRule[] = [
+    {
+      id: 'cod',
+      trigger: 'Cash On Delivery',
+      reply: 'Yes, Cash On Delivery is available on orders under $200.',
+      matchType: 'contains',
+    },
+    {
+      id: 'buy',
+      trigger: 'BUY',
+      reply: 'Reply with item code to place your order.',
+      matchType: 'contains',
+    },
+    {
+      id: 'box',
+      trigger: 'box',
+      reply: 'Gift box packing.',
+      matchType: 'contains',
+    },
+  ];
+
+  // Compact multi-word phrase with typo ("CASHONDELVRY") resolves via ngram_dice + populates matchEvidence
+  const codExact = matchKeywordIntelligent('CASHONDELIVERY', rules);
+  assert.equal(codExact.rule?.id, 'cod');
+  assert.equal(codExact.algorithm, 'ngram_dice');
+  assert.ok(codExact.matchEvidence);
+  assert.equal(codExact.matchEvidence?.algorithm, 'ngram_dice');
+
+  const codTypo = matchKeywordIntelligent('CASHONDELVRY', rules);
+  assert.equal(codTypo.rule?.id, 'cod');
+  assert.equal(codTypo.algorithm, 'ngram_dice');
+  assert.ok(codTypo.confidence >= 0.78);
+
+  // 3-char adjacent transposition ("byu" -> "BUY") works while non-transposition 3-char ("bot" vs "box") abstains
+  const buyTypo = matchKeywordIntelligent('byu now', rules);
+  assert.equal(buyTypo.rule?.id, 'buy');
+  assert.equal(buyTypo.algorithm, 'fuzzy_levenshtein');
+
+  assert.equal(matchKeywordIntelligent('bot', rules).rule, null);
+  assert.ok(charNgramDice('cashondelivery', 'cashondelvry') >= 0.6);
+});
+
+test('chunkTextForSimilarity and rankContentChunksBySimilarity retrieve high-confidence FAQ chunks and abstain on unrelated queries', () => {
+  const kb =
+    'Orders ship within 48 hours from our central warehouse. ' +
+    'Hardware warranty covers 12 months for all manufacturing defects. ' +
+    'Support phone lines are open Monday to Friday from 9am to 6pm.';
+
+  const chunks = chunkTextForSimilarity(kb);
+  assert.equal(chunks.length, 3);
+
+  const hit = rankContentChunksBySimilarity('how long is hardware warrnty?', kb, 0.74);
+  assert.ok(hit.matchedChunk?.includes('12 months'));
+  assert.ok(hit.confidence >= 0.74);
+  assert.ok(hit.evidence?.matchedTokens.some((t) => t.startsWith('warran')));
+
+  const miss = rankContentChunksBySimilarity('do you deliver fresh pizza tonight?', kb, 0.74);
+  assert.equal(miss.matchedChunk, null);
+  assert.equal(miss.evidence, null);
+});
+

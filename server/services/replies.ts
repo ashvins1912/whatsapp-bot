@@ -379,6 +379,7 @@ export async function executeChannelReply(params: {
     algorithmProfile: intelligent.algorithmProfile,
     matchConfidence: intelligent.confidence,
     matchedTrigger: matched?.trigger || null,
+    matchEvidence: intelligent.matchEvidence || null,
     entities: mergedEntities,
   };
   let interactiveOptions: InteractiveReplyOption[] = [];

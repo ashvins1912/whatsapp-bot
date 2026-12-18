@@ -131,6 +131,7 @@ export function registerMessagingRoutes(app: express.Express) {
         matched_rule: result.matched_rule,
         matched_algorithm: intelligent.algorithm,
         matched_confidence: intelligent.confidence,
+        matched_reason: intelligent.matchEvidence?.reasonSummary || null,
         adapted_reply_text: baseReply ? scenario.replyText : '',
         affective_analysis: scenario.analysis,
         interactive_options: scenario.interactiveOptions,

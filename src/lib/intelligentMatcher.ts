@@ -20,6 +20,7 @@ export type IntentKey =
 export type MatchAlgorithm =
   | 'exact'
   | 'substring'
+  | 'ngram_dice'
   | 'phonetic_hinglish'
   | 'fuzzy_levenshtein'
   | 'semantic_intent';
@@ -45,6 +46,32 @@ export interface LanguageDetectionResult {
   isPhonetic: boolean;
 }
 
+export interface SimilarityComponentScores {
+  charNgramDice: number;
+  tokenIdfOverlap: number;
+  jaroWinkler: number;
+  damerauLevenshtein: number;
+  lengthCoverage: number;
+}
+
+export interface ChunkMatchEvidence {
+  algorithm: MatchAlgorithm;
+  finalConfidence: number;
+  matchedText: string;
+  matchedTokens: string[];
+  reasonSummary: string;
+  components: SimilarityComponentScores;
+}
+
+export interface ContentChunkMatchResult {
+  matchedChunk: string | null;
+  confidence: number;
+  matchedChunkIndex: number;
+  totalChunks: number;
+  algorithm: MatchAlgorithm | null;
+  evidence: ChunkMatchEvidence | null;
+}
+
 export interface IntelligentMatchResult {
   rule: KeywordRule | null;
   secondaryRule: KeywordRule | null;
@@ -57,6 +84,7 @@ export interface IntelligentMatchResult {
   entities: ExtractedEntities;
   normalizedPhonetic: string;
   language: LanguageDetectionResult;
+  matchEvidence?: ChunkMatchEvidence | null;
 }
 
 // Devanagari (Hindi / Marathi) phonetic Romanizer
@@ -538,6 +566,17 @@ export function characterNgramDice(a: string, b: string, n = 2): number {
   return 2*overlap/(left.length+right.length-2*n+2);
 }
 
+export function charNgramDice(a: string, b: string, n = 3): number {
+  const normA = normalizeMatchingText(a).replace(/\s+/g, '');
+  const normB = normalizeMatchingText(b).replace(/\s+/g, '');
+  if (!normA || !normB) return 0;
+  if (normA === normB) return 1;
+  if (normA.length < n || normB.length < n) {
+    return characterNgramDice(normA, normB, 2);
+  }
+  return characterNgramDice(normA, normB, n);
+}
+
 function containsPhrase(message: string, trigger: string): boolean {
   if (!trigger) return false;
   if ((' '+message+' ').includes(' '+trigger+' ')) return true;
@@ -548,12 +587,23 @@ function containsPhrase(message: string, trigger: string): boolean {
 function supportsTransliteration(text: string): boolean {
   return Array.from(text).every(ch => !/\p{L}/u.test(ch) || /[\p{Script=Latin}\p{Script=Devanagari}\p{Script=Arabic}]/u.test(ch));
 }
+function isSingleAdjacentTransposition3(a: string, b: string): boolean {
+  if (a.length !== 3 || b.length !== 3 || a === b) return false;
+  return (
+    (a[0] === b[1] && a[1] === b[0] && a[2] === b[2] && a[0] !== a[1]) ||
+    (a[0] === b[0] && a[1] === b[2] && a[2] === b[1] && a[1] !== a[2])
+  );
+}
 function tokenSimilarity(a: string, b: string): number {
   if (a === b) return 1;
   if (!a || !b || a.length > 100 || b.length > 100) return 0;
   // Length-two commands are deliberately literal except obvious repeated-letter elongation.
   const ca=collapseElongatedToken(a), cb=collapseElongatedToken(b);
   if (ca === cb && ca.length >= 2 && (/(.)\1{2,}/u.test(a) || a.length-b.length>1 || b.length-a.length>1 || (a.length!==b.length && ['hi','ok','hey','helo'].includes(ca)))) return 0.95;
+  // Strict 3-letter adjacent transposition support (e.g. "byu" -> "buy"), blocking unrelated 3-letter words ("cat" vs "cut").
+  if (a.length === 3 && b.length === 3) {
+    return isSingleAdjacentTransposition3(a, b) ? 0.86 : 0;
+  }
   if (Math.min(a.length,b.length) < 3 || Math.max(a.length,b.length)<4) return 0;
   const maxLength=Math.max(a.length,b.length);
   const maxEdits=maxLength<=7?1:2;
@@ -578,6 +628,298 @@ function phraseSimilarity(message: string, trigger: string, exact: boolean): num
     best=Math.max(best,scores.reduce((sum,score)=>sum+score,0)/scores.length);
   }
   return best;
+}
+
+function compactPhraseNgramScore(rawLower: string, rawTrigger: string): number {
+  const targetWords = rawTrigger.split(' ').filter(Boolean);
+  if (targetWords.length < 2) return 0;
+  const compactTrigger = targetWords.join('');
+  if (compactTrigger.length < 6) return 0;
+
+  const compactMessage = rawLower.replace(/\s+/g, '');
+  if (compactMessage === compactTrigger) return 0.96;
+  if (compactMessage.includes(compactTrigger) && compactTrigger.length >= 8) {
+    return 0.94;
+  }
+
+  const toks = rawLower.split(' ').filter(Boolean).slice(0, 120);
+  let best = 0;
+  for (let i = 0; i < toks.length; i++) {
+    const candidates = [toks[i]];
+    if (i + 1 < toks.length) candidates.push(toks[i] + toks[i + 1]);
+    for (const candidate of candidates) {
+      if (candidate.length < 5) continue;
+      if (Math.abs(candidate.length - compactTrigger.length) > Math.max(3, Math.floor(compactTrigger.length * 0.35))) {
+        continue;
+      }
+      const dice2 = characterNgramDice(candidate, compactTrigger, 2);
+      const dice3 = charNgramDice(candidate, compactTrigger);
+      const bestDice = Math.max(dice2, dice3);
+      if (bestDice < 0.65) continue;
+      const dl = damerauLevenshteinSimilarity(candidate, compactTrigger);
+      const jw = jaroWinklerSimilarity(candidate, compactTrigger);
+      const combined = 0.55 * bestDice + 0.25 * dl + 0.2 * jw;
+      if (combined >= 0.78) {
+        best = Math.max(best, Math.min(0.95, combined));
+      }
+    }
+  }
+  return best;
+}
+
+const QUERY_FRAMING_WORDS = new Set([
+  ...STOP_WORDS,
+  'do', 'does', 'did', 'have', 'has', 'had', 'get', 'got', 'give', 'tell', 'know',
+  'much', 'many', 'long', 'when', 'where', 'which', 'who', 'why', 'how',
+  'could', 'would', 'should', 'will', 'shall', 'may', 'might', 'need', 'want',
+  'we', 'our', 'us', 'they', 'their', 'this', 'that', 'these', 'those', 'there', 'here',
+]);
+
+function extractContentTokens(text: string, dropFraming = false): string[] {
+  const norm = normalizeMatchingText(text);
+  const raw = norm.split(' ').filter(Boolean);
+  const filtered = raw.filter((tok) => {
+    if (tok.length <= 1 && !/^\d+$/.test(tok)) return false;
+    if (STOP_WORDS.has(tok)) return false;
+    if (dropFraming && QUERY_FRAMING_WORDS.has(tok)) return false;
+    return true;
+  });
+  return filtered.length > 0 ? filtered : raw;
+}
+
+export function chunkTextForSimilarity(corpus: string, maxChunkChars = 240): string[] {
+  const clean = corpus.replace(/\r\n/g, '\n').trim();
+  if (!clean) return [];
+
+  const paragraphs = clean.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+  const sentences: string[] = [];
+  for (const para of paragraphs) {
+    // Split on sentence punctuation followed by whitespace (preserves decimals like 10.5 or $29.99)
+    const parts = para.split(/(?<=[.!?।])\s+/).map((s) => s.trim()).filter(Boolean);
+    for (const part of parts) {
+      if (part.length <= maxChunkChars) {
+        sentences.push(part);
+      } else {
+        const words = part.split(/\s+/);
+        let cur = '';
+        for (const w of words) {
+          if (cur && cur.length + 1 + w.length > maxChunkChars) {
+            sentences.push(cur);
+            cur = w;
+          } else {
+            cur = cur ? `${cur} ${w}` : w;
+          }
+        }
+        if (cur) sentences.push(cur);
+      }
+    }
+  }
+  return sentences;
+}
+
+export function computeTokenIdfMap(chunksTokens: string[][]): Map<string, number> {
+  const df = new Map<string, number>();
+  const totalDocs = Math.max(1, chunksTokens.length);
+  for (const toks of chunksTokens) {
+    const unique = new Set(toks);
+    for (const tok of unique) {
+      df.set(tok, (df.get(tok) || 0) + 1);
+    }
+  }
+  const idf = new Map<string, number>();
+  for (const [tok, count] of df.entries()) {
+    idf.set(tok, Math.log((totalDocs + 1) / (count + 0.5)) + 1);
+  }
+  return idf;
+}
+
+function softTokenSimilarityForChunk(a: string, b: string): number {
+  if (a === b) return 1;
+  if (!a || !b) return 0;
+  // Inflection / plural / suffix agreement (e.g. "cover" vs "covers", "warranty" vs "warranties")
+  const minLen = Math.min(a.length, b.length);
+  if (minLen >= 4 && (b.startsWith(a) || a.startsWith(b)) && Math.abs(a.length - b.length) <= 3) {
+    return 0.92;
+  }
+  const strict = tokenSimilarity(a, b);
+  if (strict > 0) return strict;
+  if (minLen >= 4 && Math.abs(a.length - b.length) <= 2) {
+    const dl = damerauLevenshteinSimilarity(a, b);
+    const jw = jaroWinklerSimilarity(a, b);
+    const dice = characterNgramDice(a, b, 2);
+    const score = 0.5 * dl + 0.25 * jw + 0.25 * dice;
+    if (dl >= 0.7 && score >= 0.76) return score;
+  }
+  return 0;
+}
+
+export function rankContentChunksBySimilarity(
+  query: string,
+  corpus: string,
+  minConfidence = 0.74
+): ContentChunkMatchResult {
+  const chunks = chunkTextForSimilarity(corpus);
+  if (!query.trim() || chunks.length === 0) {
+    return {
+      matchedChunk: null,
+      confidence: 0,
+      matchedChunkIndex: -1,
+      totalChunks: chunks.length,
+      algorithm: null,
+      evidence: null,
+    };
+  }
+
+  const queryTokens = extractContentTokens(query, true);
+  if (queryTokens.length === 0) {
+    return {
+      matchedChunk: null,
+      confidence: 0,
+      matchedChunkIndex: -1,
+      totalChunks: chunks.length,
+      algorithm: null,
+      evidence: null,
+    };
+  }
+
+  const chunkTokenLists = chunks.map((chunk) => extractContentTokens(chunk, false));
+  const idfMap = computeTokenIdfMap(chunkTokenLists);
+  const normQueryCompact = normalizeMatchingText(query).replace(/\s+/g, '');
+
+  let bestIndex = -1;
+  let bestResult: {
+    confidence: number;
+    algorithm: MatchAlgorithm;
+    matchedTokens: string[];
+    components: SimilarityComponentScores;
+  } | null = null;
+
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const chunk = chunks[idx];
+    const chunkTokens = chunkTokenLists[idx];
+    if (chunkTokens.length === 0) continue;
+
+    let totalWeight = 0;
+    let matchedWeight = 0;
+    const matchedTokens: string[] = [];
+
+    for (const qTok of queryTokens) {
+      let bestTokScore = 0;
+      let bestChunkTok = qTok;
+      for (const cTok of chunkTokens) {
+        const s = softTokenSimilarityForChunk(qTok, cTok);
+        if (s > bestTokScore) {
+          bestTokScore = s;
+          bestChunkTok = cTok;
+        }
+      }
+      const weight = idfMap.get(bestChunkTok) || idfMap.get(qTok) || 1;
+      totalWeight += weight;
+      if (bestTokScore >= 0.76) {
+        matchedWeight += weight * bestTokScore;
+        matchedTokens.push(bestChunkTok);
+      }
+    }
+
+    const tokenIdfOverlap = totalWeight > 0 ? matchedWeight / totalWeight : 0;
+    const normChunkCompact = normalizeMatchingText(chunk).replace(/\s+/g, '');
+    const dice2 = characterNgramDice(normQueryCompact, normChunkCompact, 2);
+    const dice3 = charNgramDice(query, chunk);
+    const charDice = Math.max(dice2, dice3);
+    const coverage = matchedTokens.length / queryTokens.length;
+    const dlMean = matchedTokens.length > 0 ? tokenIdfOverlap : 0;
+
+    // Require high IDF token overlap when multi-token query is evaluated so unrelated chunks are cleanly rejected.
+    const confidence = Math.min(
+      0.99,
+      0.72 * tokenIdfOverlap + 0.16 * coverage + 0.12 * Math.max(charDice, tokenIdfOverlap)
+    );
+
+    const hasExactPhrase = containsPhrase(normalizeMatchingText(chunk), normalizeMatchingText(query));
+    const algorithm: MatchAlgorithm = hasExactPhrase
+      ? 'substring'
+      : charDice >= tokenIdfOverlap && charDice >= 0.75
+        ? 'ngram_dice'
+        : matchedTokens.every((t) => queryTokens.includes(t))
+          ? 'substring'
+          : 'fuzzy_levenshtein';
+
+    const roundedConfidence = Math.round(confidence * 100) / 100;
+    if (
+      matchedTokens.length > 0 &&
+      roundedConfidence >= minConfidence &&
+      (!bestResult || roundedConfidence > bestResult.confidence)
+    ) {
+      bestIndex = idx;
+      bestResult = {
+        confidence: roundedConfidence,
+        algorithm,
+        matchedTokens: Array.from(new Set(matchedTokens)),
+        components: {
+          charNgramDice: Math.round(charDice * 100) / 100,
+          tokenIdfOverlap: Math.round(tokenIdfOverlap * 100) / 100,
+          jaroWinkler: 0,
+          damerauLevenshtein: Math.round(dlMean * 100) / 100,
+          lengthCoverage: Math.round(coverage * 100) / 100,
+        },
+      };
+    }
+  }
+
+  if (bestIndex === -1 || !bestResult) {
+    return {
+      matchedChunk: null,
+      confidence: 0,
+      matchedChunkIndex: -1,
+      totalChunks: chunks.length,
+      algorithm: null,
+      evidence: null,
+    };
+  }
+
+  const matchedChunk = chunks[bestIndex];
+  return {
+    matchedChunk,
+    confidence: bestResult.confidence,
+    matchedChunkIndex: bestIndex,
+    totalChunks: chunks.length,
+    algorithm: bestResult.algorithm,
+    evidence: {
+      algorithm: bestResult.algorithm,
+      finalConfidence: bestResult.confidence,
+      matchedText: matchedChunk,
+      matchedTokens: bestResult.matchedTokens,
+      reasonSummary: `Matched tokens [${bestResult.matchedTokens.join(', ')}] in chunk #${bestIndex + 1} (${Math.round(bestResult.confidence * 100)}% confidence)`,
+      components: bestResult.components,
+    },
+  };
+}
+
+function buildRuleMatchEvidence(
+  rawLower: string,
+  trigger: string,
+  algo: MatchAlgorithm,
+  confidence: number
+): ChunkMatchEvidence {
+  const normTrig = normalizeMatchingText(trigger);
+  const dice = Math.max(characterNgramDice(rawLower, normTrig, 2), charNgramDice(rawLower, normTrig));
+  const dl = damerauLevenshteinSimilarity(rawLower, normTrig);
+  const jw = jaroWinklerSimilarity(rawLower, normTrig);
+  const matchedTokens = normTrig.split(' ').filter(Boolean);
+  return {
+    algorithm: algo,
+    finalConfidence: Math.round(confidence * 100) / 100,
+    matchedText: trigger,
+    matchedTokens,
+    reasonSummary: `Matched "${trigger}" via ${algo} (${Math.round(confidence * 100)}% confidence)`,
+    components: {
+      charNgramDice: Math.round(dice * 100) / 100,
+      tokenIdfOverlap: algo === 'exact' || algo === 'substring' ? 1 : Math.round(confidence * 100) / 100,
+      jaroWinkler: Math.round(jw * 100) / 100,
+      damerauLevenshtein: Math.round(dl * 100) / 100,
+      lengthCoverage: Math.min(1, normTrig.length / Math.max(1, rawLower.length)),
+    },
+  };
 }
 
 export function matchKeywordIntelligent(
@@ -609,6 +951,7 @@ export function matchKeywordIntelligent(
       entities,
       normalizedPhonetic: phoneticMsg,
       language,
+      matchEvidence: null,
     };
   }
 
@@ -636,6 +979,14 @@ export function matchKeywordIntelligent(
       const translit=canTransliterate && phoneticMsg && phoneticTrig ? phraseSimilarity(phoneticMsg,phoneticTrig,exact):0;
       const fuzzy=Math.max(lexical,translit);
       if (fuzzy>=0.76) { score=fuzzy; algo='fuzzy_levenshtein'; }
+
+      if (!exact) {
+        const compactNgram = compactPhraseNgramScore(rawLower, rawTrigger);
+        if (compactNgram > score && compactNgram >= 0.78) {
+          score = compactNgram;
+          algo = 'ngram_dice';
+        }
+      }
 
       // Only use phonetic skeletons in supported phonetic/multilingual contexts; match contiguous windows.
       if (canTransliterate && phoneticTrig && phoneticMsg && algorithmProfile==='phonetic_multilingual') {
@@ -678,10 +1029,12 @@ export function matchKeywordIntelligent(
     candidate.rule.reply.trim()!==best!.rule.reply.trim() && independent(best!,candidate)
   ) || null : null;
 
+  const finalConfidence = best ? Math.round(best.score * 100) / 100 : 0;
+
   return {
     rule: best?.rule || null,
     secondaryRule: secondCandidate?.rule || null,
-    confidence: best ? Math.round(best.score * 100) / 100 : 0,
+    confidence: finalConfidence,
     algorithm: best?.algo || null,
     algorithmProfile,
     inferredIntent: msgIntents[0] || null,
@@ -690,5 +1043,8 @@ export function matchKeywordIntelligent(
     entities,
     normalizedPhonetic: phoneticMsg,
     language,
+    matchEvidence: best
+      ? buildRuleMatchEvidence(rawLower, best.rule.trigger, best.algo, finalConfidence)
+      : null,
   };
 }

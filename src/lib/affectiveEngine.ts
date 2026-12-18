@@ -3,8 +3,10 @@ import { formatUsdPriceInCurrency } from './geoCurrency';
 import {
   detectMessageLanguage,
   matchKeywordIntelligent,
+  rankContentChunksBySimilarity,
   transliterateToPhoneticLatin,
   type BotLanguageCode,
+  type ChunkMatchEvidence,
   type ExtractedEntities,
   type IntentKey,
   type MatchAlgorithm,
@@ -81,6 +83,7 @@ export interface AffectiveAnalysis {
   algorithmProfile?: ScenarioAlgorithmProfile;
   matchConfidence: number;
   matchedTrigger: string | null;
+  matchEvidence?: ChunkMatchEvidence | null;
   entities?: ExtractedEntities;
   qualityAssurance?: ResponseQualityReport;
 }
@@ -143,6 +146,7 @@ export const FRIENDLY_STRATEGY_LABELS: Record<ScenarioStrategy, string> = {
 export const FRIENDLY_ALGORITHM_LABELS: Record<MatchAlgorithm | 'context', string> = {
   exact: 'Exact Word Match',
   substring: 'Phrase Match',
+  ngram_dice: 'Smart Phrase & Word-Part Match',
   phonetic_hinglish: 'Spoken / Phonetic Match',
   fuzzy_levenshtein: 'Spelling Correction Match',
   semantic_intent: 'Understood Meaning',
@@ -500,6 +504,13 @@ export function buildSmartContextualFallback(params: {
     return `We would be happy to schedule your appointment${slotText}. Please share your preferred date and morning or afternoon slot.`;
   }
 
+  if (params.systemPrompt && params.systemPrompt.trim().length > 0) {
+    const chunkHit = rankContentChunksBySimilarity(params.incomingText, params.systemPrompt, 0.74);
+    if (chunkHit.matchedChunk) {
+      return chunkHit.matchedChunk;
+    }
+  }
+
   if (businessMode === 'ecommerce') {
     return targetLang === 'hi-Latn'
       ? 'Aapke message ke liye shukriya! Aap order tracking, delivery time, ya return ke baare mein puch sakte hain.'
@@ -807,6 +818,7 @@ export function composeAffectiveScenarioReply(params: {
       algorithmProfile: match.algorithmProfile,
       matchConfidence: match.confidence,
       matchedTrigger: match.rule?.trigger || null,
+      matchEvidence: match.matchEvidence,
       entities: match.entities,
       qualityAssurance: qa.qualityAssurance,
     },

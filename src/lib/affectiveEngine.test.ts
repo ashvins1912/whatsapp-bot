@@ -125,4 +125,16 @@ test('auditAndPolishResponse strips robotic debug tags and buildSmartContextualF
   assert.equal(getFriendlyEmotionLabel('frustrated'), 'Needs Extra Care');
   assert.equal(getFriendlyStrategyLabel('deescalate_empathy'), 'Calm & Reassuring');
   assert.ok(getFriendlyMatcherLabel('phonetic_hinglish', 0.92).includes('Spoken / Phonetic Match'));
+  assert.ok(getFriendlyMatcherLabel('ngram_dice', 0.95).includes('Smart Phrase & Word-Part Match'));
+
+  // High-confidence chunked policy fallback (pure algorithmic response engine, no LLM)
+  const chunkFaq = buildSmartContextualFallback({
+    incomingText: 'do you cover hardware warrnty?',
+    businessMode: 'ecommerce',
+    targetLang: 'en',
+    inferredIntent: null,
+    systemPrompt:
+      'Orders ship in 48 hours from our warehouse. Hardware warranty covers 12 months for all manufacturing defects.',
+  });
+  assert.ok(chunkFaq.includes('12 months'));
 });

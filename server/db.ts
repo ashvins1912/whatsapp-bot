@@ -2008,7 +2008,7 @@ export async function findChannelWithSecretsBySlug(
 ): Promise<{ device: DeviceRecord; secrets: ChannelCredentialsConfig } | null> {
   if (pgPool) {
     const res = await scopedQuery(pgPool,
-      'SELECT * FROM whatsapp_devices WHERE gowa_device_id = $1 LIMIT 1',
+      'SELECT * FROM whatsapp_devices WHERE LOWER(gowa_device_id) = LOWER($1) LIMIT 1',
       [gowaDeviceId]
     );
     if (res.rowCount === 0) return null;
@@ -2019,7 +2019,7 @@ export async function findChannelWithSecretsBySlug(
     };
   }
   const row = sqliteDb!
-    .prepare('SELECT * FROM whatsapp_devices WHERE gowa_device_id = ? LIMIT 1')
+    .prepare('SELECT * FROM whatsapp_devices WHERE LOWER(gowa_device_id) = LOWER(?) LIMIT 1')
     .get(gowaDeviceId) as Record<string, unknown> | undefined;
   if (!row) return null;
   return {
@@ -2049,7 +2049,7 @@ export async function createDeviceRecord(
         channelType,
         encryptedChannelCfg,
         initialStatus,
-        channelType === 'WEB_WIDGET',
+        true,
       ]
     );
     return mapDevice(res.rows[0]);
@@ -2067,7 +2067,7 @@ export async function createDeviceRecord(
       channelType,
       encryptedChannelCfg,
       initialStatus,
-      channelType === 'WEB_WIDGET' ? 1 : 0,
+      1,
       now,
       now
     );
@@ -2360,8 +2360,10 @@ export async function consumeMessageQuota(
   expectedVoiceRule?: Pick<KeywordRule, 'id' | 'trigger' | 'reply'>
 ): Promise<QuotaConsumeResult> {
   const cleanIdem = idempotencyKey?.trim() ? crypto.createHash('sha256').update(JSON.stringify([gowaDeviceId, idempotencyKey.trim()])).digest('hex') : '';
-
   const legacyIdem = idempotencyKey?.trim().slice(0,128) || '';
+  const rawLookup = gowaDeviceId.trim();
+  const lookupDigits = rawLookup.includes('@lid') ? '' : (rawLookup.split('@')[0] || '').split(':')[0].replace(/[^\d]/g, '');
+  const lookupPhoneDigits = lookupDigits.length >= 7 ? lookupDigits : '';
 
   if (pgPool) {
     const client = await scopedConnect(pgPool);
@@ -2387,9 +2389,11 @@ export async function consumeMessageQuota(
            s.monthly_message_limit, s.messages_used_this_cycle, s.cycle_reset_at, s.ai_enabled
          FROM whatsapp_devices d
          JOIN subscriptions s ON s.user_id = d.user_id
-         WHERE d.gowa_device_id = $1
+         WHERE LOWER(d.gowa_device_id) = LOWER($1)
+            OR ($2 <> '' AND REGEXP_REPLACE(COALESCE(d.phone_number, ''), '[^0-9]', '', 'g') = $2)
+         ORDER BY (LOWER(d.gowa_device_id) = LOWER($1)) DESC
          LIMIT 1${expectedVoiceRule ? " FOR UPDATE OF d" : ""}`,
-        [gowaDeviceId]
+        [rawLookup, lookupPhoneDigits]
       );
 
       if (lookupRes.rowCount === 0) {
@@ -2563,7 +2567,7 @@ export async function consumeMessageQuota(
       }
     }
 
-    const t = db
+    let t = db
       .prepare(
         `SELECT
            d.id AS device_id, d.user_id, d.bot_active, d.channel_config, d.welcome_message, d.system_prompt, d.keyword_rules,
@@ -2571,10 +2575,25 @@ export async function consumeMessageQuota(
            s.monthly_message_limit, s.messages_used_this_cycle, s.cycle_reset_at, s.ai_enabled
          FROM whatsapp_devices d
          JOIN subscriptions s ON s.user_id = d.user_id
-         WHERE d.gowa_device_id = ?
+         WHERE LOWER(d.gowa_device_id) = LOWER(?)
          LIMIT 1`
       )
-      .get(gowaDeviceId) as Record<string, unknown> | undefined;
+      .get(rawLookup) as Record<string, unknown> | undefined;
+
+    if (!t && lookupPhoneDigits) {
+      const phoneCandidates = db
+        .prepare(
+          `SELECT
+             d.id AS device_id, d.user_id, d.bot_active, d.channel_config, d.welcome_message, d.system_prompt, d.keyword_rules, d.phone_number,
+             s.id AS subscription_id, s.plan_code, s.status AS subscription_status,
+             s.monthly_message_limit, s.messages_used_this_cycle, s.cycle_reset_at, s.ai_enabled
+           FROM whatsapp_devices d
+           JOIN subscriptions s ON s.user_id = d.user_id
+           WHERE d.phone_number IS NOT NULL AND d.phone_number <> ''`
+        )
+        .all() as Array<Record<string, unknown>>;
+      t = phoneCandidates.find((row) => String(row.phone_number || '').replace(/[^\d]/g, '') === lookupPhoneDigits);
+    }
 
     if (!t) {
       db.exec('ROLLBACK');
