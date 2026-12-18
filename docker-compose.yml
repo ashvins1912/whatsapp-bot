@@ -69,6 +69,9 @@ services:
       N8N_DIAGNOSTICS_ENABLED: "false"
       N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
       N8N_METRICS: "false"
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "24"
+      NODE_OPTIONS: ${N8N_NODE_OPTIONS:---max-old-space-size=384}
       INTERNAL_N8N_SECRET: ${INTERNAL_N8N_SECRET:?Set INTERNAL_N8N_SECRET in .env}
     volumes:
       - n8n_data:/home/node/.n8n

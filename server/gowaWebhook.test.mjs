@@ -136,11 +136,23 @@ test('deployment config keeps ingress, workflow route, v10.5 and shared signing 
     assert.ok(df.includes('N8N_PUBLIC_API_DISABLED=true'));
     assert.ok(df.includes('N8N_PUBLIC_API_SWAGGERUI_DISABLED=true'));
     assert.ok(df.includes('N8N_METRICS=false'));
+    assert.ok(df.includes('EXECUTIONS_DATA_PRUNE=true'));
+    assert.ok(df.includes('EXECUTIONS_DATA_MAX_AGE=24'));
+    assert.ok(df.includes('NODE_OPTIONS=--max-old-space-size=384'));
   }
+  assert.ok(start.includes('export EXECUTIONS_DATA_PRUNE=true'));
+  assert.ok(start.includes('export EXECUTIONS_DATA_MAX_AGE=24'));
+  assert.ok(start.includes('export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=384}"'));
+  assert.ok(start.includes('marker matched but RelayWAGowaInbound is missing or inactive'));
+  assert.ok(start.includes('RelayWA n8n: RelayWAGowaInbound is published and active.'));
   assert.ok(compose.includes('N8N_DISABLE_UI: "true"'));
   assert.ok(compose.includes('N8N_PUBLIC_API_DISABLED: "true"'));
+  assert.ok(compose.includes('EXECUTIONS_DATA_PRUNE: "true"'));
+  assert.ok(compose.includes('EXECUTIONS_DATA_MAX_AGE: "24"'));
   assert.ok(render.includes('key: N8N_DISABLE_UI'));
   assert.ok(render.includes('key: N8N_PUBLIC_API_DISABLED'));
+  assert.ok(render.includes('key: EXECUTIONS_DATA_PRUNE'));
+  assert.ok(render.includes('key: NODE_OPTIONS'));
   const devicesController = read('server/controllers/devices.ts');
   const guideView = read('src/components/AutomationGuideView.tsx');
   assert.ok(!devicesController.includes('/api/n8n/workflow'));
