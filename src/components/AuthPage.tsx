@@ -209,27 +209,27 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col justify-center py-8 sm:py-12 px-4 sm:px-6 lg:px-8">
-      <div className="mx-auto w-full max-w-5xl mb-6 flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200">
+    <div className="min-h-screen bg-slate-50 flex flex-col justify-start lg:justify-center py-4 sm:py-10 lg:py-12 px-4 sm:px-6 lg:px-8">
+      <div className="mx-auto w-full max-w-5xl mb-5 sm:mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-slate-200">
         <div className="flex items-center gap-2.5">
-          <div className="h-9 w-9 rounded-lg bg-emerald-600 text-white flex items-center justify-center">
-            <MessageSquare className="h-5 w-5" aria-hidden="true" />
+          <div className="h-8 w-8 sm:h-9 sm:w-9 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
+            <MessageSquare className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
           </div>
-          <span className="font-display text-xl font-bold tracking-tight text-slate-900">
+          <span className="font-display text-lg sm:text-xl font-bold tracking-tight text-slate-900">
             {t('brand_name')}
           </span>
         </div>
         <LocaleCurrencyBar variant="auth" />
       </div>
 
-      <div className="mx-auto w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
-        {/* Left narrative column */}
-        <div className="lg:col-span-6 flex flex-col justify-between py-2 lg:pe-6">
+      <div className="mx-auto w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-stretch">
+        {/* Left narrative column (below form on mobile so sign-in is immediately above the fold) */}
+        <div className="order-2 lg:order-1 lg:col-span-6 flex flex-col justify-between py-2 lg:pe-6">
           <div>
-            <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 leading-tight [text-wrap:balance]">
+            <h1 className="font-display text-2xl sm:text-4xl font-bold tracking-tight text-slate-900 leading-tight [text-wrap:balance]">
               {t('auth_hero_title')}
             </h1>
-            <p className="mt-4 text-base text-slate-600 leading-relaxed max-w-lg">
+            <p className="mt-3 sm:mt-4 text-sm sm:text-base text-slate-600 leading-relaxed max-w-lg">
               {t('auth_hero_desc')}
             </p>
 
@@ -275,9 +275,9 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
           </div>
         </div>
 
-        {/* Right auth card */}
-        <div className="lg:col-span-6 flex items-center">
-          <div className="w-full bg-white border border-slate-200 rounded-xl p-6 sm:p-8">
+        {/* Right auth card (first above the fold on mobile) */}
+        <div className="order-1 lg:order-2 lg:col-span-6 flex items-center">
+          <div className="w-full bg-white border border-slate-200 rounded-2xl sm:rounded-xl p-5 sm:p-8">
             <div
               role="tablist"
               aria-label="Authentication mode"
@@ -288,7 +288,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                 role="tab"
                 aria-selected={mode === 'login'}
                 onClick={() => switchMode('login')}
-                className={`py-2 px-4 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`min-h-[44px] sm:min-h-0 py-2 px-4 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   mode === 'login'
                     ? 'bg-white text-slate-900 border border-slate-200'
                     : 'text-slate-600 hover:text-slate-900'
@@ -301,7 +301,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                 role="tab"
                 aria-selected={mode === 'register'}
                 onClick={() => switchMode('register')}
-                className={`py-2 px-4 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`min-h-[44px] sm:min-h-0 py-2 px-4 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   mode === 'register'
                     ? 'bg-white text-slate-900 border border-slate-200'
                     : 'text-slate-600 hover:text-slate-900'
@@ -365,7 +365,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                     value={name}
                     onChange={(e) => setName(e.target.value)}
                     placeholder="Maya Lin"
-                    className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+                    className="mt-1.5 block w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                   />
                 </div>
               )}
@@ -382,7 +382,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="you@company.com"
-                  className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+                  className="mt-1.5 block w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                 />
               </div>
 
@@ -410,7 +410,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder={mode !== 'login' ? '10+ chars, upper, lower, number, symbol' : '••••••••'}
-                  className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+                  className="mt-1.5 block w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                 />
 
                 {mode !== 'login' && (
@@ -449,7 +449,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                     value={passcode}
                     onChange={(e) => setPasscode(e.target.value)}
                     placeholder="Optional admin setup code"
-                    className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+                    className="mt-1.5 block w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                   />
                 </div>
               )}
@@ -457,7 +457,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
               <button
                 type="submit"
                 disabled={submitting}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+                className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap active:scale-[0.99]"
               >
                 <span>
                   {submitting
@@ -488,7 +488,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                     <button
                       type="button"
                       onClick={() => switchMode('claim-admin')}
-                      className="text-xs font-semibold text-slate-700 hover:text-slate-900 underline underline-offset-2 whitespace-nowrap cursor-pointer"
+                      className="min-h-[36px] text-xs font-semibold text-slate-700 hover:text-slate-900 underline underline-offset-2 whitespace-nowrap cursor-pointer"
                     >
                       {t('auth_claim_admin_btn')}
                     </button>
@@ -497,7 +497,7 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
                     <button
                       type="button"
                       onClick={fillDemoCredentials}
-                      className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
+                      className="min-h-[36px] text-xs font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       {t('auth_fill_demo')}
                     </button>

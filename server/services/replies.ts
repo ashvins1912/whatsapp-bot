@@ -17,6 +17,18 @@ import {
 import { resolvePaymentQrImageDataUrl } from './paymentQr';
 import { formatAmountWithCurrency } from '../../src/lib/ownerCommands';
 import { stripLinksFromMessageText } from './replyPresentation';
+import {
+  buildConversationalSystemInstruction,
+  buildHumanConversationalReply,
+  classifyConversationalMoment,
+  isConversationalOverrideForRule,
+  isReplyTooSimilar,
+  isSocialMoment,
+  sanitizePersonaConfig,
+  type AssistantPersonaConfig,
+  type ConversationTurn,
+  type ConversationalMoment,
+} from '../../src/lib/conversationalAssistant';
 
 
 const GEMINI_API_KEY=(process.env.GEMINI_API_KEY||'').trim();
@@ -35,10 +47,14 @@ export const LANGUAGE_DIRECTIVES: Record<string, string> = {
 export interface ConversationMemoryEntry {
   lastIntent: IntentKey | null;
   lastOrderId: string | null;
+  turns: ConversationTurn[];
+  recentReplies: string[];
   updatedAt: number;
 }
 
 export const CONVERSATION_MEMORY_TTL_MS = 30 * 60 * 1000;
+const MAX_STORED_TURNS = 12;
+const MAX_RECENT_REPLIES = 8;
 export const conversationMemoryCache = new Map<string, ConversationMemoryEntry>();
 
 export function getConversationMemory(deviceSlug: string, senderKey: string): ConversationMemoryEntry | null {
@@ -52,10 +68,19 @@ export function getConversationMemory(deviceSlug: string, senderKey: string): Co
   return entry;
 }
 
+export function clearConversationMemory(deviceSlug: string, senderKey: string): void {
+  conversationMemoryCache.delete(`${deviceSlug}:${senderKey}`);
+}
+
 export function saveConversationMemory(
   deviceSlug: string,
   senderKey: string,
-  patch: { lastIntent?: IntentKey | null; lastOrderId?: string | null }
+  patch: {
+    lastIntent?: IntentKey | null;
+    lastOrderId?: string | null;
+    userTurn?: string;
+    assistantTurn?: string;
+  }
 ): void {
   const key = `${deviceSlug}:${senderKey}`;
   const existing = getConversationMemory(deviceSlug, senderKey);
@@ -63,11 +88,135 @@ export function saveConversationMemory(
     const oldestKey = conversationMemoryCache.keys().next().value;
     if (oldestKey) conversationMemoryCache.delete(oldestKey);
   }
+  const now = Date.now();
+  const turns: ConversationTurn[] = existing?.turns ? [...existing.turns] : [];
+  if (patch.userTurn?.trim()) {
+    turns.push({ role: 'user', text: patch.userTurn.trim().slice(0, 600), ts: now });
+  }
+  if (patch.assistantTurn?.trim()) {
+    turns.push({ role: 'assistant', text: patch.assistantTurn.trim().slice(0, 600), ts: now });
+  }
+  const recentReplies: string[] = existing?.recentReplies ? [...existing.recentReplies] : [];
+  if (patch.assistantTurn?.trim()) {
+    recentReplies.push(patch.assistantTurn.trim().slice(0, 400));
+  }
   conversationMemoryCache.set(key, {
-    lastIntent: patch.lastIntent ?? existing?.lastIntent ?? null,
-    lastOrderId: patch.lastOrderId ?? existing?.lastOrderId ?? null,
-    updatedAt: Date.now(),
+    lastIntent: patch.lastIntent !== undefined ? patch.lastIntent : existing?.lastIntent ?? null,
+    lastOrderId: patch.lastOrderId !== undefined ? patch.lastOrderId : existing?.lastOrderId ?? null,
+    turns: turns.slice(-MAX_STORED_TURNS),
+    recentReplies: recentReplies.slice(-MAX_RECENT_REPLIES),
+    updatedAt: now,
   });
+}
+
+function buildMultiTurnInput(
+  turns: ConversationTurn[] | undefined,
+  currentText: string
+): string | Array<{ type: 'user_input' | 'model_output'; content: Array<{ type: 'text'; text: string }> }> {
+  const history = (turns || []).slice(-10);
+  if (history.length === 0) return currentText;
+  return [
+    ...history.map((turn) => ({
+      type: (turn.role === 'user' ? 'user_input' : 'model_output') as 'user_input' | 'model_output',
+      content: [{ type: 'text' as const, text: turn.text }],
+    })),
+    {
+      type: 'user_input' as const,
+      content: [{ type: 'text' as const, text: currentText }],
+    },
+  ];
+}
+
+export async function generateConversationalAssistantReply(params: {
+  incomingText: string;
+  targetLanguage?: string;
+  persona?: Partial<AssistantPersonaConfig>;
+  turns?: ConversationTurn[];
+  recentReplies?: string[];
+  moment?: ConversationalMoment | null;
+  businessContext?: string;
+  welcomeMessage?: string;
+  senderName?: string;
+}): Promise<{
+  reply: string;
+  moment: ConversationalMoment;
+  usedGemini: boolean;
+  language: 'en' | 'hi-Latn' | 'hi' | 'es';
+}> {
+  const persona = sanitizePersonaConfig(params.persona);
+  const moment = params.moment || classifyConversationalMoment(params.incomingText) || 'open_chat';
+  const recentReplies = params.recentReplies || [];
+  const langDirective =
+    LANGUAGE_DIRECTIVES[params.targetLanguage || 'en'] || LANGUAGE_DIRECTIVES.en;
+
+  const fallbackResult = buildHumanConversationalReply({
+    text: params.incomingText,
+    moment,
+    language: params.targetLanguage,
+    persona,
+    recentReplies,
+    senderName: params.senderName,
+  });
+
+  if (GEMINI_API_KEY && GEMINI_API_KEY !== 'MY_GEMINI_API_KEY') {
+    try {
+      const ai = new GoogleGenAI({
+        apiKey: GEMINI_API_KEY,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' }, timeout: 6000 },
+      });
+
+      const systemInstruction = buildConversationalSystemInstruction({
+        persona,
+        languageDirective: langDirective,
+        moment,
+        recentReplies,
+        businessContext: params.businessContext,
+        welcomeMessage: params.welcomeMessage,
+      });
+
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      const interaction = await Promise.race([
+        ai.interactions.create({
+          model: 'gemini-4-hydrogen',
+          system_instruction: systemInstruction,
+          input: buildMultiTurnInput(params.turns, params.incomingText),
+          store: false,
+        }),
+        new Promise<never>((_resolve, reject) => {
+          timeoutHandle = setTimeout(() => reject(new Error('Gemini assistant timeout')), 6000);
+        }),
+      ]).finally(() => {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+      });
+
+      const candidate = interaction.output_text?.trim() || '';
+      if (candidate && !isReplyTooSimilar(candidate, recentReplies)) {
+        return {
+          reply: candidate,
+          moment,
+          usedGemini: true,
+          language: fallbackResult.language,
+        };
+      }
+      if (candidate && isReplyTooSimilar(candidate, recentReplies)) {
+        return {
+          reply: fallbackResult.reply,
+          moment,
+          usedGemini: false,
+          language: fallbackResult.language,
+        };
+      }
+    } catch (err) {
+      console.warn('Gemini conversational assistant fallback:', err);
+    }
+  }
+
+  return {
+    reply: fallbackResult.reply,
+    moment: fallbackResult.moment,
+    usedGemini: false,
+    language: fallbackResult.language,
+  };
 }
 
 export function executeAssistantTool(
@@ -132,10 +281,14 @@ export async function generateAiReply(params: {
   entities: ExtractedEntities;
   keywordRules?: KeywordRule[];
   welcomeMessage?: string;
+  turns?: ConversationTurn[];
+  recentReplies?: string[];
+  persona?: Partial<AssistantPersonaConfig>;
 }): Promise<string> {
   const modeMeta = BUSINESS_MODE_META[params.businessMode] || BUSINESS_MODE_META.support;
   const currencyMeta = CURRENCY_CATALOG[params.regionalCurrency];
   const langDirective = LANGUAGE_DIRECTIVES[params.affect.targetLanguage] || LANGUAGE_DIRECTIVES.en;
+  const recentReplies = params.recentReplies || [];
 
   const faqReference = (params.keywordRules || [])
     .filter((r) => r.trigger?.trim() && r.reply?.trim())
@@ -151,8 +304,15 @@ export async function generateAiReply(params: {
     params.entities.budgetMention ? `Customer Budget Mention: ${params.entities.budgetMention}.` : '',
   ].filter(Boolean);
 
+  const antiRepeatLines = recentReplies.length
+    ? [
+        'ANTI-REPETITION RULE: Do NOT repeat or closely paraphrase any of these recent replies already sent in this conversation:',
+        ...recentReplies.slice(-5).map((r, i) => `  ${i + 1}. "${r.replace(/\s+/g, ' ').slice(0, 140)}"`),
+      ]
+    : [];
+
   const richSystemInstruction = [
-    params.systemPrompt || 'You are a warm, clear, helpful business assistant.',
+    params.systemPrompt || 'You are a warm, clear, helpful business assistant who chats like a real person.',
     params.welcomeMessage?.trim() ? `Store Welcome Summary: ${params.welcomeMessage.trim()}` : '',
     faqReference ? `Verified Business Policies & FAQ Rules:\n${faqReference}` : '',
     `Business Style: ${modeMeta.label} (${modeMeta.defaultTone}). Focus: ${modeMeta.description}`,
@@ -161,9 +321,10 @@ export async function generateAiReply(params: {
       ? `Customer Request Topics: ${params.allIntents.join(', ')}. Answer every topic directly using only verified business facts.`
       : '',
     ...entityLines,
+    ...antiRepeatLines,
     `Language & Script Rule: ${langDirective}`,
     `Regional Currency Context: If mentioning prices, present figures in ${currencyMeta.code} (${currencyMeta.symbol}).`,
-    'Write 2-4 natural, accurate sentences directly addressing what the customer asked. Never invent prices, policies, or hours not provided above, and never output developer tags, bracketed labels, JSON, or system jargon.',
+    'Write 2-4 natural, accurate, non-repetitive sentences directly addressing what the customer asked. Never invent prices, policies, or hours not provided above, and never output developer tags, bracketed labels, JSON, or system jargon.',
   ]
     .filter(Boolean)
     .join('\n');
@@ -172,7 +333,7 @@ export async function generateAiReply(params: {
     try {
       const ai = new GoogleGenAI({
         apiKey: GEMINI_API_KEY,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' }, timeout: 6000 },
       });
 
       const tools = [
@@ -223,7 +384,7 @@ export async function generateAiReply(params: {
       const interaction1 = await ai.interactions.create({
         model: 'gemini-4-hydrogen',
         system_instruction: richSystemInstruction,
-        input: params.incomingText,
+        input: buildMultiTurnInput(params.turns, params.incomingText),
         tools,
         store: false,
       });
@@ -274,14 +435,28 @@ export async function generateAiReply(params: {
       }
 
       if (interaction1.output_text) {
-        return interaction1.output_text.trim();
+        const trimmed = interaction1.output_text.trim();
+        if (!isReplyTooSimilar(trimmed, recentReplies)) {
+          return trimmed;
+        }
       }
     } catch (err) {
       console.warn('Gemini AI reply fallback:', err);
     }
   }
 
-  return buildSmartContextualFallback({
+  const moment = classifyConversationalMoment(params.incomingText);
+  if (isSocialMoment(moment)) {
+    return buildHumanConversationalReply({
+      text: params.incomingText,
+      moment,
+      language: params.affect.targetLanguage,
+      persona: params.persona,
+      recentReplies,
+    }).reply;
+  }
+
+  const smartFallback = buildSmartContextualFallback({
     incomingText: params.incomingText,
     businessMode: params.businessMode,
     targetLang: params.affect.targetLanguage,
@@ -292,6 +467,18 @@ export async function generateAiReply(params: {
     welcomeMessage: params.welcomeMessage,
     keywordRules: params.keywordRules,
   });
+
+  if (isReplyTooSimilar(smartFallback, recentReplies)) {
+    return buildHumanConversationalReply({
+      text: params.incomingText,
+      moment: 'open_chat',
+      language: params.affect.targetLanguage,
+      persona: params.persona,
+      recentReplies,
+    }).reply;
+  }
+
+  return smartFallback;
 }
 
 export async function executeChannelReply(params: {
@@ -564,7 +751,35 @@ export async function executeChannelReply(params: {
     }
   }
 
-  if (!replyText && matched) {
+  const conversationalMoment = classifyConversationalMoment(params.messageText);
+  const shouldUseConversationalForSocial =
+    isSocialMoment(conversationalMoment) &&
+    (!matched || isConversationalOverrideForRule(matched, params.messageText, conversationalMoment));
+  const priorTurns = priorContext?.turns || [];
+  const priorReplies = priorContext?.recentReplies || [];
+
+  if (!replyText && shouldUseConversationalForSocial) {
+    const conversational = await generateConversationalAssistantReply({
+      incomingText: params.messageText,
+      targetLanguage: affectBase.targetLanguage,
+      turns: priorTurns,
+      recentReplies: priorReplies,
+      moment: conversationalMoment,
+      businessContext: authResult.system_prompt || undefined,
+      welcomeMessage: authResult.welcome_message || undefined,
+    });
+    replyText = conversational.reply;
+    interactiveOptions = interactiveEnabled
+      ? buildInteractiveOptions({
+          businessMode,
+          strategy: affectBase.strategy,
+          targetLang: affectBase.targetLanguage,
+          inferredIntent: intelligent.inferredIntent,
+          rules,
+        })
+      : [];
+    routeUsed = 'ai_agent';
+  } else if (!replyText && matched) {
     const adapted = composeAffectiveScenarioReply({
       incomingText: params.messageText,
       baseReply: matched.reply,
@@ -591,6 +806,8 @@ export async function executeChannelReply(params: {
       entities: mergedEntities,
       keywordRules: rules,
       welcomeMessage: authResult.welcome_message || '',
+      turns: priorTurns,
+      recentReplies: priorReplies,
     });
     interactiveOptions = interactiveEnabled
       ? buildInteractiveOptions({
@@ -631,9 +848,26 @@ export async function executeChannelReply(params: {
     interactiveOptions = adapted.interactiveOptions;
     routeUsed = 'welcome';
   } else if (!replyText && params.allowDefaultReply) {
-    // Acknowledgement only; never invent prices, order state or business hours.
-    replyText=defaultWhatsAppReply(affectBase.targetLanguage);
-    routeUsed='welcome';
+    const conversational = await generateConversationalAssistantReply({
+      incomingText: params.messageText,
+      targetLanguage: affectBase.targetLanguage,
+      turns: priorTurns,
+      recentReplies: priorReplies,
+      moment: conversationalMoment || 'open_chat',
+      businessContext: authResult.system_prompt || undefined,
+    });
+    replyText = conversational.reply || defaultWhatsAppReply(affectBase.targetLanguage);
+    routeUsed = 'ai_agent';
+  }
+
+  const finalText = stripLinksFromMessageText(replyText);
+  if (finalText) {
+    saveConversationMemory(params.gowaDeviceId, params.senderPhone, {
+      lastIntent: intelligent.inferredIntent,
+      lastOrderId: mergedEntities.orderId,
+      userTurn: params.messageText,
+      assistantTurn: finalText,
+    });
   }
 
   return {
@@ -641,7 +875,7 @@ export async function executeChannelReply(params: {
     deduplicated: Boolean(authResult.deduplicated),
     route_used: routeUsed,
     matched_trigger: matched?.trigger || null,
-    reply_text: stripLinksFromMessageText(replyText),
+    reply_text: finalText,
     affective_analysis: finalAnalysis,
     interactive_options: interactiveOptions,
     payment_qr_url: paymentQrUrl,

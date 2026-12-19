@@ -102,17 +102,17 @@ export function SecuritySessionsView({ isAdmin = false }: SecuritySessionsViewPr
   const posture = data?.posture;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4 sm:space-y-6">
       {/* Account & Data Protection Summary */}
-      <section aria-label="Account protection summary" className="bg-white border border-slate-200 rounded-xl p-6">
+      <section aria-label="Account protection summary" className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-slate-200">
-          <div className="flex items-center gap-2.5">
-            <ShieldCheck className="h-5 w-5 text-emerald-600" aria-hidden="true" />
+          <div className="flex items-start sm:items-center gap-2.5">
+            <ShieldCheck className="h-5 w-5 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
             <div>
-              <h2 className="font-display text-lg font-semibold text-slate-900">
+              <h2 className="font-display text-base sm:text-lg font-semibold text-slate-900">
                 {t('sec_title')}
               </h2>
-              <p className="text-sm text-slate-600">
+              <p className="text-xs sm:text-sm text-slate-600">
                 {t('sec_subtitle')}
               </p>
             </div>
@@ -120,7 +120,7 @@ export function SecuritySessionsView({ isAdmin = false }: SecuritySessionsViewPr
           <button
             type="button"
             onClick={loadOverview}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer self-start sm:self-auto"
+            className="min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer self-stretch sm:self-auto"
           >
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Refresh</span>
@@ -185,11 +185,11 @@ export function SecuritySessionsView({ isAdmin = false }: SecuritySessionsViewPr
 
       {/* Signed-In Devices */}
       <section aria-label="Signed-in devices" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-6 py-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div className="flex items-center gap-2.5">
-            <KeyRound className="h-5 w-5 text-slate-700" aria-hidden="true" />
+        <div className="px-4 py-4 sm:px-6 sm:py-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4">
+          <div className="flex items-start sm:items-center gap-2.5">
+            <KeyRound className="h-5 w-5 text-slate-700 shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
             <div>
-              <h2 className="font-display text-lg font-semibold text-slate-900">
+              <h2 className="font-display text-base sm:text-lg font-semibold text-slate-900">
                 {t('sec_sessions_title')}
               </h2>
               <p className="text-xs text-slate-600">
@@ -202,7 +202,7 @@ export function SecuritySessionsView({ isAdmin = false }: SecuritySessionsViewPr
             type="button"
             disabled={revoking}
             onClick={handleRevokeOthers}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            className="min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 whitespace-nowrap cursor-pointer"
           >
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{revoking ? '...' : t('sec_revoke_others')}</span>
@@ -210,17 +210,49 @@ export function SecuritySessionsView({ isAdmin = false }: SecuritySessionsViewPr
         </div>
 
         {error && (
-          <div role="alert" className="mx-6 mt-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+          <div role="alert" className="mx-4 sm:mx-6 mt-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
             {error}
           </div>
         )}
         {notice && (
-          <div role="status" className="mx-6 mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+          <div role="status" className="mx-4 sm:mx-6 mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
             {notice}
           </div>
         )}
 
-        <div className="overflow-x-auto">
+        {/* Mobile Sessions List */}
+        <ul className="md:hidden divide-y divide-slate-200 bg-white">
+          {(data?.active_sessions || []).map((sess) => (
+            <li key={sess.id} className="px-4 py-3.5 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-900 truncate">
+                  {formatFriendlyDeviceAgent(sess.user_agent)}
+                </span>
+                {sess.is_current ? (
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 shrink-0">
+                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>This Device</span>
+                  </span>
+                ) : (
+                  <span className="text-xs text-slate-500 shrink-0">Signed In</span>
+                )}
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-500 tabular-nums">
+                <span className="truncate">{sess.ip_fingerprint}</span>
+                <span className="shrink-0">
+                  {new Date(sess.last_seen_at).toLocaleString('en-US', {
+                    month: 'short',
+                    day: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </span>
+              </div>
+            </li>
+          ))}
+        </ul>
+
+        <div className="hidden md:block overflow-x-auto">
           <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
             <thead className="bg-slate-50 text-xs font-medium text-slate-500">
               <tr>
@@ -274,10 +306,10 @@ export function SecuritySessionsView({ isAdmin = false }: SecuritySessionsViewPr
 
       {/* Recent Security Activity */}
       <section aria-label="Recent security activity" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-6 py-5 border-b border-slate-200 flex items-center gap-2.5">
-          <Lock className="h-5 w-5 text-slate-700" aria-hidden="true" />
+        <div className="px-4 py-4 sm:px-6 sm:py-5 border-b border-slate-200 flex items-start sm:items-center gap-2.5">
+          <Lock className="h-5 w-5 text-slate-700 shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
           <div>
-            <h2 className="font-display text-lg font-semibold text-slate-900">
+            <h2 className="font-display text-base sm:text-lg font-semibold text-slate-900">
               {t('sec_audit_title')}
             </h2>
             <p className="text-xs text-slate-600">
@@ -286,7 +318,35 @@ export function SecuritySessionsView({ isAdmin = false }: SecuritySessionsViewPr
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        {/* Mobile Activity List */}
+        <ul className="md:hidden divide-y divide-slate-200 bg-white">
+          {(data?.audit_logs || []).length === 0 ? (
+            <li className="px-4 py-8 text-center text-xs text-slate-500">
+              Recent account activity will appear here as you sign in and manage channels.
+            </li>
+          ) : (
+            (data?.audit_logs || []).map((ev) => (
+              <li key={ev.id} className="px-4 py-3.5 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-900 truncate">
+                    {FRIENDLY_EVENT_LABELS[ev.event_type] || ev.event_type}
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
+                    {new Date(ev.created_at).toLocaleString('en-US', {
+                      month: 'short',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-600 break-words">{ev.detail}</p>
+              </li>
+            ))
+          )}
+        </ul>
+
+        <div className="hidden md:block overflow-x-auto">
           <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
             <thead className="bg-slate-50 text-xs font-medium text-slate-500">
               <tr>

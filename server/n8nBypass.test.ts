@@ -177,4 +177,12 @@ test('N8N_BYPASS_ENABLED=true routes verified GOWA webhooks directly in-process 
   assert.equal(ownerJson.handled, true);
   assert.equal(ownerJson.sent, true);
   assert.equal(sentCalls.length, 2);
+  for (const call of sentCalls) {
+    assert.equal(call.url, '/send/interactive');
+    const btns = call.body.buttons as Array<{ name: string; params: { display_text: string } }>;
+    assert.equal(btns.length, 1);
+    assert.equal(btns[0].name, 'quick_reply');
+    assert.equal(btns[0].params.display_text, 'price');
+    assert.doesNotMatch(String(call.body.body || ''), /Reply with a keyword:/);
+  }
 });

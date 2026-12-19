@@ -94,19 +94,19 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
           : 'No Matching Rule';
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4 sm:space-y-6">
       {/* Live Customer Reply Tester */}
-      <section aria-label="Live customer reply tester" className="bg-white border border-slate-200 rounded-xl p-6">
-        <div className="pb-4 border-b border-slate-200">
-          <h2 className="font-display text-lg font-semibold text-slate-900">
+      <section aria-label="Live customer reply tester" className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6">
+        <div className="pb-3.5 sm:pb-4 border-b border-slate-200">
+          <h2 className="font-display text-base sm:text-lg font-semibold text-slate-900">
             {t('auto_sim_title')}
           </h2>
-          <p className="mt-0.5 text-sm text-slate-600">
+          <p className="mt-0.5 text-xs sm:text-sm text-slate-600">
             {t('auto_sim_subtitle')}
           </p>
         </div>
 
-        <div className="mt-4 flex flex-wrap gap-2">
+        <div className="mt-3.5 -mx-4 px-4 sm:mx-0 sm:px-0 flex sm:flex-wrap gap-2 overflow-x-auto no-scrollbar pb-1">
           {[
             'bhaiya kimat kya hai?',
             'mera order #ORD-1042 kaha hai bahut late ho gaya!!',
@@ -118,14 +118,14 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
               key={presetMsg}
               type="button"
               onClick={() => setMessageText(presetMsg)}
-              className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-700 hover:border-emerald-600 hover:text-emerald-800 cursor-pointer"
+              className="min-h-[38px] sm:min-h-0 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 sm:py-1 text-xs font-medium text-slate-700 hover:border-emerald-600 hover:text-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
             >
               {presetMsg}
             </button>
           ))}
         </div>
 
-        <form onSubmit={handleTestWebhook} noValidate className="mt-4 grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+        <form onSubmit={handleTestWebhook} noValidate className="mt-3.5 grid grid-cols-1 md:grid-cols-12 gap-3.5 sm:gap-4 items-start">
           <div className="md:col-span-3">
             <label htmlFor="sim-device" className="block text-xs font-medium text-slate-700">
               {t('auto_target_channel')}
@@ -134,7 +134,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
               id="sim-device"
               value={selectedDeviceId}
               onChange={(e) => setSelectedDeviceId(e.target.value)}
-              className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+              className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
             >
               {devices.length === 0 ? (
                 <option value="">No channels added yet</option>
@@ -175,7 +175,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
               value={messageText}
               onChange={(e) => setMessageText(e.target.value)}
               placeholder={t('config_dry_run_placeholder')}
-              className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+              className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
             />
           </div>
 
@@ -183,7 +183,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
             <button
               type="submit"
               disabled={running || devices.length === 0}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              className="w-full min-h-[48px] sm:min-h-0 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 sm:py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer active:scale-[0.99]"
             >
               <Play className="h-4 w-4" aria-hidden="true" />
               <span>{running ? '...' : t('auto_simulate_btn')}</span>
@@ -282,7 +282,7 @@ export function AutomationGuideView({ devices, onRefreshDashboard }: AutomationG
           type="button"
           aria-expanded={showDeveloperTools}
           onClick={() => setShowDeveloperTools((prev) => !prev)}
-          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-50 transition-colors cursor-pointer"
+          className="w-full min-h-[56px] px-4 sm:px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-50 transition-colors cursor-pointer"
         >
           <div className="flex items-center gap-2.5">
             <Terminal className="h-4 w-4 text-slate-600" aria-hidden="true" />

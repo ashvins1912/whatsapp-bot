@@ -122,16 +122,17 @@ export function SubscriptionPlansModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="plans-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-[2px] p-0 sm:p-4 overflow-y-auto"
     >
-      <div className="w-full max-w-4xl bg-white border border-slate-200 rounded-xl p-6 sm:p-8 my-auto">
+      <div className="w-full max-w-4xl bg-white border border-slate-200 rounded-t-3xl sm:rounded-xl p-5 sm:p-8 pt-2.5 sm:pt-8 safe-bottom max-h-[92dvh] overflow-y-auto sm:my-auto">
+        <div className="sm:hidden w-10 h-1 bg-slate-300 rounded-full mx-auto mb-3" aria-hidden="true" />
         <div className="flex items-start justify-between gap-4">
-          <div className="space-y-3">
+          <div className="space-y-3 min-w-0">
             <div>
-              <h2 id="plans-modal-title" className="font-display text-xl sm:text-2xl font-bold text-slate-900">
+              <h2 id="plans-modal-title" className="font-display text-lg sm:text-2xl font-bold text-slate-900">
                 {t('plans_title')}
               </h2>
-              <p className="mt-1 text-sm text-slate-600">
+              <p className="mt-1 text-xs sm:text-sm text-slate-600">
                 {t('plans_subtitle', {
                   currency,
                   country: countryCode,
@@ -145,7 +146,7 @@ export function SubscriptionPlansModal({
             type="button"
             onClick={onClose}
             aria-label="Close subscription plans"
-            className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer shrink-0"
+            className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer shrink-0"
           >
             <X className="h-5 w-5" aria-hidden="true" />
           </button>
@@ -225,21 +226,21 @@ export function SubscriptionPlansModal({
                 value={userNote}
                 onChange={(e) => setUserNote(e.target.value)}
                 placeholder="e.g. Answering customer order questions across WhatsApp and Instagram"
-                className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none"
+                className="mt-1.5 block w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none"
               />
             </div>
                 <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setRequestTarget(null)}
-                className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                className="min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3.5 py-2 sm:py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
                 {t('channels_cancel')}
               </button>
               <button
                 type="submit"
                 disabled={submittingRequest}
-                className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 cursor-pointer"
+                className="min-h-[44px] sm:min-h-0 rounded-lg bg-emerald-600 px-4 py-2 sm:py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 cursor-pointer"
               >
                 {submittingRequest ? '...' : t('plans_submit_request')}
               </button>
@@ -315,7 +316,7 @@ export function SubscriptionPlansModal({
                       type="button"
                       disabled={isCurrent || loadingPlan !== null || blockedDowngrade}
                       onClick={handleSwitchFree}
-                      className={`w-full rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed ${
+                      className={`w-full min-h-[44px] rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed ${
                         isCurrent
                           ? 'bg-slate-100 text-slate-500 border border-slate-200'
                           : 'bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60'
@@ -338,7 +339,7 @@ export function SubscriptionPlansModal({
                         setSuccessMsg(null);
                         setRequestTarget(code);
                       }}
-                      className={`w-full rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed ${
+                      className={`w-full min-h-[44px] rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed ${
                         isCurrent
                           ? 'bg-slate-100 text-slate-500 border border-slate-200'
                           : isPendingForThisPlan

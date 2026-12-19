@@ -260,10 +260,10 @@ export function DbSslManagerCard() {
       className="bg-white border border-slate-200 rounded-xl overflow-hidden"
     >
       {/* Header */}
-      <div className="px-6 py-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <Database className="h-5 w-5 text-emerald-600 shrink-0" aria-hidden="true" />
-          <div>
+      <div className="px-4 sm:px-6 py-4 sm:py-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+          <Database className="h-5 w-5 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
+          <div className="min-w-0">
             <h2 className="font-display text-lg font-semibold text-slate-900">
               Database SSL &amp; Certificates (.crt)
             </h2>
@@ -273,12 +273,12 @@ export function DbSslManagerCard() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="flex items-center gap-2 self-stretch sm:self-auto">
           <button
             type="button"
             disabled={busyAction !== null || loading}
             onClick={handleRescanFolder}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 min-h-[44px] sm:min-h-0 py-2 sm:py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${busyAction === 'reload' ? 'animate-spin' : ''}`}
@@ -289,7 +289,7 @@ export function DbSslManagerCard() {
         </div>
       </div>
 
-      <div className="p-6 space-y-6">
+      <div className="p-4 sm:p-6 space-y-5 sm:space-y-6">
         {error && (
           <div
             role="alert"
@@ -355,7 +355,7 @@ export function DbSslManagerCard() {
                       id="db-ssl-security-level"
                       value={selectedLevel}
                       onChange={(e) => setSelectedLevel(e.target.value as DbSslSecurityLevel)}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-xs font-medium text-slate-900 focus:border-emerald-600 focus:outline-none"
                     >
                       {SECURITY_LEVEL_OPTIONS.map((opt) => (
                         <option key={opt.value} value={opt.value}>
@@ -369,7 +369,7 @@ export function DbSslManagerCard() {
                     type="button"
                     disabled={busyAction !== null || (!levelChanged && config.engine === 'sqlite')}
                     onClick={handleApplySecurityLevel}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-4 min-h-[44px] sm:min-h-0 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     <span>{busyAction === 'policy' ? 'Applying...' : 'Apply Security Level'}</span>
                   </button>
@@ -407,7 +407,7 @@ export function DbSslManagerCard() {
                       type="button"
                       disabled={busyAction !== null}
                       onClick={() => fileInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-600 px-3.5 min-h-[44px] sm:min-h-0 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                     >
                       <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>{busyAction === 'upload' ? 'Validating...' : 'Choose .crt / .pem File'}</span>
@@ -416,7 +416,7 @@ export function DbSslManagerCard() {
                     <button
                       type="button"
                       onClick={() => setPasteOpen((prev) => !prev)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 sm:px-3 min-h-[44px] sm:min-h-0 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
                     >
                       <FileKey2 className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>{pasteOpen ? 'Hide PEM Input' : 'Paste PEM Text'}</span>
@@ -465,7 +465,7 @@ export function DbSslManagerCard() {
                         value={pasteFilename}
                         onChange={(e) => setPasteFilename(e.target.value)}
                         placeholder="rds-global-bundle.crt"
-                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-900 focus:border-emerald-600 focus:outline-none"
+                        className="w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-xs font-mono text-slate-900 focus:border-emerald-600 focus:outline-none"
                       />
                     </div>
                     <div className="sm:col-span-2">
@@ -478,22 +478,22 @@ export function DbSslManagerCard() {
                         value={pastePem}
                         onChange={(e) => setPastePem(e.target.value)}
                         placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-900 focus:border-emerald-600 focus:outline-none"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-xs font-mono text-slate-900 focus:border-emerald-600 focus:outline-none"
                       />
                     </div>
                   </div>
-                  <div className="flex items-center justify-end gap-2">
+                  <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2">
                     <button
                       type="button"
                       onClick={() => setPasteOpen(false)}
-                      className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      className="rounded-lg border border-slate-300 bg-white px-3.5 sm:px-3 min-h-[44px] sm:min-h-0 py-2 sm:py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
                       disabled={busyAction !== null}
-                      className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                      className="rounded-lg bg-emerald-600 px-3.5 min-h-[44px] sm:min-h-0 py-2 sm:py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                     >
                       {busyAction === 'paste' ? 'Validating & Saving...' : 'Validate & Save Certificate'}
                     </button>
@@ -569,7 +569,7 @@ export function DbSslManagerCard() {
                               disabled={busyAction !== null}
                               onClick={() => handleDeleteCert(entry.filename)}
                               aria-label={`Remove certificate ${entry.filename}`}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 whitespace-nowrap self-start sm:self-center cursor-pointer"
+                              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3.5 sm:px-3 min-h-[44px] sm:min-h-0 py-2 sm:py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50 whitespace-nowrap self-start sm:self-center cursor-pointer"
                             >
                               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>Remove</span>

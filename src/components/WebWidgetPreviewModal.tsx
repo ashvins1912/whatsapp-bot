@@ -112,17 +112,18 @@ export function WebWidgetPreviewModal({ device, onClose, onRefresh }: WebWidgetP
       role="dialog"
       aria-modal="true"
       aria-labelledby="web-widget-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-[2px] p-0 sm:p-4"
     >
-      <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col max-h-[90vh]">
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5">
-            <MessageSquare className="h-5 w-5 text-emerald-600" aria-hidden="true" />
-            <div>
-              <h3 id="web-widget-modal-title" className="font-display text-lg font-bold text-slate-900">
+      <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-t-3xl sm:rounded-xl overflow-hidden flex flex-col max-h-[92dvh] safe-bottom">
+        <div className="sm:hidden w-10 h-1 bg-slate-300 rounded-full mx-auto mt-2.5" aria-hidden="true" />
+        <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <MessageSquare className="h-5 w-5 text-emerald-600 shrink-0" aria-hidden="true" />
+            <div className="min-w-0">
+              <h3 id="web-widget-modal-title" className="font-display text-base sm:text-lg font-bold text-slate-900 truncate">
                 Website Chat Preview &amp; Add-to-Site Code
               </h3>
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-slate-500 truncate">
                 {BUSINESS_MODE_META[device.channel_summary.business_mode || 'support']?.label} ·{' '}
                 {device.channel_summary.response_language === 'auto'
                   ? 'Automatic Language'
@@ -134,13 +135,13 @@ export function WebWidgetPreviewModal({ device, onClose, onRefresh }: WebWidgetP
             type="button"
             onClick={onClose}
             aria-label="Close web chat widget tester"
-            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+            className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer shrink-0"
           >
             <X className="h-5 w-5" aria-hidden="true" />
           </button>
         </div>
 
-        <div className="p-6 overflow-y-auto space-y-5">
+        <div className="p-4 sm:p-6 overflow-y-auto space-y-4 sm:space-y-5">
           {/* Embed Tag */}
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2">
             <div className="flex items-center justify-between gap-3">
@@ -260,13 +261,13 @@ export function WebWidgetPreviewModal({ device, onClose, onRefresh }: WebWidgetP
                 type="text"
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
-                placeholder="Type English, Hindi, Hinglish, or click a quick button..."
-                className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                placeholder="Type English, Hindi, Hinglish, or tap a button..."
+                className="flex-1 min-w-0 min-h-[44px] rounded-lg border border-slate-300 px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
               />
               <button
                 type="submit"
                 disabled={sending || !draft.trim()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                className="min-h-[44px] inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer shrink-0"
               >
                 <Send className="h-4 w-4" aria-hidden="true" />
                 <span>{sending ? '...' : 'Send'}</span>

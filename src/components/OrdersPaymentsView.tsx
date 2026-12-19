@@ -721,9 +721,9 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
   return (
     <div className="space-y-6">
       {/* Friendly Overview Header + Quick Stats */}
-      <section className="bg-white border border-slate-200 rounded-xl p-6">
+      <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6">
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-          <div>
+          <div className="min-w-0">
             <h2 className="font-display text-lg font-semibold text-slate-900">
               Order Follow-Ups &amp; Customer Payments
             </h2>
@@ -731,37 +731,37 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
               Let your bot automatically check on delivered packages, ask for product reviews, send reorder reminders, and collect payments with your QR code, UPI, payment link, or bank details.
             </p>
           </div>
-          <div className="grid grid-cols-3 gap-3 shrink-0">
-            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-center">
+          <div className="grid grid-cols-3 gap-2 sm:gap-3 shrink-0">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-2 sm:px-3.5 py-2 text-center">
               <div className="text-lg font-bold text-slate-900 tabular-nums">{enabledRulesCount}</div>
-              <div className="text-[11px] text-slate-500">Auto Flows On</div>
+              <div className="text-[11px] text-slate-500 whitespace-nowrap">Auto Flows</div>
             </div>
-            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-center">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-2 sm:px-3.5 py-2 text-center">
               <div className="text-lg font-bold text-emerald-700 tabular-nums">{activePaymentModes.length}</div>
-              <div className="text-[11px] text-slate-500">Payment Modes</div>
+              <div className="text-[11px] text-slate-500 whitespace-nowrap">Pay Modes</div>
             </div>
-            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-center">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-2 sm:px-3.5 py-2 text-center">
               <div className="text-lg font-bold text-slate-900 tabular-nums">{paidOrCompletedCount}</div>
-              <div className="text-[11px] text-slate-500">Paid / Done</div>
+              <div className="text-[11px] text-slate-500 whitespace-nowrap">Paid / Done</div>
             </div>
           </div>
         </div>
 
         {/* Clean Inner Navigation */}
-        <div className="mt-5 flex flex-wrap gap-2 border-t border-slate-200 pt-4" role="tablist" aria-label="Orders and Payments sections">
+        <div className="mt-4 sm:mt-5 grid grid-cols-3 sm:flex sm:flex-wrap gap-1.5 sm:gap-2 border-t border-slate-200 pt-3.5 sm:pt-4" role="tablist" aria-label="Orders and Payments sections">
           <button
             type="button"
             role="tab"
             aria-selected={innerTab === 'requests'}
             onClick={() => setInnerTab('requests')}
-            className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-sm font-semibold whitespace-nowrap cursor-pointer ${
+            className={`inline-flex items-center justify-center sm:justify-start gap-1.5 sm:gap-2 rounded-lg border px-2 sm:px-4 min-h-[44px] sm:min-h-0 py-2 text-xs sm:text-sm font-semibold whitespace-nowrap cursor-pointer ${
               innerTab === 'requests'
                 ? 'border-slate-900 bg-slate-900 text-white'
                 : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
             }`}
           >
-            <ShoppingBag className="h-4 w-4" aria-hidden="true" />
-            <span>Customer Requests ({tasks.length})</span>
+            <ShoppingBag className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0 hidden min-[400px]:inline sm:inline" aria-hidden="true" />
+            <span>Requests ({tasks.length})</span>
           </button>
 
           <button
@@ -769,14 +769,15 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
             role="tab"
             aria-selected={innerTab === 'payment_modes'}
             onClick={() => setInnerTab('payment_modes')}
-            className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-sm font-semibold whitespace-nowrap cursor-pointer ${
+            className={`inline-flex items-center justify-center sm:justify-start gap-1.5 sm:gap-2 rounded-lg border px-2 sm:px-4 min-h-[44px] sm:min-h-0 py-2 text-xs sm:text-sm font-semibold whitespace-nowrap cursor-pointer ${
               innerTab === 'payment_modes'
                 ? 'border-slate-900 bg-slate-900 text-white'
                 : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
             }`}
           >
-            <QrCode className="h-4 w-4" aria-hidden="true" />
-            <span>Payment Modes ({activePaymentModes.length})</span>
+            <QrCode className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0 hidden min-[400px]:inline sm:inline" aria-hidden="true" />
+            <span className="sm:hidden">Pay ({activePaymentModes.length})</span>
+            <span className="hidden sm:inline">Payment Modes ({activePaymentModes.length})</span>
           </button>
 
           <button
@@ -784,14 +785,15 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
             role="tab"
             aria-selected={innerTab === 'automation_rules'}
             onClick={() => setInnerTab('automation_rules')}
-            className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-sm font-semibold whitespace-nowrap cursor-pointer ${
+            className={`inline-flex items-center justify-center sm:justify-start gap-1.5 sm:gap-2 rounded-lg border px-2 sm:px-4 min-h-[44px] sm:min-h-0 py-2 text-xs sm:text-sm font-semibold whitespace-nowrap cursor-pointer ${
               innerTab === 'automation_rules'
                 ? 'border-slate-900 bg-slate-900 text-white'
                 : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
             }`}
           >
-            <Sparkles className="h-4 w-4" aria-hidden="true" />
-            <span>Auto Flows ({enabledRulesCount}/5)</span>
+            <Sparkles className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0 hidden min-[400px]:inline sm:inline" aria-hidden="true" />
+            <span className="sm:hidden">Flows ({enabledRulesCount}/5)</span>
+            <span className="hidden sm:inline">Auto Flows ({enabledRulesCount}/5)</span>
           </button>
         </div>
       </section>
@@ -814,9 +816,9 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
         <div className="space-y-6">
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
             {/* Assign New Follow-Up or Payment Request */}
-            <section className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div>
+            <section className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-start sm:justify-between gap-3">
+                <div className="min-w-0">
                   <h3 className="font-display text-base font-semibold text-slate-900">
                     Send Order Check-In or Payment Request
                   </h3>
@@ -826,7 +828,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                 </div>
 
                 <div
-                  className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+                  className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto rounded-lg border border-slate-200 bg-slate-50 p-0.5"
                   role="tablist"
                   aria-label="Composer mode"
                 >
@@ -835,7 +837,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     role="tab"
                     aria-selected={composerMode === 'single'}
                     onClick={() => setComposerMode('single')}
-                    className={`rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap cursor-pointer ${
+                    className={`rounded-md px-2.5 min-h-[40px] sm:min-h-0 py-1.5 sm:py-1 text-xs font-semibold whitespace-nowrap cursor-pointer ${
                       composerMode === 'single'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -848,7 +850,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     role="tab"
                     aria-selected={composerMode === 'self_chain'}
                     onClick={() => setComposerMode('self_chain')}
-                    className={`rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap cursor-pointer ${
+                    className={`rounded-md px-2.5 min-h-[40px] sm:min-h-0 py-1.5 sm:py-1 text-xs font-semibold whitespace-nowrap cursor-pointer ${
                       composerMode === 'self_chain'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -870,7 +872,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                         id="self-chain-channel"
                         value={formDeviceId}
                         onChange={(e) => setFormDeviceId(e.target.value)}
-                        className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                        className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                       >
                         {devices.length === 0 ? (
                           <option value="">No channel connected</option>
@@ -891,7 +893,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                         id="self-chain-dial"
                         value={activeLocalDialCode}
                         onChange={(e) => setSelfDialOverride(e.target.value)}
-                        className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                        className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                       >
                         {DIAL_COUNTRY_OPTIONS.filter(
                           (c, idx, arr) => arr.findIndex((x) => x.dialCode === c.dialCode) === idx
@@ -928,7 +930,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                             key={ex.label}
                             type="button"
                             onClick={() => setSelfChainText(ex.text)}
-                            className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap cursor-pointer"
+                            className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 sm:px-2 sm:py-0.5 text-xs sm:text-[11px] font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap cursor-pointer"
                           >
                             {ex.label}
                           </button>
@@ -941,7 +943,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                       value={selfChainText}
                       onChange={(e) => setSelfChainText(e.target.value)}
                       placeholder={'9674222014 payment due amount of 100\n+91 96742 22014 due 250'}
-                      className="block w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="block w-full rounded-lg border border-slate-300 px-3 py-2.5 font-mono text-base sm:text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                     <p className="mt-1 text-[11px] text-slate-500">
                       Separate multiple customers by new line, <code className="font-mono">;</code>, or{' '}
@@ -954,7 +956,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     <span className="block text-xs font-medium text-slate-700 mb-1.5">
                       Confirmation Before Sending to Customer
                     </span>
-                    <div className="grid grid-cols-3 gap-1.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 sm:gap-1.5">
                       {(
                         [
                           {
@@ -978,15 +980,15 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                           key={opt.mode}
                           type="button"
                           onClick={() => void handleChangeConfirmMode(opt.mode)}
-                          className={`rounded-lg border px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                          className={`rounded-lg border px-3 sm:px-2 min-h-[44px] sm:min-h-0 py-2 sm:py-1.5 text-left transition-colors cursor-pointer ${
                             confirmMode === opt.mode
                               ? 'border-slate-900 bg-slate-900 text-white'
                               : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
                           }`}
                         >
-                          <div className="text-[11px] font-semibold whitespace-nowrap">{opt.label}</div>
+                          <div className="text-xs sm:text-[11px] font-semibold">{opt.label}</div>
                           <div
-                            className={`text-[10px] ${
+                            className={`text-[11px] sm:text-[10px] ${
                               confirmMode === opt.mode ? 'text-slate-300' : 'text-slate-500'
                             }`}
                           >
@@ -1087,7 +1089,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     </div>
                   )}
 
-                  <div className="flex flex-wrap gap-2 pt-1">
+                  <div className="flex flex-col sm:flex-row flex-wrap gap-2 pt-1">
                     <button
                       type="button"
                       disabled={
@@ -1096,7 +1098,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                         parsedSelfChain.kind !== 'chain'
                       }
                       onClick={() => void handleRunSelfChain()}
-                      className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                      className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 min-h-[44px] py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                     >
                       <Send className="h-4 w-4" aria-hidden="true" />
                       <span>
@@ -1113,7 +1115,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                         type="button"
                         disabled={runningSelfChain || devices.length === 0}
                         onClick={() => void handleRunSelfChain('never')}
-                        className="inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                        className="inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white px-3.5 min-h-[44px] py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                       >
                         Send Without Confirm
                       </button>
@@ -1131,7 +1133,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                       id="req-trigger"
                       value={formTrigger}
                       onChange={(e) => setFormTrigger(e.target.value as FollowupTriggerType)}
-                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     >
                       {FOLLOWUP_TRIGGER_ORDER.map((key) => (
                         <option key={key} value={key}>
@@ -1149,7 +1151,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                       id="req-channel"
                       value={formDeviceId}
                       onChange={(e) => setFormDeviceId(e.target.value)}
-                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     >
                       {devices.length === 0 ? (
                         <option value="">No channel connected</option>
@@ -1188,7 +1190,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                       value={formCustomerName}
                       onChange={(e) => setFormCustomerName(e.target.value)}
                       placeholder="Priya Sharma"
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
                   <div>
@@ -1201,7 +1203,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                       value={formProduct}
                       onChange={(e) => setFormProduct(e.target.value)}
                       placeholder="Gift Hamper"
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
                   <div>
@@ -1218,7 +1220,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                         effectiveCurrency,
                         language
                       )}
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 px-3 py-2 font-mono text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
                 </div>
@@ -1229,7 +1231,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     type="button"
                     aria-expanded={showRequestExtras}
                     onClick={() => setShowRequestExtras((prev) => !prev)}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 flex items-center justify-between gap-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-100/70 cursor-pointer"
+                    className="w-full px-3.5 min-h-[44px] py-2.5 bg-slate-50 flex items-center justify-between gap-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-100/70 cursor-pointer"
                   >
                     <span>
                       Customize Order #, Payment Modes or QR (Optional)
@@ -1257,7 +1259,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                             value={formOrderId}
                             onChange={(e) => setFormOrderId(e.target.value)}
                             placeholder="ORD-1055"
-                            className="mt-1 block w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                            className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 px-2.5 py-2 sm:py-1.5 font-mono text-base sm:text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
                           />
                         </div>
                         <div>
@@ -1270,7 +1272,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                             value={formCustomLink}
                             onChange={(e) => setFormCustomLink(e.target.value)}
                             placeholder="https://pay.yourstore.com/inv-1055"
-                            className="mt-1 block w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                            className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 px-2.5 py-2 sm:py-1.5 text-base sm:text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
                           />
                         </div>
                       </div>
@@ -1285,7 +1287,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                           value={formCustomNote}
                           onChange={(e) => setFormCustomNote(e.target.value)}
                           placeholder="Reply with payment screenshot"
-                          className="mt-1 block w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                          className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 px-2.5 py-2 sm:py-1.5 text-base sm:text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
                         />
                       </div>
 
@@ -1361,22 +1363,22 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                   )}
                 </div>
 
-                <label className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 cursor-pointer">
+                <label className="flex items-start sm:items-center gap-2.5 rounded-lg border border-slate-200 bg-slate-50 px-3 min-h-[44px] py-2.5 text-xs text-slate-700 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={confirmInSelfFirst}
                     onChange={(e) => setConfirmInSelfFirst(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
+                    className="mt-0.5 sm:mt-0 h-4 w-4 shrink-0 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
                   />
                   <span>Drop message body to my self number first to confirm (Confirm / Send or Reject)</span>
                 </label>
 
-                <div className="flex flex-wrap gap-2 pt-1">
+                <div className="flex flex-col sm:flex-row flex-wrap gap-2 pt-1">
                   <button
                     type="button"
                     disabled={creatingTask || devices.length === 0}
                     onClick={() => void handleCreateFollowup(true)}
-                    className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 min-h-[44px] py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     <Send className="h-4 w-4" aria-hidden="true" />
                     <span>
@@ -1391,7 +1393,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     type="button"
                     disabled={creatingTask || devices.length === 0}
                     onClick={() => void handleCreateFollowup(false)}
-                    className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 min-h-[44px] py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     <span>Save for Later</span>
                   </button>
@@ -1401,7 +1403,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
             </section>
 
             {/* Customer Follow-Up Queue */}
-            <section className="xl:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <section className="xl:col-span-7 bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
               <div className="flex items-center justify-between gap-3">
                 <div>
                   <h3 className="font-display text-base font-semibold text-slate-900">
@@ -1487,10 +1489,10 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     return (
                       <div
                         key={task.id}
-                        className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3"
+                        className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 sm:p-4 space-y-3"
                       >
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div>
+                        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-start sm:justify-between gap-3">
+                          <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="text-sm font-semibold text-slate-900">
                                 {task.customer_name || 'Customer'}
@@ -1510,7 +1512,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                                 </span>
                               )}
                             </div>
-                            <div className="mt-1 text-xs text-slate-600">
+                            <div className="mt-1 text-xs text-slate-600 break-words">
                               <strong className="text-slate-800">{meta.title}</strong> · {task.product_name}
                               {task.amount_display ? ` · ${task.amount_display}` : ''} ·{' '}
                               <span className="font-mono">{task.customer_contact}</span> ·{' '}
@@ -1520,11 +1522,11 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                             </div>
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-2 sm:gap-1.5">
                             <button
                               type="button"
                               onClick={() => setPreviewTask(task)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                              className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-3 sm:px-2.5 min-h-[44px] sm:min-h-0 py-2 sm:py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
                             >
                               <Eye className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>Preview</span>
@@ -1534,7 +1536,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                               type="button"
                               disabled={busyTaskId === task.id}
                               onClick={() => void handleSendTaskNow(task.id)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                              className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-600 px-3 sm:px-2.5 min-h-[44px] sm:min-h-0 py-2 sm:py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                             >
                               <Send className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>
@@ -1551,7 +1553,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                                 type="button"
                                 disabled={busyTaskId === task.id}
                                 onClick={() => void handleMarkStatus(task.id, 'CANCELLED')}
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                                className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-3 sm:px-2.5 min-h-[44px] sm:min-h-0 py-2 sm:py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                               >
                                 <span>Reject</span>
                               </button>
@@ -1568,7 +1570,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                                       task.trigger_type === 'PAYMENT_REQUEST' ? 'PAID' : 'COMPLETED'
                                     )
                                   }
-                                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-emerald-300 bg-white px-3 sm:px-2.5 min-h-[44px] sm:min-h-0 py-2 sm:py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                                 >
                                   <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                                   <span>
@@ -1583,9 +1585,9 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                               disabled={busyTaskId === task.id}
                               onClick={() => void handleDeleteTask(task.id)}
                               aria-label={`Remove order ${task.order_id}`}
-                              className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-red-50 hover:text-red-700 cursor-pointer"
+                              className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 p-1.5 text-slate-500 hover:bg-red-50 hover:text-red-700 cursor-pointer"
                             >
-                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              <Trash2 className="h-4 w-4 sm:h-3.5 sm:w-3.5" aria-hidden="true" />
                             </button>
                           </div>
                         </div>
@@ -1609,11 +1611,11 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
               type="button"
               aria-expanded={showStoreConnect}
               onClick={() => setShowStoreConnect((p) => !p)}
-              className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-50 cursor-pointer"
+              className="w-full px-4 sm:px-6 min-h-[56px] py-4 flex items-center justify-between gap-3 sm:gap-4 text-left hover:bg-slate-50 cursor-pointer"
             >
-              <div className="flex items-center gap-2.5">
-                <Link2 className="h-4 w-4 text-slate-600" aria-hidden="true" />
-                <div>
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Link2 className="h-4 w-4 text-slate-600 shrink-0" aria-hidden="true" />
+                <div className="min-w-0">
                   <div className="text-sm font-semibold text-slate-900">
                     Connect Your Online Store Automatically (Shopify, WooCommerce, or Custom Store)
                   </div>
@@ -1630,35 +1632,37 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
             </button>
 
             {showStoreConnect && (
-              <div className="px-6 pb-6 pt-3 border-t border-slate-200 space-y-4">
+              <div className="px-4 sm:px-6 pb-5 sm:pb-6 pt-3 border-t border-slate-200 space-y-4">
                 <p className="text-xs text-slate-600">
                   Paste this link inside your Shopify, WooCommerce, or store checkout notification settings for delivered orders, payment reminders, or review triggers:
                 </p>
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2">
                   <code className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-800 break-all">
                     {storeWebhookUrl}
                   </code>
-                  <button
-                    type="button"
-                    onClick={handleCopyStoreUrl}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                  >
-                    {copiedWebhook ? (
-                      <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                    )}
-                    <span>{copiedWebhook ? 'Copied Link' : 'Copy Store Link'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={testingStoreEvent || devices.length === 0}
-                    onClick={handleSimulateStoreOrder}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
-                  >
-                    <PackageCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>{testingStoreEvent ? 'Testing...' : 'Test Sample Store Delivery'}</span>
-                  </button>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <button
+                      type="button"
+                      onClick={handleCopyStoreUrl}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 min-h-[44px] sm:min-h-0 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                    >
+                      {copiedWebhook ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>{copiedWebhook ? 'Copied Link' : 'Copy Store Link'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={testingStoreEvent || devices.length === 0}
+                      onClick={handleSimulateStoreOrder}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3.5 min-h-[44px] sm:min-h-0 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    >
+                      <PackageCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{testingStoreEvent ? 'Testing...' : 'Test Sample Store Delivery'}</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -1668,9 +1672,9 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
 
       {/* TAB 2: CUSTOMER PAYMENT MODES */}
       {innerTab === 'payment_modes' && (
-        <form onSubmit={handleSavePaymentProfile} className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        <form onSubmit={handleSavePaymentProfile} className="grid grid-cols-1 xl:grid-cols-12 gap-4 sm:gap-6 items-start">
           <div className="xl:col-span-8 space-y-4">
-            <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-slate-200">
                 <div>
                   <h3 className="font-display text-base font-semibold text-slate-900">
@@ -1683,7 +1687,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                 <button
                   type="submit"
                   disabled={savingPayment}
-                  className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 shrink-0 cursor-pointer"
+                  className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 min-h-[44px] sm:min-h-0 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 shrink-0 cursor-pointer"
                 >
                   <CreditCard className="h-4 w-4" aria-hidden="true" />
                   <span>{savingPayment ? 'Saving...' : 'Save Payment Modes'}</span>
@@ -1702,7 +1706,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     onChange={(e) =>
                       setPaymentProfile((p) => ({ ...p, business_display_name: e.target.value }))
                     }
-                    className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                    className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                   />
                 </div>
                 <div>
@@ -1715,7 +1719,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     onChange={(e) =>
                       setPaymentProfile((p) => ({ ...p, default_currency: e.target.value }))
                     }
-                    className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                    className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                   >
                     {Object.values(CURRENCY_CATALOG).map((c) => (
                       <option key={c.code} value={c.code}>
@@ -1725,7 +1729,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                   </select>
                 </div>
                 <div className="flex items-end">
-                  <label className="w-full flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-medium text-slate-800 cursor-pointer">
+                  <label className="w-full flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 min-h-[44px] sm:min-h-0 py-2 text-xs font-medium text-slate-800 cursor-pointer">
                     <span>Let customers pick mode in chat</span>
                     <input
                       type="checkbox"
@@ -1753,7 +1757,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                         owner_confirm_mode: e.target.value as OwnerConfirmMode,
                       }))
                     }
-                    className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                    className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                   >
                     <option value="smart">Smart (ask YES/CANCEL for payments, chains &amp; bare numbers)</option>
                     <option value="always">Always ask confirmation in self-chat before sending</option>
@@ -1761,7 +1765,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                   </select>
                 </div>
                 <div className="flex items-end">
-                  <label className="w-full flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs font-medium text-slate-800 cursor-pointer">
+                  <label className="w-full flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 min-h-[44px] sm:min-h-0 py-2.5 text-xs font-medium text-slate-800 cursor-pointer">
                     <span>Send delivery confirmation receipt to self-chat</span>
                     <input
                       type="checkbox"
@@ -1809,7 +1813,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                   </div>
                   <div className="flex-1 space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer">
+                      <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 min-h-[44px] sm:min-h-0 py-2 sm:py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer">
                         <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>{paymentProfile.qr_image_data_url ? 'Replace QR Image' : 'Upload QR Image (PNG / JPG)'}</span>
                         <input
@@ -1825,7 +1829,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                           onClick={() =>
                             setPaymentProfile((p) => ({ ...p, qr_enabled: false, qr_image_data_url: '' }))
                           }
-                          className="text-xs font-medium text-red-700 hover:underline cursor-pointer"
+                          className="min-h-[44px] sm:min-h-0 px-2 text-xs font-medium text-red-700 hover:underline cursor-pointer"
                         >
                           Remove Image
                         </button>
@@ -1837,7 +1841,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                       onChange={(e) => setPaymentProfile((p) => ({ ...p, qr_caption: e.target.value }))}
                       placeholder="Short scan instruction for customers"
                       aria-label="QR code scan instruction"
-                      className="block w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 px-3 py-2 sm:py-1.5 text-base sm:text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
                 </div>
@@ -1872,7 +1876,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                         setPaymentProfile((p) => ({ ...p, payment_link_url: e.target.value }))
                       }
                       placeholder="https://pay.yourstore.com/checkout"
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
                   <div>
@@ -1887,7 +1891,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                         setPaymentProfile((p) => ({ ...p, payment_link_label: e.target.value }))
                       }
                       placeholder="Pay Online Now"
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
                 </div>
@@ -1920,7 +1924,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                       value={paymentProfile.upi_id}
                       onChange={(e) => setPaymentProfile((p) => ({ ...p, upi_id: e.target.value }))}
                       placeholder="yourstore@upi"
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
                   <div>
@@ -1935,7 +1939,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                         setPaymentProfile((p) => ({ ...p, upi_payee_name: e.target.value }))
                       }
                       placeholder="Maya Crafts Studio"
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
                 </div>
@@ -1968,7 +1972,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                       value={paymentProfile.bank_name}
                       onChange={(e) => setPaymentProfile((p) => ({ ...p, bank_name: e.target.value }))}
                       placeholder="e.g. HDFC / Chase"
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
                   <div>
@@ -1983,7 +1987,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                         setPaymentProfile((p) => ({ ...p, bank_account_holder: e.target.value }))
                       }
                       placeholder="Store Legal Name"
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
                   <div>
@@ -1998,7 +2002,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                         setPaymentProfile((p) => ({ ...p, bank_account_number: e.target.value }))
                       }
                       placeholder="1234567890"
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 min-h-[44px] sm:min-h-0 font-mono text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
                   <div>
@@ -2013,7 +2017,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                         setPaymentProfile((p) => ({ ...p, bank_routing_code: e.target.value }))
                       }
                       placeholder="HDFC0001234"
-                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 min-h-[44px] sm:min-h-0 font-mono text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
                 </div>
@@ -2040,14 +2044,14 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                   value={paymentProfile.cod_note}
                   onChange={(e) => setPaymentProfile((p) => ({ ...p, cod_note: e.target.value }))}
                   aria-label="Pay on delivery customer instructions"
-                  className="block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                  className="block w-full rounded-lg border border-slate-300 px-3 py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                 />
               </div>
             </section>
           </div>
 
           {/* Live Customer View Preview */}
-          <aside className="xl:col-span-4 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+          <aside className="xl:col-span-4 bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
             <h3 className="font-display text-base font-semibold text-slate-900">
               How Customers See Your Payment Options
             </h3>
@@ -2096,11 +2100,11 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
             return (
               <section
                 key={rule.trigger_type}
-                className="bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+                className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4"
               >
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                   <div>
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2">
                       <h3 className="font-display text-base font-semibold text-slate-900">
                         {meta.title}
                       </h3>
@@ -2117,21 +2121,21 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     <p className="text-xs text-slate-500 mt-0.5">{meta.subtitle}</p>
                   </div>
 
-                  <div className="flex items-center gap-3">
-                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                  <div className="flex items-center justify-between sm:justify-end gap-3">
+                    <label className="inline-flex items-center gap-2 min-h-[44px] sm:min-h-0 text-xs font-semibold text-slate-700 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={rule.enabled}
                         onChange={(e) => updateLocalRule(rule.trigger_type, { enabled: e.target.checked })}
                         className="h-4 w-4 rounded border-slate-300 text-emerald-600"
                       />
-                      <span>Enable Automatic Flow</span>
+                      <span>Enable Flow</span>
                     </label>
                     <button
                       type="button"
                       disabled={savingRuleType === rule.trigger_type}
                       onClick={() => void handleSaveRule(rule)}
-                      className="rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                      className="rounded-lg bg-slate-900 px-4 sm:px-3.5 min-h-[44px] sm:min-h-0 py-2 sm:py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                     >
                       {savingRuleType === rule.trigger_type ? 'Saving...' : 'Save Flow'}
                     </button>
@@ -2146,7 +2150,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     <select
                       value={rule.device_id}
                       onChange={(e) => updateLocalRule(rule.trigger_type, { device_id: e.target.value })}
-                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     >
                       <option value="">Use store channel automatically</option>
                       {devices.map((d) => (
@@ -2164,7 +2168,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                       onChange={(e) =>
                         updateLocalRule(rule.trigger_type, { delay_hours: Number(e.target.value) })
                       }
-                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                     >
                       {DELAY_CHOICES.map((d) => (
                         <option key={d.hours} value={d.hours}>
@@ -2208,7 +2212,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                               message_template: `${rule.message_template} ${chip.tag}`.trim(),
                             })
                           }
-                          className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                          className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 sm:px-2 sm:py-0.5 text-xs sm:text-[11px] font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
                         >
                           {chip.label}
                         </button>
@@ -2221,7 +2225,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                     onChange={(e) =>
                       updateLocalRule(rule.trigger_type, { message_template: e.target.value })
                     }
-                    className="block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                    className="block w-full rounded-lg border border-slate-300 px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                   />
                 </div>
               </section>
@@ -2236,12 +2240,15 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
           role="dialog"
           aria-modal="true"
           aria-labelledby="customer-preview-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 p-0 sm:p-4"
         >
-          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl overflow-hidden shadow-xl">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-              <div>
-                <h3 id="customer-preview-title" className="font-display text-base font-bold text-slate-900">
+          <div className="w-full max-w-lg max-h-[92dvh] overflow-y-auto safe-bottom bg-white border border-slate-200 rounded-t-3xl sm:rounded-xl shadow-xl">
+            <div className="sm:hidden flex justify-center pt-2.5 pb-1">
+              <div className="h-1 w-10 rounded-full bg-slate-300" aria-hidden="true" />
+            </div>
+            <div className="sticky top-0 z-10 bg-white px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h3 id="customer-preview-title" className="font-display text-base font-bold text-slate-900 truncate">
                   Customer Chat View · #{previewTask.order_id}
                 </h3>
                 <p className="text-xs text-slate-500">
@@ -2252,15 +2259,15 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                 type="button"
                 onClick={() => setPreviewTask(null)}
                 aria-label="Close customer preview"
-                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer shrink-0"
               >
                 <X className="h-5 w-5" aria-hidden="true" />
               </button>
             </div>
 
-            <div className="p-6 bg-slate-50 space-y-4">
+            <div className="p-4 sm:p-6 bg-slate-50 space-y-4">
               <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
-                <p className="text-sm text-slate-800 whitespace-pre-wrap leading-relaxed">
+                <p className="text-sm text-slate-800 whitespace-pre-wrap leading-relaxed break-words">
                   {previewTask.last_message_sent ||
                     (() => {
                       const previewCurrency = resolveLocalCurrencyCode({
@@ -2302,7 +2309,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                       });
                     })()}
                 </p>
-                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] font-mono text-slate-600 space-y-0.5">
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] font-mono text-slate-600 space-y-0.5 break-all">
                   <div>Customer Ref: {formatShortTaskRef(previewTask.id)} · Internal UUID: {previewTask.id}</div>
                   {previewTask.outbound_message_id && (
                     <div>WhatsApp Msg ID: {previewTask.outbound_message_id}</div>
@@ -2349,7 +2356,7 @@ export function OrdersPaymentsView({ devices, onRefreshDashboard }: OrdersPaymen
                 <button
                   type="button"
                   onClick={() => setPreviewTask(null)}
-                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
                   Close
                 </button>

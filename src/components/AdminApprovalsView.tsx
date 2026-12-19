@@ -75,7 +75,7 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
   const reviewedRequests = requests.filter((r) => r.status !== 'PENDING');
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4 sm:space-y-6">
       {error && (
         <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
           {error}
@@ -84,11 +84,11 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
 
       {/* Pending Plan Approval Queue */}
       <section aria-label="Pending plan access requests" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-6 py-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <ShieldCheck className="h-5 w-5 text-emerald-600" aria-hidden="true" />
+        <div className="px-4 py-4 sm:px-6 sm:py-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-2.5">
+            <ShieldCheck className="h-5 w-5 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
             <div>
-              <h2 className="font-display text-lg font-semibold text-slate-900">
+              <h2 className="font-display text-base sm:text-lg font-semibold text-slate-900">
                 {t('admin_queue_title')}
               </h2>
               <p className="text-xs text-slate-600">
@@ -101,7 +101,7 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
             type="button"
             onClick={loadOverview}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer self-start sm:self-auto"
+            className="min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer self-stretch sm:self-auto"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
             <span>Refresh Queue</span>
@@ -160,14 +160,14 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
                     onChange={(e) =>
                       setNotesById((prev) => ({ ...prev, [req.id]: e.target.value }))
                     }
-                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none sm:w-56"
+                    className="min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none sm:w-56"
                   />
-                  <div className="flex items-center gap-2">
+                  <div className="grid grid-cols-2 sm:flex items-center gap-2">
                     <button
                       type="button"
                       disabled={actingId === req.id}
                       onClick={() => handleReview(req.id, 'approve')}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                      className="min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap cursor-pointer"
                     >
                       <Check className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>{t('admin_approve_btn')}</span>
@@ -176,7 +176,7 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
                       type="button"
                       disabled={actingId === req.id}
                       onClick={() => handleReview(req.id, 'reject')}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                      className="min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:opacity-60 whitespace-nowrap cursor-pointer"
                     >
                       <X className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>{t('admin_decline_btn')}</span>
@@ -192,12 +192,25 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
       {/* Reviewed History */}
       {reviewedRequests.length > 0 && (
         <section aria-label="Reviewed access requests" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="px-6 py-4 border-b border-slate-200">
+          <div className="px-4 sm:px-6 py-4 border-b border-slate-200">
             <h3 className="font-display text-base font-semibold text-slate-900">
               Recent Review Decisions
             </h3>
           </div>
-          <div className="overflow-x-auto">
+          <ul className="md:hidden divide-y divide-slate-200">
+            {reviewedRequests.map((req) => (
+              <li key={req.id} className="px-4 py-3.5 space-y-1 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-semibold text-slate-900 truncate">{req.user_email || req.user_id}</span>
+                  <span className={`font-semibold shrink-0 ${req.status === 'APPROVED' ? 'text-emerald-700' : 'text-red-700'}`}>
+                    {req.status}
+                  </span>
+                </div>
+                <div className="text-slate-600">{req.requested_plan} · {req.admin_note || '—'}</div>
+              </li>
+            ))}
+          </ul>
+          <div className="hidden md:block overflow-x-auto">
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
               <thead className="bg-slate-50 font-medium text-slate-500">
                 <tr>
@@ -247,13 +260,28 @@ export function AdminApprovalsView({ onApprovalChanged }: AdminApprovalsViewProp
 
       {/* Tenant Directory */}
       <section aria-label="Tenant workspace directory" className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center gap-2">
+        <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex items-center gap-2">
           <Users className="h-4 w-4 text-slate-600" aria-hidden="true" />
           <h3 className="font-display text-base font-semibold text-slate-900">
             {t('admin_tenants_title')} ({tenants.length})
           </h3>
         </div>
-        <div className="overflow-x-auto">
+        <ul className="md:hidden divide-y divide-slate-200">
+          {tenants.map((tenant) => (
+            <li key={tenant.id} className="px-4 py-3.5 space-y-1 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-slate-900 truncate">{tenant.name}</span>
+                <span className="font-mono font-semibold text-slate-800 shrink-0">{tenant.plan_code}</span>
+              </div>
+              <div className="font-mono text-slate-500 truncate">{tenant.email}</div>
+              <div className="flex items-center justify-between gap-2 font-mono text-slate-600 tabular-nums">
+                <span>{tenant.messages_used.toLocaleString()} / {tenant.monthly_limit.toLocaleString()} replies</span>
+                <span>{tenant.device_count} / {tenant.max_devices} channels</span>
+              </div>
+            </li>
+          ))}
+        </ul>
+        <div className="hidden md:block overflow-x-auto">
           <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
             <thead className="bg-slate-50 font-medium text-slate-500">
               <tr>

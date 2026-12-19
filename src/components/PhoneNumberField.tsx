@@ -133,7 +133,7 @@ export function PhoneNumberField({
           disabled={disabled}
           value={activeMeta.countryCode}
           onChange={(e) => handleCountryChange(e.target.value)}
-          className={`rounded-l-lg border-r border-slate-200 bg-slate-50 px-2.5 ${pyClass} font-mono text-xs font-semibold text-slate-800 focus:outline-none cursor-pointer shrink-0`}
+          className={`min-h-[44px] sm:min-h-0 rounded-l-lg border-r border-slate-200 bg-slate-50 px-2 sm:px-2.5 ${pyClass} font-mono text-base sm:text-xs font-semibold text-slate-800 focus:outline-none cursor-pointer shrink-0 max-w-[122px] sm:max-w-none`}
         >
           {DIAL_COUNTRY_OPTIONS.map((opt) => (
             <option key={opt.countryCode} value={opt.countryCode}>
@@ -159,7 +159,7 @@ export function PhoneNumberField({
               ? `${activeMeta.exampleNational} or @handle`
               : activeMeta.exampleNational
           }
-          className={`w-full min-w-0 rounded-r-lg bg-transparent px-3 ${pyClass} font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none`}
+          className={`w-full min-w-0 min-h-[44px] sm:min-h-0 rounded-r-lg bg-transparent px-3 ${pyClass} font-mono text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none`}
         />
       </div>
 

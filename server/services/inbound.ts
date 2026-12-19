@@ -561,7 +561,7 @@ export async function processInbound(payload:InboundJobPayload) {
           : !voice && digit===undefined
             ? {...presentWhatsAppReply({text:result.reply_text,rules:channel.device.keyword_rules,
                 options:'interactive_options' in result?result.interactive_options:undefined,scope,
-                enabled:interactiveEnabled,native:!selfKeyword,businessPhone}),...imageAddon}
+                enabled:interactiveEnabled,native:true,businessPhone}),...imageAddon}
             : {body:stripLinksFromMessageText(result.reply_text),buttons:[],...imageAddon};
       await prepareInboundSend(device,id,presentation.body);
       state = 'SENDING';

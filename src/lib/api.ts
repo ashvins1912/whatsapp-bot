@@ -11,6 +11,7 @@ import type {
 } from './quotaRules';
 import type { ChannelCredentialsConfig, RedactedChannelSummary } from './channelMeta';
 import type { AffectiveAnalysis, InteractiveReplyOption } from './affectiveEngine';
+import type { AssistantPersonaConfig, ConversationalMoment } from './conversationalAssistant';
 import type { GeoCurrencyResolution, SupportedCurrencyCode } from './geoCurrency';
 import type {
   CustomerFollowupTask,
@@ -759,6 +760,33 @@ export const api = {
       cancelled_count?: number;
       tasks: CustomerFollowupTask[];
     }>('/api/followups/confirm-pending', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async chatAssistant(payload: {
+    message: string;
+    session_id: string;
+    channel_id?: string;
+    persona: AssistantPersonaConfig;
+  }) {
+    return request<{
+      reply: string;
+      moment: ConversationalMoment;
+      language: 'en' | 'hi-Latn' | 'hi' | 'es';
+      used_gemini: boolean;
+      assistant_name: string;
+      turn_count: number;
+      recent_count: number;
+    }>('/api/assistant/chat', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async resetAssistant(payload: { session_id: string; channel_id?: string }) {
+    return request<{ reset: boolean; session_id: string }>('/api/assistant/reset', {
       method: 'POST',
       body: JSON.stringify(payload),
     });

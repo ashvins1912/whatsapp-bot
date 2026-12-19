@@ -1125,6 +1125,7 @@ export async function sendGowaPresentedReply(ctx:GowaClientContext,device:string
     try {return await sendGowaMenu(ctx,device,phone,presentation,idempotencyKey);}
     catch(error){
       if(!(error instanceof GowaHttpError && (error.status===400 || error.status===404 || error.status===405 || error.status===501)))throw error;
+      console.warn(`GOWA /send/interactive failed (${error.status}), falling back to text`);
     }
   }
   return sendGowaTextMessage(ctx,device,phone,presentation.body,idempotencyKey);
