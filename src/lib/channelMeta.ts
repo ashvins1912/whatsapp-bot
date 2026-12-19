@@ -5,6 +5,21 @@ import {
   type BotResponseLanguage,
   type BusinessMode,
 } from './affectiveEngine';
+import {
+  DEFAULT_ASSISTANT_PERSONA,
+  type AssistantTone,
+} from './conversationalAssistant';
+
+const ASSISTANT_TONE_VALUES: AssistantTone[] = [
+  'warm_friendly',
+  'casual_human',
+  'professional_warm',
+  'playful_witty',
+];
+
+export function isValidAssistantTone(value: unknown): value is AssistantTone {
+  return ASSISTANT_TONE_VALUES.includes(value as AssistantTone);
+}
 
 export interface ChannelMetaInfo {
   type: ChannelType;
@@ -60,6 +75,9 @@ export interface ChannelCredentialsConfig {
   web_mic?: boolean;
   voice_mode?: VoiceMode;
   interactive_buttons?: boolean;
+  assistant_enabled?: boolean;
+  assistant_name?: string;
+  assistant_tone?: AssistantTone;
 }
 
 export interface RedactedChannelSummary {
@@ -77,9 +95,13 @@ export interface RedactedChannelSummary {
   voice_mode?: VoiceMode;
   web_mic?: boolean;
   interactive_buttons: boolean;
+  assistant_enabled: boolean;
+  assistant_name: string;
+  assistant_tone: AssistantTone;
 }
 
 export function redactChannelConfig(cfg: ChannelCredentialsConfig): RedactedChannelSummary {
+  const rawName = typeof cfg.assistant_name === 'string' ? cfg.assistant_name.trim() : '';
   return {
     has_telegram_token: Boolean(cfg.telegram_bot_token?.trim()),
     telegram_secret_set: Boolean(cfg.telegram_webhook_secret?.trim()),
@@ -90,11 +112,16 @@ export function redactChannelConfig(cfg: ChannelCredentialsConfig): RedactedChan
     allowed_origins: cfg.allowed_origins || '*',
     widget_title: cfg.widget_title || 'Support Chat',
     widget_greeting: cfg.widget_greeting || 'Hi! How can we help you today?',
-    business_mode: isValidBusinessMode(cfg.business_mode) ? cfg.business_mode : 'support',
+    business_mode: isValidBusinessMode(cfg.business_mode) ? cfg.business_mode : 'general',
     response_language: isValidBotResponseLanguage(cfg.response_language) ? cfg.response_language : 'auto',
     ...(cfg.web_mic===true?{web_mic:true}:{}),
     ...(isVoiceMode(cfg.voice_mode)?{voice_mode:cfg.voice_mode}:{}),
     interactive_buttons: cfg.interactive_buttons !== false,
+    assistant_enabled: cfg.assistant_enabled !== false,
+    assistant_name: (rawName || DEFAULT_ASSISTANT_PERSONA.assistantName).slice(0, 40),
+    assistant_tone: isValidAssistantTone(cfg.assistant_tone)
+      ? cfg.assistant_tone
+      : DEFAULT_ASSISTANT_PERSONA.tone,
   };
 }
 

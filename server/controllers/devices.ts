@@ -1,4 +1,5 @@
-import { isVoiceMode } from '../../src/lib/channelMeta';
+import { isValidAssistantTone, isVoiceMode } from '../../src/lib/channelMeta';
+import { DEFAULT_ASSISTANT_PERSONA } from '../../src/lib/conversationalAssistant';
 import { VOICE_ENABLED } from '../runtime';
 import { executeChannelReply } from '../services/replies';
 import 'dotenv/config';
@@ -80,14 +81,31 @@ export function registerDevicesRoutes(app: express.Express) {
             ? 'CONNECTED'
             : 'DISCONNECTED';
 
-      const initialConfig: ChannelCredentialsConfig =
-        channelType === 'WEB_WIDGET'
+      const initialBusinessMode = isValidBusinessMode(req.body?.business_mode)
+        ? req.body.business_mode
+        : 'general';
+      const initialAssistantEnabled =
+        typeof req.body?.assistant_enabled === 'boolean' ? req.body.assistant_enabled : true;
+      const rawAssistantName =
+        typeof req.body?.assistant_name === 'string' ? req.body.assistant_name.trim().slice(0, 40) : '';
+      const initialAssistantName = rawAssistantName || DEFAULT_ASSISTANT_PERSONA.assistantName;
+      const initialAssistantTone = isValidAssistantTone(req.body?.assistant_tone)
+        ? req.body.assistant_tone
+        : DEFAULT_ASSISTANT_PERSONA.tone;
+
+      const initialConfig: ChannelCredentialsConfig = {
+        business_mode: initialBusinessMode,
+        assistant_enabled: initialAssistantEnabled,
+        assistant_name: initialAssistantName,
+        assistant_tone: initialAssistantTone,
+        ...(channelType === 'WEB_WIDGET'
           ? {
               allowed_origins: '*',
               widget_title: 'RelayWA Support',
               widget_greeting: 'Hi! Ask a question or try a keyword like pricing.',
             }
-          : {};
+          : {}),
+      };
 
       const device = await createDeviceRecord(
         req.user!.id,
@@ -420,6 +438,15 @@ export function registerDevicesRoutes(app: express.Express) {
             voice_mode:isVoiceMode(rawCreds.voice_mode)?rawCreds.voice_mode:undefined,
             interactive_buttons:
               typeof rawCreds.interactive_buttons === 'boolean' ? rawCreds.interactive_buttons : undefined,
+            assistant_enabled:
+              typeof rawCreds.assistant_enabled === 'boolean' ? rawCreds.assistant_enabled : undefined,
+            assistant_name:
+              typeof rawCreds.assistant_name === 'string'
+                ? rawCreds.assistant_name.trim().slice(0, 40) || DEFAULT_ASSISTANT_PERSONA.assistantName
+                : undefined,
+            assistant_tone: isValidAssistantTone(rawCreds.assistant_tone)
+              ? rawCreds.assistant_tone
+              : undefined,
           }
         : undefined;
 

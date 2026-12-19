@@ -180,7 +180,7 @@ export function registerMessagingRoutes(app: express.Express) {
         });
       }
 
-      const businessMode: BusinessMode = result.business_mode || 'support';
+      const businessMode: BusinessMode = result.business_mode || 'general';
       const responseLanguage: BotResponseLanguage = result.response_language || 'auto';
       const interactiveEnabled = result.interactive_buttons !== false;
       const intelligent = matchKeywordIntelligent(messageText, result.keyword_rules || []);

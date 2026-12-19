@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_ASSISTANT_PERSONA,
   buildConversationalQuickReplies,
   buildConversationalSystemInstruction,
   buildHumanConversationalReply,
@@ -16,6 +17,8 @@ import {
   replyJaccardSimilarity,
   sanitizePersonaConfig,
 } from './conversationalAssistant';
+import { BUSINESS_MODE_META, isValidBusinessMode } from './affectiveEngine';
+import { redactChannelConfig } from './channelMeta';
 
 test('classifyConversationalMoment detects greetings, wishes, gratitude, wellbeing, farewell, and identity', () => {
   assert.equal(classifyConversationalMoment('Hi'), 'greeting');
@@ -107,7 +110,7 @@ test('buildHumanConversationalReply never repeats across 6 consecutive greetings
     const res = buildHumanConversationalReply({
       text: 'Hi',
       recentReplies: recent,
-      persona: { assistantName: 'Maya', tone: 'warm_friendly', emojiStyle: 'light' },
+      persona: { assistantName: 'Ashvin', tone: 'warm_friendly', emojiStyle: 'light' },
     });
     assert.equal(res.moment, 'greeting');
     assert.ok(res.reply.length > 10);
@@ -128,7 +131,7 @@ test('buildHumanConversationalReply never repeats across 6 consecutive birthday 
     const res = buildHumanConversationalReply({
       text: 'Happy birthday!',
       recentReplies: recent,
-      persona: { assistantName: 'Maya', tone: 'warm_friendly', emojiStyle: 'light' },
+      persona: { assistantName: 'Ashvin', tone: 'warm_friendly', emojiStyle: 'light' },
     });
     assert.equal(res.moment, 'birthday_wish');
     assert.match(res.reply.toLowerCase(), /thank|appreciate|sweet|wish|grateful/);
@@ -227,4 +230,17 @@ test('sanitizePersonaConfig and buildConversationalSystemInstruction enforce saf
   assert.match(prompt, /Aarav/);
   assert.match(prompt, /ANTI-REPETITION RULE/);
   assert.match(prompt, /Thank you so much for the lovely birthday wish!/);
+});
+
+test('default assistant is Ashvin and channel defaults include General business mode with assistant enabled', () => {
+  assert.equal(DEFAULT_ASSISTANT_PERSONA.assistantName, 'Ashvin');
+  assert.equal(sanitizePersonaConfig({}).assistantName, 'Ashvin');
+  assert.equal(isValidBusinessMode('general'), true);
+  assert.equal(BUSINESS_MODE_META.general.label, 'General');
+
+  const summary = redactChannelConfig({});
+  assert.equal(summary.business_mode, 'general');
+  assert.equal(summary.assistant_enabled, true);
+  assert.equal(summary.assistant_name, 'Ashvin');
+  assert.equal(summary.assistant_tone, 'warm_friendly');
 });

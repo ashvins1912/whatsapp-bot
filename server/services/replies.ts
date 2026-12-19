@@ -18,6 +18,7 @@ import { resolvePaymentQrImageDataUrl } from './paymentQr';
 import { formatAmountWithCurrency } from '../../src/lib/ownerCommands';
 import { stripLinksFromMessageText } from './replyPresentation';
 import {
+  DEFAULT_ASSISTANT_PERSONA,
   buildConversationalQuickReplies,
   buildConversationalSystemInstruction,
   buildHumanConversationalReply,
@@ -307,7 +308,7 @@ export async function generateAiReply(params: {
   recentReplies?: string[];
   persona?: Partial<AssistantPersonaConfig>;
 }): Promise<string> {
-  const modeMeta = BUSINESS_MODE_META[params.businessMode] || BUSINESS_MODE_META.support;
+  const modeMeta = BUSINESS_MODE_META[params.businessMode] || BUSINESS_MODE_META.general;
   const currencyMeta = CURRENCY_CATALOG[params.regionalCurrency];
   const langDirective = LANGUAGE_DIRECTIVES[params.affect.targetLanguage] || LANGUAGE_DIRECTIVES.en;
   const recentReplies = params.recentReplies || [];
@@ -544,9 +545,14 @@ export async function executeChannelReply(params: {
     params.allowDefaultReply
   );
 
-  const businessMode: BusinessMode = authResult.business_mode || 'support';
+  const businessMode: BusinessMode = authResult.business_mode || 'general';
   const responseLanguage: BotResponseLanguage = authResult.response_language || 'auto';
   const interactiveEnabled = authResult.interactive_buttons !== false;
+  const assistantEnabled = authResult.assistant_enabled !== false;
+  const channelPersona: Partial<AssistantPersonaConfig> = {
+    assistantName: authResult.assistant_name || DEFAULT_ASSISTANT_PERSONA.assistantName,
+    tone: authResult.assistant_tone || DEFAULT_ASSISTANT_PERSONA.tone,
+  };
   const payProfile = authResult.user_id
     ? await getPaymentProfile(authResult.user_id).catch(() => null)
     : null;
@@ -776,6 +782,7 @@ export async function executeChannelReply(params: {
   const conversationalMatch = matchConversationalIntent(params.messageText);
   const conversationalMoment = conversationalMatch.moment;
   const shouldUseConversationalForSocial =
+    assistantEnabled &&
     isSocialMoment(conversationalMoment) &&
     (!matched || isConversationalOverrideForRule(matched, params.messageText, conversationalMoment));
   const priorTurns = priorContext?.turns || [];
@@ -788,6 +795,7 @@ export async function executeChannelReply(params: {
         conversationalMatch.language === 'hi-Latn' || conversationalMatch.language === 'hi'
           ? conversationalMatch.language
           : affectBase.targetLanguage,
+      persona: channelPersona,
       turns: priorTurns,
       recentReplies: priorReplies,
       moment: conversationalMoment,
@@ -837,6 +845,7 @@ export async function executeChannelReply(params: {
       welcomeMessage: authResult.welcome_message || '',
       turns: priorTurns,
       recentReplies: priorReplies,
+      persona: channelPersona,
     });
     interactiveOptions = interactiveEnabled
       ? buildInteractiveOptions({
@@ -877,15 +886,20 @@ export async function executeChannelReply(params: {
     interactiveOptions = adapted.interactiveOptions;
     routeUsed = 'welcome';
   } else if (!replyText && params.allowDefaultReply) {
-    const conversational = await generateConversationalAssistantReply({
-      incomingText: params.messageText,
-      targetLanguage: affectBase.targetLanguage,
-      turns: priorTurns,
-      recentReplies: priorReplies,
-      moment: conversationalMoment || 'open_chat',
-      businessContext: authResult.system_prompt || undefined,
-    });
-    replyText = conversational.reply || defaultWhatsAppReply(affectBase.targetLanguage);
+    if (assistantEnabled) {
+      const conversational = await generateConversationalAssistantReply({
+        incomingText: params.messageText,
+        targetLanguage: affectBase.targetLanguage,
+        persona: channelPersona,
+        turns: priorTurns,
+        recentReplies: priorReplies,
+        moment: conversationalMoment || 'open_chat',
+        businessContext: authResult.system_prompt || undefined,
+      });
+      replyText = conversational.reply || defaultWhatsAppReply(affectBase.targetLanguage);
+    } else {
+      replyText = defaultWhatsAppReply(affectBase.targetLanguage);
+    }
     routeUsed = 'ai_agent';
   }
 

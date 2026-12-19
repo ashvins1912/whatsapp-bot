@@ -65,7 +65,7 @@ export interface ConversationTurn {
 }
 
 export const DEFAULT_ASSISTANT_PERSONA: AssistantPersonaConfig = {
-  assistantName: 'Maya',
+  assistantName: 'Ashvin',
   tone: 'warm_friendly',
   emojiStyle: 'light',
   customInstructions: '',

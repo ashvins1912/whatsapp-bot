@@ -14,7 +14,7 @@ import {
 } from './intelligentMatcher';
 import type { KeywordRule } from './quotaRules';
 
-export type BusinessMode = 'support' | 'ecommerce' | 'booking' | 'sales' | 'hospitality';
+export type BusinessMode = 'general' | 'support' | 'ecommerce' | 'booking' | 'sales' | 'hospitality';
 export type BotResponseLanguage = 'auto' | UiLanguageCode;
 export type CustomerEmotion =
   | 'frustrated'
@@ -33,6 +33,7 @@ export type ScenarioStrategy =
 
 export function isValidBusinessMode(value: unknown): value is BusinessMode {
   return (
+    value === 'general' ||
     value === 'support' ||
     value === 'ecommerce' ||
     value === 'booking' ||
@@ -98,6 +99,11 @@ export const BUSINESS_MODE_META: Record<
   BusinessMode,
   { label: string; description: string; defaultTone: string }
 > = {
+  general: {
+    label: 'General',
+    description: 'Friendly everyday replies for personal chats, communities, and any business.',
+    defaultTone: 'warm, natural, friendly, conversational',
+  },
   support: {
     label: 'Customer Support & Helpdesk',
     description: 'Keeps replies calm, clear, and quick to connect customers with your team.',

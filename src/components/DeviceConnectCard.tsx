@@ -47,6 +47,11 @@ import {
   type BotResponseLanguage,
   type BusinessMode,
 } from '../lib/affectiveEngine';
+import {
+  ASSISTANT_TONE_OPTIONS,
+  DEFAULT_ASSISTANT_PERSONA,
+  type AssistantTone,
+} from '../lib/conversationalAssistant';
 import { UI_LANGUAGES, useLocale } from '../lib/LocaleContext';
 import { validatePhoneInput, type PhoneValidationResult } from '../lib/phoneNumber';
 import { PhoneNumberField } from './PhoneNumberField';
@@ -90,6 +95,10 @@ export function DeviceConnectCard({
   const [creating, setCreating] = useState(false);
   const [selectedChannelType, setSelectedChannelType] = useState<ChannelType>('WHATSAPP_GOWA');
   const [deviceLabel, setDeviceLabel] = useState('');
+  const [newBusinessMode, setNewBusinessMode] = useState<BusinessMode>('general');
+  const [newAssistantEnabled, setNewAssistantEnabled] = useState(true);
+  const [newAssistantName, setNewAssistantName] = useState(DEFAULT_ASSISTANT_PERSONA.assistantName);
+  const [newAssistantTone, setNewAssistantTone] = useState<AssistantTone>(DEFAULT_ASSISTANT_PERSONA.tone);
   const [showCreatePrompt, setShowCreatePrompt] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -118,8 +127,11 @@ export function DeviceConnectCard({
   // Bot Configuration Drawer state
   const [configDevice, setConfigDevice] = useState<WhatsAppDevice | null>(null);
   const [botActive, setBotActive] = useState(false);
-  const [businessMode, setBusinessMode] = useState<BusinessMode>('support');
+  const [businessMode, setBusinessMode] = useState<BusinessMode>('general');
   const [responseLanguage, setResponseLanguage] = useState<BotResponseLanguage>('auto');
+  const [assistantEnabled, setAssistantEnabled] = useState(true);
+  const [assistantName, setAssistantName] = useState(DEFAULT_ASSISTANT_PERSONA.assistantName);
+  const [assistantTone, setAssistantTone] = useState<AssistantTone>(DEFAULT_ASSISTANT_PERSONA.tone);
   const [webMic,setWebMic]=useState(false);
   const [voiceMode,setVoiceMode]=useState<NonNullable<ChannelCredentialsConfig['voice_mode']>>('inherit');
   const [interactiveButtons, setInteractiveButtons] = useState(true);
@@ -287,8 +299,11 @@ export function DeviceConnectCard({
   function openConfigDrawer(device: WhatsAppDevice) {
     setConfigDevice(device);
     setBotActive(device.bot_active);
-    setBusinessMode(device.channel_summary?.business_mode || 'support');
+    setBusinessMode(device.channel_summary?.business_mode || 'general');
     setResponseLanguage(device.channel_summary?.response_language || 'auto');
+    setAssistantEnabled(device.channel_summary?.assistant_enabled !== false);
+    setAssistantName(device.channel_summary?.assistant_name || DEFAULT_ASSISTANT_PERSONA.assistantName);
+    setAssistantTone(device.channel_summary?.assistant_tone || DEFAULT_ASSISTANT_PERSONA.tone);
     setWebMic(device.channel_summary?.web_mic===true);
     const configured=device.channel_summary?.voice_mode;
     setVoiceMode(configured && configured!=='inherit'?configured:'numbered');
@@ -332,8 +347,17 @@ export function DeviceConnectCard({
               ? 'web-chat'
               : 'support';
       const label = deviceLabel.trim() || defaultLabel;
-      const res = await api.createDevice(label, selectedChannelType);
+      const res = await api.createDevice(label, selectedChannelType, {
+        business_mode: newBusinessMode,
+        assistant_enabled: newAssistantEnabled,
+        assistant_name: newAssistantName.trim() || DEFAULT_ASSISTANT_PERSONA.assistantName,
+        assistant_tone: newAssistantTone,
+      });
       setDeviceLabel('');
+      setNewBusinessMode('general');
+      setNewAssistantEnabled(true);
+      setNewAssistantName(DEFAULT_ASSISTANT_PERSONA.assistantName);
+      setNewAssistantTone(DEFAULT_ASSISTANT_PERSONA.tone);
       setShowCreatePrompt(false);
       await onRefresh();
 
@@ -531,6 +555,9 @@ export function DeviceConnectCard({
         business_mode: businessMode,
         response_language: responseLanguage,
         interactive_buttons: interactiveButtons,
+        assistant_enabled: assistantEnabled,
+        assistant_name: assistantName.trim() || DEFAULT_ASSISTANT_PERSONA.assistantName,
+        assistant_tone: assistantTone,
         ...(configDevice.channel_type==='WHATSAPP_GOWA'?{voice_mode:voiceMode,web_mic:webMic}:{}),
       };
       if (configDevice.channel_type === 'TELEGRAM') {
@@ -708,8 +735,8 @@ export function DeviceConnectCard({
             </div>
           </div>
 
-          <div className="flex flex-col sm:flex-row sm:items-end gap-3">
-            <div className="flex-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
               <label htmlFor="new-device-label" className="block text-xs font-medium text-slate-700">
                 {t('channels_step_2')}
               </label>
@@ -730,28 +757,105 @@ export function DeviceConnectCard({
                 className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
               />
             </div>
-            <div className="grid grid-cols-2 sm:flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setShowCreatePrompt(false)}
-                className="min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+
+            <div>
+              <label htmlFor="new-business-mode" className="block text-xs font-medium text-slate-700">
+                Type of Business
+              </label>
+              <select
+                id="new-business-mode"
+                value={newBusinessMode}
+                onChange={(e) => setNewBusinessMode(e.target.value as BusinessMode)}
+                className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
               >
-                {t('channels_cancel')}
-              </button>
-              <button
-                type="submit"
-                disabled={creating}
-                className="min-h-[44px] sm:min-h-0 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
-              >
-                {creating
-                  ? '...'
-                  : selectedChannelType === 'WHATSAPP_GOWA'
-                    ? 'Show QR Code'
-                    : selectedChannelType === 'WEB_WIDGET'
-                      ? 'Create Website Chat'
-                      : `Add ${CHANNEL_META[selectedChannelType].shortLabel}`}
-              </button>
+                {(Object.keys(BUSINESS_MODE_META) as BusinessMode[]).map((modeKey) => (
+                  <option key={modeKey} value={modeKey}>
+                    {BUSINESS_MODE_META[modeKey].label}
+                  </option>
+                ))}
+              </select>
             </div>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-white p-3.5 space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <label htmlFor="new-assistant-enabled" className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  id="new-assistant-enabled"
+                  type="checkbox"
+                  checked={newAssistantEnabled}
+                  onChange={(e) => setNewAssistantEnabled(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
+                />
+                <span>
+                  <span className="block text-xs font-semibold text-slate-900">
+                    Add Conversational Assistant
+                  </span>
+                  <span className="block text-xs text-slate-500">
+                    Replies warmly to greetings, wishes & everyday chats in English and Hinglish without repeating messages.
+                  </span>
+                </span>
+              </label>
+            </div>
+
+            {newAssistantEnabled && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div>
+                  <label htmlFor="new-assistant-name" className="block text-xs font-medium text-slate-700">
+                    Assistant Name
+                  </label>
+                  <input
+                    id="new-assistant-name"
+                    type="text"
+                    maxLength={40}
+                    value={newAssistantName}
+                    onChange={(e) => setNewAssistantName(e.target.value)}
+                    placeholder={DEFAULT_ASSISTANT_PERSONA.assistantName}
+                    className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="new-assistant-tone" className="block text-xs font-medium text-slate-700">
+                    Assistant Style
+                  </label>
+                  <select
+                    id="new-assistant-tone"
+                    value={newAssistantTone}
+                    onChange={(e) => setNewAssistantTone(e.target.value as AssistantTone)}
+                    className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
+                  >
+                    {ASSISTANT_TONE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowCreatePrompt(false)}
+              className="min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              {t('channels_cancel')}
+            </button>
+            <button
+              type="submit"
+              disabled={creating}
+              className="min-h-[44px] sm:min-h-0 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+            >
+              {creating
+                ? '...'
+                : selectedChannelType === 'WHATSAPP_GOWA'
+                  ? 'Show QR Code'
+                  : selectedChannelType === 'WEB_WIDGET'
+                    ? 'Create Website Chat'
+                    : `Add ${CHANNEL_META[selectedChannelType].shortLabel}`}
+            </button>
           </div>
         </form>
       )}
@@ -789,8 +893,11 @@ export function DeviceConnectCard({
               const isQrReady = device.connection_status === 'QR_READY';
               const channelMeta = CHANNEL_META[device.channel_type || 'WHATSAPP_GOWA'];
               const modeInfo =
-                BUSINESS_MODE_META[device.channel_summary?.business_mode || 'support'];
+                BUSINESS_MODE_META[device.channel_summary?.business_mode || 'general'];
               const langPref = device.channel_summary?.response_language || 'auto';
+              const rowAssistantOn = device.channel_summary?.assistant_enabled !== false;
+              const rowAssistantName =
+                device.channel_summary?.assistant_name || DEFAULT_ASSISTANT_PERSONA.assistantName;
 
               const connectionDescriptor =
                 device.channel_type === 'WEB_WIDGET'
@@ -859,6 +966,10 @@ export function DeviceConnectCard({
                       </span>
                       <span aria-hidden="true">·</span>
                       <span>{modeInfo.label}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className={rowAssistantOn ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
+                        {rowAssistantOn ? `Assistant: ${rowAssistantName}` : 'Assistant Off'}
+                      </span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono">
                         {langPref === 'auto' ? 'Auto-Lang' : langPref}
@@ -1509,7 +1620,7 @@ export function DeviceConnectCard({
                       id="cfg-business-mode"
                       value={businessMode}
                       onChange={(e) => setBusinessMode(e.target.value as BusinessMode)}
-                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-xs font-medium text-slate-900 focus:border-emerald-600 focus:outline-none"
                     >
                       {(Object.keys(BUSINESS_MODE_META) as BusinessMode[]).map((modeKey) => (
                         <option key={modeKey} value={modeKey}>
@@ -1527,7 +1638,7 @@ export function DeviceConnectCard({
                       id="cfg-bot-language"
                       value={responseLanguage}
                       onChange={(e) => setResponseLanguage(e.target.value as BotResponseLanguage)}
-                      className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-900 focus:border-emerald-600 focus:outline-none"
+                      className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-xs font-medium text-slate-900 focus:border-emerald-600 focus:outline-none"
                     >
                       <option value="auto">Auto-Detect (Hinglish, Hindi, EN, ES, FR...)</option>
                       {UI_LANGUAGES.map((opt) => (
@@ -1537,6 +1648,64 @@ export function DeviceConnectCard({
                       ))}
                     </select>
                   </div>
+                </div>
+
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <label htmlFor="cfg-assistant-enabled" className="flex items-start gap-2.5 cursor-pointer">
+                      <input
+                        id="cfg-assistant-enabled"
+                        type="checkbox"
+                        checked={assistantEnabled}
+                        onChange={(e) => setAssistantEnabled(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
+                      />
+                      <span>
+                        <span className="block text-xs font-semibold text-slate-900">
+                          Conversational Assistant Auto-Reply
+                        </span>
+                        <span className="block text-[11px] text-slate-600">
+                          Uses natural, non-repeating English & Hinglish replies for greetings, wishes, and quick-reply buttons.
+                        </span>
+                      </span>
+                    </label>
+                  </div>
+
+                  {assistantEnabled && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <div>
+                        <label htmlFor="cfg-assistant-name" className="block text-xs font-medium text-slate-700">
+                          Assistant Name
+                        </label>
+                        <input
+                          id="cfg-assistant-name"
+                          type="text"
+                          maxLength={40}
+                          value={assistantName}
+                          onChange={(e) => setAssistantName(e.target.value)}
+                          placeholder={DEFAULT_ASSISTANT_PERSONA.assistantName}
+                          className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-xs font-medium text-slate-900 focus:border-emerald-600 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="cfg-assistant-tone" className="block text-xs font-medium text-slate-700">
+                          Assistant Style
+                        </label>
+                        <select
+                          id="cfg-assistant-tone"
+                          value={assistantTone}
+                          onChange={(e) => setAssistantTone(e.target.value as AssistantTone)}
+                          className="mt-1 block w-full min-h-[44px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base sm:text-xs font-medium text-slate-900 focus:border-emerald-600 focus:outline-none"
+                        >
+                          {ASSISTANT_TONE_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div>

@@ -10,9 +10,10 @@ import type {
   UserRole,
 } from './quotaRules';
 import type { ChannelCredentialsConfig, RedactedChannelSummary } from './channelMeta';
-import type { AffectiveAnalysis, InteractiveReplyOption } from './affectiveEngine';
+import type { AffectiveAnalysis, BusinessMode, InteractiveReplyOption } from './affectiveEngine';
 import type {
   AssistantPersonaConfig,
+  AssistantTone,
   ConversationalMatchMethod,
   ConversationalMoment,
   ConversationalQuickReply,
@@ -516,10 +517,19 @@ export const api = {
     return request<{ devices: WhatsAppDevice[]; gowa_mode: 'live' | 'sandbox' }>('/api/devices');
   },
 
-  async createDevice(label: string, channel_type: ChannelType = 'WHATSAPP_GOWA') {
+  async createDevice(
+    label: string,
+    channel_type: ChannelType = 'WHATSAPP_GOWA',
+    options?: {
+      business_mode?: BusinessMode;
+      assistant_enabled?: boolean;
+      assistant_name?: string;
+      assistant_tone?: AssistantTone;
+    }
+  ) {
     return request<{ device: WhatsAppDevice }>('/api/devices/create', {
       method: 'POST',
-      body: JSON.stringify({ label, channel_type }),
+      body: JSON.stringify({ label, channel_type, ...options }),
     });
   },
 

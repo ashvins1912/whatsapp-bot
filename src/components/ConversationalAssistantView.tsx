@@ -98,7 +98,12 @@ export function ConversationalAssistantView({
   const [persona, setPersona] = useState<AssistantPersonaConfig>(() => {
     try {
       const raw = localStorage.getItem(getPersonaStorageKey(userId));
-      return raw ? sanitizePersonaConfig(JSON.parse(raw)) : { ...DEFAULT_ASSISTANT_PERSONA };
+      if (!raw) return { ...DEFAULT_ASSISTANT_PERSONA };
+      const parsed = sanitizePersonaConfig(JSON.parse(raw));
+      if (parsed.assistantName.toLowerCase() === 'maya') {
+        parsed.assistantName = DEFAULT_ASSISTANT_PERSONA.assistantName;
+      }
+      return parsed;
     } catch {
       return { ...DEFAULT_ASSISTANT_PERSONA };
     }
@@ -283,7 +288,7 @@ export function ConversationalAssistantView({
                   value={persona.assistantName}
                   onChange={(e) => updatePersona({ assistantName: e.target.value })}
                   maxLength={40}
-                  placeholder="Maya"
+                  placeholder="Ashvin"
                   className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-base sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 />
               </label>

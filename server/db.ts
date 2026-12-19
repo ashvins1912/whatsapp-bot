@@ -31,6 +31,11 @@ import {
   type ChannelCredentialsConfig,
   type RedactedChannelSummary,
 } from '../src/lib/channelHelpers';
+import { isValidAssistantTone } from '../src/lib/channelMeta';
+import {
+  DEFAULT_ASSISTANT_PERSONA,
+  type AssistantTone,
+} from '../src/lib/conversationalAssistant';
 import {
   FOLLOWUP_TRIGGER_META,
   createDefaultFollowupRules,
@@ -177,6 +182,9 @@ export interface QuotaConsumeResult {
   business_mode?: BusinessMode;
   response_language?: BotResponseLanguage;
   interactive_buttons?: boolean;
+  assistant_enabled?: boolean;
+  assistant_name?: string;
+  assistant_tone?: AssistantTone;
   remaining_quota?: number;
   monthly_message_limit?: number;
   messages_used_this_cycle?: number;
@@ -2259,6 +2267,16 @@ export async function updateDeviceConfig(
     if (typeof patch.interactive_buttons === 'boolean') {
       merged.interactive_buttons = patch.interactive_buttons;
     }
+    if (typeof patch.assistant_enabled === 'boolean') {
+      merged.assistant_enabled = patch.assistant_enabled;
+    }
+    if (typeof patch.assistant_name === 'string') {
+      const trimmedName = patch.assistant_name.trim().slice(0, 40);
+      merged.assistant_name = trimmedName || DEFAULT_ASSISTANT_PERSONA.assistantName;
+    }
+    if (isValidAssistantTone(patch.assistant_tone)) {
+      merged.assistant_tone = patch.assistant_tone;
+    }
     nextEncryptedChannelCfg = encryptField(JSON.stringify(merged), fieldKey);
   }
 
@@ -2498,11 +2516,20 @@ export async function consumeMessageQuota(
       const decChannelCfg = decryptChannelConfig(t.channel_config);
       const businessMode: BusinessMode = isValidBusinessMode(decChannelCfg.business_mode)
         ? decChannelCfg.business_mode
-        : 'support';
+        : 'general';
       const responseLanguage: BotResponseLanguage = isValidBotResponseLanguage(decChannelCfg.response_language)
         ? decChannelCfg.response_language
         : 'auto';
       const interactiveButtons = decChannelCfg.interactive_buttons !== false;
+      const assistantEnabled = decChannelCfg.assistant_enabled !== false;
+      const assistantName =
+        (typeof decChannelCfg.assistant_name === 'string' && decChannelCfg.assistant_name.trim()
+          ? decChannelCfg.assistant_name.trim()
+          : DEFAULT_ASSISTANT_PERSONA.assistantName
+        ).slice(0, 40);
+      const assistantTone: AssistantTone = isValidAssistantTone(decChannelCfg.assistant_tone)
+        ? decChannelCfg.assistant_tone
+        : DEFAULT_ASSISTANT_PERSONA.tone;
       const decWelcome = decryptField(String(t.welcome_message || ''), fieldKey);
       const decPrompt = decryptField(String(t.system_prompt || ''), fieldKey);
       const subAiEnabled = Boolean(t.ai_enabled);
@@ -2535,6 +2562,9 @@ export async function consumeMessageQuota(
           business_mode: businessMode,
           response_language: responseLanguage,
           interactive_buttons: interactiveButtons,
+          assistant_enabled: assistantEnabled,
+          assistant_name: assistantName,
+          assistant_tone: assistantTone,
           remaining_quota: Math.max(0, Number(t.monthly_message_limit) - Number(t.messages_used_this_cycle)),
         };
       }
@@ -2608,6 +2638,9 @@ export async function consumeMessageQuota(
         business_mode: businessMode,
         response_language: responseLanguage,
         interactive_buttons: interactiveButtons,
+        assistant_enabled: assistantEnabled,
+        assistant_name: assistantName,
+        assistant_tone: assistantTone,
         messages_used_this_cycle: Number(u.messages_used_this_cycle),
         monthly_message_limit: Number(u.monthly_message_limit),
         remaining_quota: Math.max(0, Number(u.monthly_message_limit) - Number(u.messages_used_this_cycle)),
@@ -2701,11 +2734,20 @@ export async function consumeMessageQuota(
     const decChannelCfg = decryptChannelConfig(t.channel_config);
     const businessMode: BusinessMode = isValidBusinessMode(decChannelCfg.business_mode)
       ? decChannelCfg.business_mode
-      : 'support';
+      : 'general';
     const responseLanguage: BotResponseLanguage = isValidBotResponseLanguage(decChannelCfg.response_language)
       ? decChannelCfg.response_language
       : 'auto';
     const interactiveButtons = decChannelCfg.interactive_buttons !== false;
+    const assistantEnabled = decChannelCfg.assistant_enabled !== false;
+    const assistantName =
+      (typeof decChannelCfg.assistant_name === 'string' && decChannelCfg.assistant_name.trim()
+        ? decChannelCfg.assistant_name.trim()
+        : DEFAULT_ASSISTANT_PERSONA.assistantName
+      ).slice(0, 40);
+    const assistantTone: AssistantTone = isValidAssistantTone(decChannelCfg.assistant_tone)
+      ? decChannelCfg.assistant_tone
+      : DEFAULT_ASSISTANT_PERSONA.tone;
     const decWelcome = decryptField(String(t.welcome_message || ''), fieldKey);
     const decPrompt = decryptField(String(t.system_prompt || ''), fieldKey);
     const subAiEnabled = Boolean(t.ai_enabled);
@@ -2737,6 +2779,9 @@ export async function consumeMessageQuota(
         business_mode: businessMode,
         response_language: responseLanguage,
         interactive_buttons: interactiveButtons,
+        assistant_enabled: assistantEnabled,
+        assistant_name: assistantName,
+        assistant_tone: assistantTone,
         remaining_quota: Math.max(0, Number(t.monthly_message_limit) - Number(t.messages_used_this_cycle)),
       };
     }
@@ -2821,6 +2866,9 @@ export async function consumeMessageQuota(
       business_mode: businessMode,
       response_language: responseLanguage,
       interactive_buttons: interactiveButtons,
+      assistant_enabled: assistantEnabled,
+      assistant_name: assistantName,
+      assistant_tone: assistantTone,
       messages_used_this_cycle: used,
       monthly_message_limit: limit,
       remaining_quota: Math.max(0, limit - used),

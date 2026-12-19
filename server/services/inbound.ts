@@ -45,10 +45,12 @@ import {
   saveConversationMemory,
 } from './replies';
 import {
+  DEFAULT_ASSISTANT_PERSONA,
   isConversationalOverrideForRule,
   isSocialMoment,
   matchConversationalIntent,
 } from '../../src/lib/conversationalAssistant';
+import { isValidAssistantTone } from '../../src/lib/channelMeta';
 import { recognizeVoice, voiceGrammar } from '../voiceReply.mjs';
 import { deliveryKey, gowaSendMessageId } from '../gowaWebhook.mjs';
 import { sendGowaPresentedReply, fetchGowaVoiceAudio } from '../gowaClient';
@@ -325,12 +327,26 @@ export async function processInbound(payload:InboundJobPayload) {
             if (!auth.allowed) {
               return {allowed:false as const,reason:auth.reason||'BLOCKED',deduplicated:!!auth.deduplicated,reply_text:''};
             }
+            const assistantEnabled = channel.secrets.assistant_enabled !== false;
+            const assistantName =
+              (typeof channel.secrets.assistant_name === 'string' && channel.secrets.assistant_name.trim()
+                ? channel.secrets.assistant_name.trim()
+                : DEFAULT_ASSISTANT_PERSONA.assistantName
+              ).slice(0, 40);
+            const assistantTone = isValidAssistantTone(channel.secrets.assistant_tone)
+              ? channel.secrets.assistant_tone
+              : DEFAULT_ASSISTANT_PERSONA.tone;
             const triggerMatch = matchConversationalIntent(selected.trigger);
-            if (isSocialMoment(triggerMatch.moment) && isConversationalOverrideForRule(selected, selected.trigger, triggerMatch.moment)) {
+            if (
+              assistantEnabled &&
+              isSocialMoment(triggerMatch.moment) &&
+              isConversationalOverrideForRule(selected, selected.trigger, triggerMatch.moment)
+            ) {
               const prior = getConversationMemory(device, sender);
               const conversational = await generateConversationalAssistantReply({
                 incomingText: selected.trigger,
                 targetLanguage: triggerMatch.language,
+                persona: { assistantName, tone: assistantTone },
                 turns: prior?.turns || [],
                 recentReplies: prior?.recentReplies || [],
                 moment: triggerMatch.moment,
