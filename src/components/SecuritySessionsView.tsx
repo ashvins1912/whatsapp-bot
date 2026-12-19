@@ -3,6 +3,7 @@ import { CheckCircle2, KeyRound, Lock, RefreshCw, ShieldCheck, Trash2 } from 'lu
 import { ApiError, api, type SecurityOverviewResponse } from '../lib/api';
 import { useLocale } from '../lib/LocaleContext';
 import { DbSslManagerCard } from './DbSslManagerCard';
+import { PrivacyEncryptionPanel } from './PrivacyEncryptionPanel';
 
 const FRIENDLY_EVENT_LABELS: Record<string, string> = {
   LOGIN_SUCCESS: 'Signed In',
@@ -180,6 +181,8 @@ export function SecuritySessionsView({ isAdmin = false }: SecuritySessionsViewPr
           </dl>
         )}
       </section>
+
+      <PrivacyEncryptionPanel />
 
       {isAdmin && <DbSslManagerCard />}
 

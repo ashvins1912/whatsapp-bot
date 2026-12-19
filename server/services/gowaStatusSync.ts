@@ -13,6 +13,7 @@ export interface GowaStatusSyncDeps {
     status: DeviceConnectionStatus,
     phoneNumber: string | null
   ) => Promise<void>;
+  onUnlinked?: (gowaDeviceId: string) => void;
 }
 
 export function extractOwnerPhoneFromDeviceJid(deviceJid: unknown): string | null {
@@ -31,12 +32,19 @@ export async function syncSingleDeviceWithGowa(
 
   try {
     const live = await deps.checkStatus(device.gowa_device_id, device.phone_number);
-    const nextPhone = live.phone_number ?? device.phone_number;
+    const shouldUnlink = live.status === 'DISCONNECTED' || live.unlinked === true;
+    const nextPhone = shouldUnlink ? null : live.phone_number ?? device.phone_number;
     const statusChanged = live.status !== device.connection_status;
-    const phoneChanged = Boolean(live.phone_number && live.phone_number !== device.phone_number);
+    const phoneChanged = shouldUnlink
+      ? device.phone_number !== null
+      : Boolean(live.phone_number && live.phone_number !== device.phone_number);
+
+    if (shouldUnlink) {
+      deps.onUnlinked?.(device.gowa_device_id);
+    }
 
     if (statusChanged || phoneChanged) {
-      await deps.updateConnection(device.id, live.status, live.phone_number);
+      await deps.updateConnection(device.id, live.status, nextPhone);
       return {
         ...device,
         connection_status: live.status,

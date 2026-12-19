@@ -138,6 +138,54 @@ export async function fetchLatestOttNews(params: {
   });
 }
 
+export async function fetchGoogleProductInfo(params: {
+  query: string;
+  maxItems?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<GoogleNewsItem[]> {
+  const clean = params.query.trim().slice(0, 80);
+  if (!clean) return [];
+  return fetchGoogleNews({
+    query: `${clean} price specs review`,
+    scope: 'topic',
+    maxItems: params.maxItems ?? 3,
+    fetchImpl: params.fetchImpl,
+  });
+}
+
+export function formatGoogleProductLookupReply(
+  items: GoogleNewsItem[],
+  opts: {
+    query: string;
+    language: 'en' | 'hi-Latn' | 'hi' | 'es';
+    inCatalogCount?: number;
+  }
+): string {
+  const isHi = opts.language === 'hi-Latn' || opts.language === 'hi';
+  if (items.length === 0) {
+    const searchUrl = buildGoogleNewsSearchPageUrl(opts.query, 'topic');
+    return isHi
+      ? `Abhi "${opts.query}" ki live Google product updates nahi mili, par aap yahan seedha check kar sakte ho:\n${searchUrl}`
+      : `I couldn't fetch live Google results for "${opts.query}" just now, but you can view the latest updates here:\n${searchUrl}`;
+  }
+
+  const intro = isHi
+    ? `"${opts.query}" ke baare mein Google se yeh latest updates aur market info mili:`
+    : `Here is the latest product & market info from Google for "${opts.query}":`;
+  const lines = items.map(
+    (item, idx) => `${idx + 1}. ${item.title} (${item.source})\n${item.link}`
+  );
+  const outro = isHi
+    ? opts.inCatalogCount
+      ? `Hamare catalog mein bhi isse milta-julta ${opts.inCatalogCount} product available hai. Kya main price aur options bataun?`
+      : 'Agar aap is product ko apne catalog mein add karna chahte ho toh likhein: add product <name> category <cat> price <amount>.'
+    : opts.inCatalogCount
+      ? `We also have ${opts.inCatalogCount} matching item(s) in our catalog — want me to compare price or variants?`
+      : 'Want to stock this? You can add it right from chat with: add product <name> category <cat> price <amount>.';
+
+  return [intro, ...lines, outro].join('\n\n');
+}
+
 export function formatGoogleNewsReply(
   items: GoogleNewsItem[],
   opts: {

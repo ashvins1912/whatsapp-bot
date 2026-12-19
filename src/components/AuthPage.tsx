@@ -5,6 +5,7 @@ import { getSupabaseClient } from '../lib/supabase';
 import { validatePasswordStrength } from '../lib/securityRules';
 import { useLocale } from '../lib/LocaleContext';
 import { LocaleCurrencyBar } from './LocaleCurrencyBar';
+import { PRIVACY_DISCLOSURE_COPY } from '../lib/privacyCrypto';
 
 interface AuthPageProps {
   onSuccess: (user: UserProfile, subscription: SubscriptionInfo) => void;
@@ -270,7 +271,20 @@ export function AuthPage({ onSuccess }: AuthPageProps) {
             </dl>
           </div>
 
-          <div className="mt-8 pt-6 border-t border-slate-200 text-xs text-slate-500">
+          <div className="mt-6 rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-1.5">
+            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-950">
+              <ShieldCheck className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />
+              <span>{PRIVACY_DISCLOSURE_COPY.headline}</span>
+            </div>
+            <p className="text-xs text-emerald-900/90 leading-relaxed">
+              {PRIVACY_DISCLOSURE_COPY.pillars[0].description}
+            </p>
+            <p className="text-[11px] text-emerald-800/90 leading-relaxed">
+              {PRIVACY_DISCLOSURE_COPY.pillars[2].description} {PRIVACY_DISCLOSURE_COPY.policyCompliance}
+            </p>
+          </div>
+
+          <div className="mt-6 pt-5 border-t border-slate-200 text-xs text-slate-500">
             {t('auth_tiers_line')}
           </div>
         </div>

@@ -25,6 +25,9 @@ export type ResponseGateReason =
   | 'ACKNOWLEDGEMENT_ONLY'
   | 'CLOSING_FOLLOWUP'
   | 'LOW_CONVERSATIONAL_WEIGHT'
+  | 'USER_RESPONDED_TAKEOVER'
+  | 'AUTO_REPLY_PAUSED'
+  | 'CHAT_PAUSED'
   | 'QUESTION_DETECTED'
   | 'DIRECT_ANSWER_TO_QUESTION'
   | 'SOCIAL_MOMENT'
@@ -44,6 +47,13 @@ export interface AnalyzerPassBreakdown {
   policyGate: number;
 }
 
+export interface GroundednessReport {
+  score: number; // 0..1
+  hasVerifiedSource: boolean;
+  requiresFactCheck: boolean;
+  safeToRespond: boolean;
+}
+
 export interface ConversationAnalysisResult {
   shouldReply: boolean;
   reason: ResponseGateReason;
@@ -57,6 +67,7 @@ export interface ConversationAnalysisResult {
   isClosedStatement: boolean;
   explanation: string;
   passScores: AnalyzerPassBreakdown;
+  grounding?: GroundednessReport;
 }
 
 export interface AnalyzeMessageInput {
@@ -68,10 +79,14 @@ export interface AnalyzeMessageInput {
   hasNewsIntent?: boolean;
   hasOttIntent?: boolean;
   hasGkMatch?: boolean;
+  hasCatalogMatch?: boolean;
   socialMoment?: string | null;
   socialConfidence?: number;
   keywordConfidence?: number;
   hasMatchedBusinessRule?: boolean;
+  ownerAlreadyReplied?: boolean;
+  autoReplyPaused?: boolean;
+  chatPaused?: boolean;
 }
 
 // Comprehensive Unicode emoji regex covering ZWJ sequences, variation selectors,
@@ -139,6 +154,20 @@ const SOCIAL_NON_SILENCE_MOMENTS = new Set([
   'farewell',
 ]);
 
+// Bounded LRU memo caches to optimize repeated analysis reads
+const MAX_ANALYZER_CACHE = 256;
+const emojiOnlyCache = new Map<string, boolean>();
+const closedStmtCache = new Map<string, boolean>();
+
+function memoSet(cache: Map<string, boolean>, key: string, value: boolean): boolean {
+  if (cache.size >= MAX_ANALYZER_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+  return value;
+}
+
 /**
  * Strips all Unicode emoji sequences and variation selectors from a string.
  */
@@ -158,12 +187,14 @@ export function stripEmojisFromText(raw: string): string {
 export function isEmojiOnlyMessage(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
+  const cached = emojiOnlyCache.get(trimmed);
+  if (cached !== undefined) return cached;
   const hasEmoji = /\p{Extended_Pictographic}|\p{Regional_Indicator}{2}/u.test(trimmed);
-  if (!hasEmoji) return false;
+  if (!hasEmoji) return memoSet(emojiOnlyCache, trimmed, false);
   const withoutEmoji = stripEmojisFromText(trimmed);
-  if (!withoutEmoji) return true;
+  if (!withoutEmoji) return memoSet(emojiOnlyCache, trimmed, true);
   // Emoji + trailing punctuation like "👍." or "😂!!" is still purely an emoji reaction
-  return PURE_PUNCTUATION_RE.test(withoutEmoji);
+  return memoSet(emojiOnlyCache, trimmed, PURE_PUNCTUATION_RE.test(withoutEmoji));
 }
 
 /**
@@ -188,20 +219,25 @@ export function hasSubstantiveBusinessSignal(raw: string): boolean {
  * a robotic auto-reply.
  */
 export function isClosedStatementOrBackchannel(raw: string): boolean {
-  const stripped = stripEmojisFromText(raw)
+  const key = raw.trim();
+  if (!key) return true;
+  const cached = closedStmtCache.get(key);
+  if (cached !== undefined) return cached;
+
+  const stripped = stripEmojisFromText(key)
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s']/gu, ' ')
     .replace(/(.)\1{2,}/g, '$1$1')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!stripped) return true;
-  if (CLOSED_PHRASES_RE.test(stripped)) return true;
+  if (!stripped) return memoSet(closedStmtCache, key, true);
+  if (CLOSED_PHRASES_RE.test(stripped)) return memoSet(closedStmtCache, key, true);
 
   const tokens = stripped.split(' ').filter(Boolean);
   if (tokens.length <= 3 && tokens.every((tok) => CLOSED_ACK_TOKENS.has(tok) || CLOSED_ACK_TOKENS.has(tok.replace(/(.)\1+/g, '$1')))) {
-    return true;
+    return memoSet(closedStmtCache, key, true);
   }
-  return false;
+  return memoSet(closedStmtCache, key, false);
 }
 
 function clamp01(n: number): number {
@@ -242,6 +278,48 @@ export function analyzeConversationMessage(
   const allowBusinessOptions = !isGeneralMode;
   const allowBusinessFallback = !isGeneralMode;
   const allowBusinessTools = !isGeneralMode && hasBusinessSignal;
+
+  // ── Pass 0: Human Takeover & Global Auto-Reply Pause Gate ───────────────────
+  // Always respect owner control in BOTH General and Business modes before doing any work.
+  if (input.autoReplyPaused || input.ownerAlreadyReplied || input.chatPaused) {
+    const gateReason: ResponseGateReason = input.autoReplyPaused
+      ? 'AUTO_REPLY_PAUSED'
+      : input.ownerAlreadyReplied
+        ? 'USER_RESPONDED_TAKEOVER'
+        : 'CHAT_PAUSED';
+    return {
+      shouldReply: false,
+      reason: gateReason,
+      speechAct: 'open_statement',
+      conversationalScore: 0,
+      hasBusinessSignal,
+      allowBusinessOptions: false,
+      allowBusinessFallback: false,
+      allowBusinessTools: false,
+      isEmojiOnly: false,
+      isClosedStatement: false,
+      explanation:
+        gateReason === 'AUTO_REPLY_PAUSED'
+          ? 'Auto-reply is paused — bot stays silent until turned back on.'
+          : gateReason === 'USER_RESPONDED_TAKEOVER'
+            ? 'You already responded in this chat — bot stepped back so it does not talk over you.'
+            : 'This chat is paused — bot stays silent until resumed.',
+      passScores: {
+        structural: 0,
+        speechAct: 0,
+        informationNeed: 0,
+        intentEnsemble: 0,
+        discourseContext: 0,
+        policyGate: 0,
+      },
+      grounding: {
+        score: 1,
+        hasVerifiedSource: false,
+        requiresFactCheck: false,
+        safeToRespond: false,
+      },
+    };
+  }
 
   // Empty / whitespace
   if (!raw) {
@@ -578,6 +656,27 @@ export function analyzeConversationMessage(
   const threshold = isGeneralMode ? 0.46 : 0.42;
   const shouldReply = explicitOverride || weightedScore >= threshold || (!isGeneralMode && Boolean(input.hasMatchedBusinessRule));
 
+  const hasVerifiedSource = Boolean(
+    input.hasNewsIntent ||
+      input.hasOttIntent ||
+      input.hasGkMatch ||
+      (!isGeneralMode && (input.hasCatalogMatch || input.hasMatchedBusinessRule))
+  );
+  const requiresFactCheck = Boolean(
+    (isQuestion || hasBusinessSignal) && !hasVerifiedSource
+  );
+  const groundingScore = clamp01(
+    hasVerifiedSource
+      ? 0.94
+      : input.socialMoment && input.socialMoment !== 'open_chat'
+        ? 0.86
+        : isEmotionShare
+          ? 0.82
+          : requiresFactCheck
+            ? 0.45
+            : 0.68
+  );
+
   return {
     shouldReply,
     reason: shouldReply ? reason : 'LOW_CONVERSATIONAL_WEIGHT',
@@ -599,6 +698,12 @@ export function analyzeConversationMessage(
       intentEnsemble: intentEnsembleScore,
       discourseContext: discourseScore,
       policyGate: shouldReply ? 1 : 0,
+    },
+    grounding: {
+      score: groundingScore,
+      hasVerifiedSource,
+      requiresFactCheck,
+      safeToRespond: shouldReply,
     },
   };
 }

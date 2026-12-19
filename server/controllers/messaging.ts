@@ -13,6 +13,7 @@ import { type SupportedCurrencyCode } from '../../src/lib/geoCurrency';
 import { matchKeywordIntelligent } from '../../src/lib/intelligentMatcher';
 import { INTERNAL_N8N_SECRET, GOWA_BASE_URL, GOWA_WEBHOOK_SECRET, INBOUND_RELAY_MODE, ACTIVE_INBOUND_RELAY_URL, OWNER_COMMANDS_ENABLED, SELF_KEYWORD_REPLIES_ENABLED, getGowaContext, type AuthedRequest, type RawBodyRequest, authMiddleware, adminMiddleware, internalSecretMiddleware, resolveRequestCurrency } from '../runtime';
 import { handleNormalizedOwnerCommand, type HandlerResult } from './ownerCommands';
+import { getTenantPrivacyStatus, recordOwnerTakeover } from '../services/privacyStateStore';
 
 export async function handleNormalizedInboundMessage(
   body: Record<string, unknown>,
@@ -101,7 +102,42 @@ export function registerMessagingRoutes(app: express.Express) {
     if (!GOWA_WEBHOOK_SECRET || (INBOUND_RELAY_MODE !== 'direct' && !ACTIVE_INBOUND_RELAY_URL)) return res.status(503).json({error:'Inbound integration unavailable'});
     if (!verifyGowaWebhook(req.rawBody, req.headers, GOWA_WEBHOOK_SECRET)) return res.status(401).json({error:'Invalid GOWA signature'});
     const event = normalizeGowaWebhook(req.body,true,OWNER_COMMANDS_ENABLED,SELF_KEYWORD_REPLIES_ENABLED);
-    if (event.kind === 'ignored') return res.json({ignored:true});
+    if (event.kind === 'ignored') {
+      // Even when normalizeGowaWebhook ignores manual outgoing replies to customers,
+      // record an owner-takeover pause so the bot never responds over the owner.
+      const p = (req.body as Record<string, any>)?.payload;
+      const devId = typeof req.body?.device_id === 'string' ? req.body.device_id.trim() : '';
+      if (
+        devId &&
+        p &&
+        p.is_from_me === true &&
+        p.source !== 'api' &&
+        req.body?.source !== 'api' &&
+        typeof p.chat_id === 'string' &&
+        typeof req.body?.device_jid === 'string'
+      ) {
+        const jidDigits = (j: string) => {
+          const m = /^([1-9]\d{6,14})(?::\d+)?@s\.whatsapp\.net$/i.exec(j.trim());
+          return m ? m[1] : '';
+        };
+        const ownerUser = jidDigits(req.body.device_jid);
+        const chatUser = jidDigits(p.chat_id);
+        if (ownerUser && chatUser && ownerUser !== chatUser) {
+          findChannelWithSecretsBySlug(devId)
+            .then((found) => {
+              if (!found?.device?.user_id) return;
+              const status = getTenantPrivacyStatus(`user:${found.device.user_id}`);
+              if (status.autoPauseOnOwnerReply) {
+                recordOwnerTakeover(`user:${found.device.user_id}`, devId, chatUser, {
+                  reason: 'owner_replied',
+                });
+              }
+            })
+            .catch(() => {});
+        }
+      }
+      return res.json({ignored:true});
+    }
     if (event.kind !== 'message' && event.kind !== 'owner') return res.status(400).json({error:'Invalid GOWA message'});
     const webhookDeviceId = typeof req.body?.device_id === 'string' ? req.body.device_id.trim() : '';
     if (webhookDeviceId) {

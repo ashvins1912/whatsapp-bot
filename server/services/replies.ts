@@ -23,9 +23,18 @@ import {
 } from '../../src/lib/generalKnowledge';
 import {
   fetchGoogleNews,
+  fetchGoogleProductInfo,
   fetchLatestOttNews,
   formatGoogleNewsReply,
+  formatGoogleProductLookupReply,
 } from './googleNews';
+import {
+  detectBusinessProductIntent,
+  formatCatalogCategoriesReply,
+  formatProductSearchReply,
+  matchProductsInCatalog,
+} from '../../src/lib/businessCatalog';
+import { getBusinessCatalog } from './businessCatalogStore';
 import {
   buildInteractiveClosingQuestion,
   buildKnowledgePromptContext,
@@ -52,6 +61,8 @@ import {
   analyzeConversationMessage,
   type ConversationAnalysisResult,
 } from '../../src/lib/conversationAnalyzer';
+import { isChatSuppressedByOwner } from './privacyStateStore';
+import { recordContextTransition } from './contextGraphStore';
 import {
   DEFAULT_ASSISTANT_PERSONA,
   buildConversationalQuickReplies,
@@ -599,7 +610,7 @@ export async function generateAiReply(params: {
     ...antiRepeatLines,
     `Language & Script Rule: ${langDirective}`,
     `Regional Currency Context: If mentioning prices, present figures in ${currencyMeta.code} (${currencyMeta.symbol}).`,
-    'Write 2-4 natural, accurate, non-repetitive sentences directly addressing what the customer asked. Never invent prices, policies, or hours not provided above, and never output developer tags, bracketed labels, JSON, or system jargon.',
+    'GROUNDING & ANTI-HALLUCINATION RULE: Cite only facts, prices, links, or policies explicitly supplied above. If a requested detail is missing, say clearly that you do not have that verified detail and offer to check with the team. Write 2-4 natural, accurate, non-repetitive sentences directly addressing what the customer asked. Never output developer tags, bracketed labels, JSON, or system jargon.',
   ]
     .filter(Boolean)
     .join('\n');
@@ -820,6 +831,62 @@ export async function executeChannelReply(params: {
     phoneDigits: params.senderPhone,
   });
   const priorContext = getConversationMemory(params.gowaDeviceId, params.senderPhone);
+
+  // Fast O(1) human-takeover & global auto-reply pause gate — applies in BOTH
+  // General and Business modes before matching, news fetches, or AI calls.
+  if (authResult.user_id) {
+    const suppression = isChatSuppressedByOwner(
+      `user:${authResult.user_id}`,
+      params.gowaDeviceId,
+      params.senderPhone
+    );
+    if (suppression.suppressed) {
+      const pauseAnalysis = analyzeConversationMessage({
+        text: params.messageText,
+        businessMode,
+        autoReplyPaused: suppression.reason === 'AUTO_REPLY_PAUSED',
+        ownerAlreadyReplied: suppression.reason === 'USER_RESPONDED_TAKEOVER',
+        chatPaused: suppression.reason === 'CHAT_PAUSED',
+      });
+      recordContextTransition(`user:${authResult.user_id}`, {
+        mode: isGeneralMode ? 'general' : 'business',
+        topic: priorContext?.activeTopic || 'casual_chat',
+        emotion: 'neutral',
+        outcome: suppression.reason === 'AUTO_REPLY_PAUSED' ? 'auto_reply_paused' : 'paused_by_owner',
+        conclusion: 'handed_to_owner',
+      });
+      return {
+        allowed: true,
+        deduplicated: Boolean(authResult.deduplicated),
+        route_used: 'none',
+        matched_trigger: null,
+        reply_text: '',
+        affective_analysis: {
+          ...analyzeAffectAndBehavior({
+            text: params.messageText,
+            businessMode,
+            responseLanguage,
+            matchedIntent: null,
+          }),
+          allIntents: [],
+          matchAlgorithm: null,
+          matchConfidence: 0,
+          matchedTrigger: null,
+          entities: { orderId: null, email: null, phone: null, timePreference: null, budgetMention: null },
+        },
+        interactive_options: [],
+        suppress_buttons: true,
+        allow_news_links: false,
+        should_reply: false,
+        skip_reason: suppression.reason,
+        message_analysis: pauseAnalysis,
+        payment_qr_url: null,
+        remaining_quota: authResult.remaining_quota ?? 0,
+        messages_used_this_cycle: authResult.messages_used_this_cycle ?? 0,
+        monthly_message_limit: authResult.monthly_message_limit ?? 0,
+      };
+    }
+  }
 
   if (!authResult.allowed) {
     const matchInfo = matchKeywordIntelligent(params.messageText, []);
@@ -1103,6 +1170,88 @@ export async function executeChannelReply(params: {
   let nextTopic: ConversationTopic | undefined;
   let nextRecommendedTitles: string[] | undefined;
 
+  // Business-channel catalog lookup: fuzzy/pattern product search, categories, budget filters, and Google market info.
+  // Never runs in General mode and never allows external customers to execute add_product commands.
+  if (!replyText && !isGeneralMode && authResult.user_id) {
+    const tenantCatalog = getBusinessCatalog(`user:${authResult.user_id}`);
+    if (tenantCatalog.products.length > 0 || tenantCatalog.categories.length > 0) {
+      const prodIntent = detectBusinessProductIntent(params.messageText, tenantCatalog, currency);
+      const waLang: 'en' | 'hi-Latn' | 'hi' | 'es' =
+        affectBase.targetLanguage === 'hi' ||
+        affectBase.targetLanguage === 'hi-Latn' ||
+        affectBase.targetLanguage === 'es'
+          ? affectBase.targetLanguage
+          : 'en';
+
+      if (prodIntent.kind === 'list_categories') {
+        const catResp = formatCatalogCategoriesReply(tenantCatalog, waLang);
+        replyText = catResp.reply;
+        interactiveOptions = interactiveEnabled
+          ? catResp.quickReplies.map((qr) => ({ id: qr.id, label: qr.label, payload: qr.text }))
+          : [];
+        routeUsed = 'ai_agent';
+      } else if (prodIntent.kind === 'list_products') {
+        const allTop = tenantCatalog.products.slice(0, 5).map((p) => ({
+          product: p,
+          score: 1,
+          matchedBy: 'category' as const,
+          evidence: p.categoryName,
+        }));
+        const prodResp = formatProductSearchReply({
+          matches: allTop,
+          query: 'our catalog',
+          language: waLang,
+          catalog: tenantCatalog,
+        });
+        replyText = prodResp.reply;
+        allowNewsLinks = prodResp.hasLinks;
+        interactiveOptions = interactiveEnabled
+          ? prodResp.quickReplies.map((qr) => ({ id: qr.id, label: qr.label, payload: qr.text }))
+          : [];
+        routeUsed = 'ai_agent';
+      } else if (prodIntent.kind === 'google_product_fetch' && prodIntent.googleQuery) {
+        const gItems = await fetchGoogleProductInfo({ query: prodIntent.googleQuery, maxItems: 2 });
+        const localHits = matchProductsInCatalog(prodIntent.googleQuery, tenantCatalog, { limit: 2 }).filter(
+          (m) => m.matchedBy !== 'category' && m.score >= 0.65
+        );
+        replyText = formatGoogleProductLookupReply(gItems, {
+          query: prodIntent.googleQuery,
+          language: waLang,
+          inCatalogCount: localHits.length,
+        });
+        allowNewsLinks = gItems.length > 0;
+        interactiveOptions = [];
+        suppressButtons = true;
+        routeUsed = 'ai_agent';
+      } else if (
+        prodIntent.kind === 'product_search' ||
+        prodIntent.kind === 'browse_category' ||
+        prodIntent.kind === 'price_check'
+      ) {
+        const matches = matchProductsInCatalog(params.messageText, tenantCatalog, {
+          limit: 4,
+          onlyInStock: prodIntent.onlyInStock,
+          maxPrice: prodIntent.maxPrice,
+          minPrice: prodIntent.minPrice,
+        });
+        if (matches.length > 0 || prodIntent.maxPrice !== null || prodIntent.minPrice !== null) {
+          const prodResp = formatProductSearchReply({
+            matches,
+            query: prodIntent.query,
+            language: waLang,
+            catalog: tenantCatalog,
+          });
+          replyText = prodResp.reply;
+          allowNewsLinks = prodResp.hasLinks;
+          interactiveOptions = interactiveEnabled
+            ? prodResp.quickReplies.map((qr) => ({ id: qr.id, label: qr.label, payload: qr.text }))
+            : [];
+          routeUsed = 'ai_agent';
+        }
+      }
+    }
+  }
+
   // In General mode, ALWAYS route through the pure human conversational engine
   // (never leak business keyword rules, business AI tools, or business buttons).
   const shouldUseConversationalForSocial =
@@ -1321,6 +1470,15 @@ export async function executeChannelReply(params: {
         emotion: extractedKnowledge.emotion,
         recommendedTitles: nextRecommendedTitles,
         contributeToShared: true,
+      });
+    }
+    if (authResult.user_id) {
+      recordContextTransition(`user:${authResult.user_id}`, {
+        mode: isGeneralMode ? 'general' : 'business',
+        topic: allowNewsLinks ? 'news' : nextTopic === 'gk' ? 'india_states' : nextTopic || 'casual_chat',
+        emotion: extractedKnowledge.emotion,
+        outcome: allowNewsLinks ? 'news_grounded' : 'answered',
+        conclusion: interactiveOptions.length > 0 ? 'followup_likely' : 'resolved',
       });
     }
   }

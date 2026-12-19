@@ -20,6 +20,7 @@ export interface GowaQrOrStatusResult {
 export interface GowaDeviceStatusResult {
   status: 'CONNECTED' | 'QR_READY' | 'DISCONNECTED';
   phone_number: string | null;
+  unlinked?: boolean;
 }
 
 export const MIN_QR_HOLD_SECONDS = 120; // Hold active QR steady for at least 2 minutes
@@ -300,6 +301,23 @@ export function extractGowaDeviceStatus(
   const phone = jidPhone || rawPhoneField || fallbackPhone;
 
   return { connected, phone };
+}
+
+function isExplicitlyUnlinkedPayload(
+  payload: Record<string, unknown>,
+  gowaDeviceId?: string,
+  hasExistingPhone?: boolean
+): boolean {
+  const results = selectGowaStatusObject(payload, gowaDeviceId);
+  if (!results) return false;
+  const stateRaw = String(results.state ?? results.status ?? results.connection_status ?? '')
+    .trim()
+    .toLowerCase();
+  if (/^(?:logged_out|loggedout|unpaired|revoked)$/.test(stateRaw)) return true;
+  if (/^(?:disconnected|closed)$/.test(stateRaw) && hasExistingPhone) return true;
+  const loggedInFlag = parseOptionalBooleanFlag(results.is_logged_in ?? results.logged_in);
+  if (loggedInFlag === false && hasExistingPhone) return true;
+  return false;
 }
 
 function detectImageMimeFromBytes(buf: Buffer): string | null {
@@ -584,6 +602,25 @@ export async function checkGowaDeviceStatus(
     return null;
   };
 
+  let sawDeviceNotFound = false;
+  const key = deviceKey(ctx, gowaDeviceId);
+  const isActivelyPairing = Boolean(activeCode(key) || qrSessionCache.has(key));
+
+  const toOfflineResult = (
+    payload: Record<string, unknown>,
+    parsed: { phone: string | null }
+  ): GowaDeviceStatusResult => {
+    const shouldUnlink =
+      !isActivelyPairing &&
+      isExplicitlyUnlinkedPayload(payload, gowaDeviceId, Boolean(currentPhone));
+    if (shouldUnlink) {
+      clearGowaQrCache(gowaDeviceId);
+      clearDevicePairing(ctx, gowaDeviceId);
+      return { status: 'DISCONNECTED', phone_number: null, unlinked: true };
+    }
+    return { status: 'QR_READY', phone_number: parsed.phone };
+  };
+
   try {
     const statusResp = await requestGowaJson(ctx, `/devices/${encodedId}/status`, { method: 'GET' });
     const parsed = extractGowaDeviceStatus(statusResp, currentPhone, gowaDeviceId);
@@ -592,11 +629,12 @@ export async function checkGowaDeviceStatus(
       const hydratedPhone = await hydrateConnectedPhone(parsed.phone);
       return { status: 'CONNECTED', phone_number: hydratedPhone };
     }
-    return { status: 'QR_READY', phone_number: parsed.phone };
+    return toOfflineResult(statusResp, parsed);
   } catch (err) {
     if (!(err instanceof GowaHttpError) || ![400, 404, 405, 501].includes(err.status)) {
       throw err;
     }
+    if (err.status === 404) sawDeviceNotFound = true;
   }
 
   // Fallback for GOWA builds exposing GET /devices/:device_id or GET /app/devices
@@ -607,11 +645,12 @@ export async function checkGowaDeviceStatus(
       clearDevicePairing(ctx, gowaDeviceId);
       return { status: 'CONNECTED', phone_number: parsed.phone };
     }
-    return { status: 'QR_READY', phone_number: parsed.phone };
+    return toOfflineResult(devResp, parsed);
   } catch (err) {
     if (!(err instanceof GowaHttpError) || ![400, 404, 405, 501].includes(err.status)) {
       throw err;
     }
+    if (err.status === 404) sawDeviceNotFound = true;
   }
 
   try {
@@ -624,9 +663,21 @@ export async function checkGowaDeviceStatus(
       clearDevicePairing(ctx, gowaDeviceId);
       return { status: 'CONNECTED', phone_number: parsed.phone };
     }
-    return { status: 'QR_READY', phone_number: parsed.phone };
+    // If GOWA returned a device list without this previously-linked deviceId, treat as unlinked
+    const selected = selectGowaStatusObject(appResp, gowaDeviceId);
+    if (!selected && sawDeviceNotFound && currentPhone && !isActivelyPairing) {
+      clearGowaQrCache(gowaDeviceId);
+      clearDevicePairing(ctx, gowaDeviceId);
+      return { status: 'DISCONNECTED', phone_number: null, unlinked: true };
+    }
+    return toOfflineResult(appResp, parsed);
   } catch (err) {
     if (err instanceof GowaHttpError && [400, 404, 405, 501].includes(err.status)) {
+      if ((err.status === 404 || sawDeviceNotFound) && currentPhone && !isActivelyPairing) {
+        clearGowaQrCache(gowaDeviceId);
+        clearDevicePairing(ctx, gowaDeviceId);
+        return { status: 'DISCONNECTED', phone_number: null, unlinked: true };
+      }
       return { status: 'QR_READY', phone_number: currentPhone };
     }
     throw err;

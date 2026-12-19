@@ -10,14 +10,24 @@ import {
   ChevronUp,
   Brain,
   Trash2,
+  Store,
+  ShieldCheck,
+  PauseCircle,
+  PlayCircle,
+  Network,
 } from 'lucide-react';
+import type { BusinessCatalogSnapshot } from '../lib/businessCatalog';
+import { useLocale } from '../lib/LocaleContext';
+import { BusinessCatalogPanel } from './BusinessCatalogPanel';
+import { redactSecretFromText } from '../lib/privacyCrypto';
+import type { ContextGraphSnapshot } from '../lib/contextGraph';
 import type {
   ConversationTopic,
   SharedKnowledgeSnapshot,
   UserEmotion,
   UserKnowledgeProfile,
 } from '../lib/conversationMemory';
-import { ApiError, api, type WhatsAppDevice } from '../lib/api';
+import { ApiError, api, type PrivacyStatusSnapshot, type WhatsAppDevice } from '../lib/api';
 import {
   ASSISTANT_EMOJI_OPTIONS,
   ASSISTANT_TONE_OPTIONS,
@@ -52,7 +62,7 @@ interface ConversationalAssistantViewProps {
   userId: string;
 }
 
-const QUICK_PROMPTS = [
+const GENERAL_QUICK_PROMPTS = [
   { label: 'Latest OTT picks', text: 'Recommend latest OTT web series' },
   { label: 'Bored, suggest a show', text: "I'm bored, suggest something good to watch" },
   { label: 'Hindi comedy OTT', text: 'Best Hindi comedy show on OTT' },
@@ -65,6 +75,16 @@ const QUICK_PROMPTS = [
   { label: 'ok', text: 'ok' },
 ];
 
+const BUSINESS_QUICK_PROMPTS = [
+  { label: 'Browse categories', text: 'Show categories' },
+  { label: 'All products', text: 'Show all products' },
+  { label: 'Fuzzy: earbds', text: 'earbds price?' },
+  { label: 'Hinglish: joote', text: 'joote dikhao' },
+  { label: 'Under 1500', text: 'Products under 1500' },
+  { label: 'Google: iPhone 16', text: 'Google iPhone 16 price' },
+  { label: 'Add product example', text: 'add product Smart Lamp category Home & Living price 799 stock in desc Touch dimmer LED lamp' },
+];
+
 const SKIP_REASON_LABELS: Record<string, string> = {
   EMOJI_ONLY: 'Emoji-only reaction',
   PUNCTUATION_ONLY: 'Punctuation only',
@@ -73,6 +93,9 @@ const SKIP_REASON_LABELS: Record<string, string> = {
   ACKNOWLEDGEMENT_ONLY: 'Acknowledgement only',
   CLOSING_FOLLOWUP: 'Conversation already closed',
   LOW_CONVERSATIONAL_WEIGHT: 'Low conversational intent',
+  USER_RESPONDED_TAKEOVER: 'Bot yielded — you already replied',
+  AUTO_REPLY_PAUSED: 'Auto-reply is OFF',
+  CHAT_PAUSED: 'Chat paused',
 };
 
 function renderMessageWithNewsLinks(text: string, isUser: boolean) {
@@ -177,12 +200,20 @@ export function ConversationalAssistantView({
       return { ...DEFAULT_ASSISTANT_PERSONA };
     }
   });
+  const { currency } = useLocale();
+  const [assistantMode, setAssistantMode] = useState<'general' | 'business'>('general');
+  const [catalog, setCatalog] = useState<BusinessCatalogSnapshot | null>(null);
+  const [showCatalog, setShowCatalog] = useState(false);
   const [selectedChannelId, setSelectedChannelId] = useState<string>('');
   const [showSettings, setShowSettings] = useState(false);
   const [showMemory, setShowMemory] = useState(false);
   const [userMemory, setUserMemory] = useState<UserKnowledgeProfile | null>(null);
   const [sharedKnowledge, setSharedKnowledge] = useState<SharedKnowledgeSnapshot | null>(null);
+  const [contextGraph, setContextGraph] = useState<ContextGraphSnapshot | null>(null);
+  const [privacyStatus, setPrivacyStatus] = useState<PrivacyStatusSnapshot | null>(null);
+  const [togglingTakeover, setTogglingTakeover] = useState(false);
   const [clearingMemory, setClearingMemory] = useState(false);
+  const [clearingGraph, setClearingGraph] = useState(false);
   const [sessionId, setSessionId] = useState<string>(() => makeSessionId());
   const [messages, setMessages] = useState<ChatMessage[]>(() => [
     {
@@ -217,6 +248,27 @@ export function ConversationalAssistantView({
         setSharedKnowledge(res.shared_knowledge);
       })
       .catch(() => {});
+    api
+      .getBusinessCatalog()
+      .then((res) => {
+        if (!active) return;
+        setCatalog(res);
+      })
+      .catch(() => {});
+    api
+      .getPrivacySettings()
+      .then((res) => {
+        if (!active) return;
+        setPrivacyStatus(res.status);
+      })
+      .catch(() => {});
+    api
+      .getContextGraph()
+      .then((res) => {
+        if (!active) return;
+        setContextGraph(res.graph);
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -241,10 +293,11 @@ export function ConversationalAssistantView({
 
     setError(null);
     setDraft('');
+    const displayText = redactSecretFromText(text);
     const userMsg: ChatMessage = {
       id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       role: 'user',
-      text,
+      text: displayText,
       timestamp: formatTime(),
     };
     setMessages((prev) => [...prev, userMsg]);
@@ -256,7 +309,18 @@ export function ConversationalAssistantView({
         session_id: sessionId,
         channel_id: selectedChannelId || undefined,
         persona,
+        mode: assistantMode,
+        currency,
       });
+      if (res.catalog) {
+        setCatalog(res.catalog);
+      }
+      if (res.privacy_status) {
+        setPrivacyStatus(res.privacy_status);
+      }
+      if (res.context_graph) {
+        setContextGraph(res.context_graph);
+      }
       if (res.should_reply === false || !res.reply.trim()) {
         const reasonText =
           (res.skip_reason && SKIP_REASON_LABELS[res.skip_reason]) || 'No reply needed';
@@ -344,6 +408,68 @@ export function ConversationalAssistantView({
     }
   }
 
+  async function handleClearContextGraph() {
+    if (clearingGraph) return;
+    setClearingGraph(true);
+    try {
+      const res = await api.clearContextGraph();
+      setContextGraph(res.graph);
+    } catch {
+      // Ignore transient failure
+    } finally {
+      setClearingGraph(false);
+    }
+  }
+
+  const isCurrentChatPaused = Boolean(
+    privacyStatus?.pausedChats?.some(
+      (c) => c.scopeKey === 'assistant' && c.contactKey === sessionId
+    )
+  );
+
+  async function handleToggleTakeover() {
+    if (togglingTakeover) return;
+    setTogglingTakeover(true);
+    setError(null);
+    try {
+      const action = isCurrentChatPaused ? 'resume' : 'pause';
+      const res = await api.updateChatTakeover({
+        action,
+        scope_key: 'assistant',
+        contact_key: sessionId,
+        reason: 'owner_replied',
+      });
+      setPrivacyStatus(res.status);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not update chat pause state.');
+    } finally {
+      setTogglingTakeover(false);
+    }
+  }
+
+  function handleSwitchMode(nextMode: 'general' | 'business') {
+    if (nextMode === assistantMode) return;
+    setAssistantMode(nextMode);
+    setError(null);
+    setShowSettings(false);
+    setShowMemory(false);
+    setShowCatalog(nextMode === 'business');
+    setSessionId(makeSessionId());
+    setMessages([
+      {
+        id: `welcome_${Date.now()}`,
+        role: 'assistant',
+        text:
+          nextMode === 'business'
+            ? `Business & Seller mode active! Browse categories, search products (even with typos or Hinglish like "earbds" or "joote"), filter by budget ("under 1500"), check Google market updates ("Google iPhone 16"), or add items right in chat with "add product Name category Cat price 499".`
+            : `Hi there! I'm ${persona.assistantName}. Ask me for latest OTT recommendations matched to your mood, India & world knowledge, or Google News — zero business clutter.`,
+        moment: 'greeting',
+        timestamp: formatTime(),
+      },
+    ]);
+  }
+
+  const activeQuickPrompts = assistantMode === 'business' ? BUSINESS_QUICK_PROMPTS : GENERAL_QUICK_PROMPTS;
   const lastUserMessage = [...messages].reverse().find((m) => m.role === 'user')?.text || '';
 
   return (
@@ -353,7 +479,7 @@ export function ConversationalAssistantView({
         aria-label="Conversational assistant settings"
         className="bg-white border border-slate-200 rounded-2xl overflow-hidden"
       >
-        <div className="px-4 py-3.5 sm:px-6 sm:py-4 flex items-center justify-between gap-3">
+        <div className="px-4 py-3.5 sm:px-6 sm:py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <div className="h-10 w-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
               <Sparkles className="h-5 w-5" aria-hidden="true" />
@@ -361,23 +487,83 @@ export function ConversationalAssistantView({
             <div className="min-w-0">
               <h2 className="font-display text-base sm:text-lg font-semibold text-slate-900 truncate">
                 {persona.assistantName}
-                <span className="hidden sm:inline"> · Personal Assistant</span>
+                <span className="hidden sm:inline">
+                  {assistantMode === 'business' ? ' · Seller Assistant' : ' · Personal Assistant'}
+                </span>
               </h2>
               <p className="text-xs text-slate-500 truncate">
-                <span className="sm:hidden">English &amp; Hinglish chat</span>
+                <span className="sm:hidden">
+                  {assistantMode === 'business'
+                    ? 'Products, categories & Google lookup'
+                    : 'English & Hinglish chat'}
+                </span>
                 <span className="hidden sm:inline">
-                  Warm, human-like replies that remember context and never repeat.
+                  {assistantMode === 'business'
+                    ? 'Fuzzy product search, categories, chat-to-add items, and Google market info.'
+                    : 'Warm, human-like replies that remember context and never repeat.'}
                 </span>
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-2 flex-wrap">
+            <div
+              role="group"
+              aria-label="Assistant mode"
+              className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-0.5 gap-0.5"
+            >
+              <button
+                type="button"
+                onClick={() => handleSwitchMode('general')}
+                className={`min-h-[38px] px-2.5 sm:px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                  assistantMode === 'general'
+                    ? 'bg-white text-emerald-800 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                General
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSwitchMode('business')}
+                className={`min-h-[38px] inline-flex items-center gap-1 px-2.5 sm:px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                  assistantMode === 'business'
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Store className="h-3.5 w-3.5" aria-hidden="true" />
+                Business
+              </button>
+            </div>
+            {assistantMode === 'business' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCatalog((prev) => !prev);
+                  setShowSettings(false);
+                  setShowMemory(false);
+                }}
+                aria-expanded={showCatalog}
+                aria-label="Products and categories catalog"
+                className={`min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border px-2.5 sm:px-3 text-xs font-semibold cursor-pointer ${
+                  showCatalog
+                    ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Store className="h-4 w-4" aria-hidden="true" />
+                <span className="hidden sm:inline">
+                  Catalog ({catalog?.products.length ?? 0})
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
                 setShowMemory((prev) => !prev);
                 setShowSettings(false);
+                setShowCatalog(false);
               }}
               aria-expanded={showMemory}
               aria-label="Memory and insights"
@@ -395,6 +581,7 @@ export function ConversationalAssistantView({
               onClick={() => {
                 setShowSettings((prev) => !prev);
                 setShowMemory(false);
+                setShowCatalog(false);
               }}
               aria-expanded={showSettings}
               className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 sm:px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
@@ -419,6 +606,15 @@ export function ConversationalAssistantView({
             </button>
           </div>
         </div>
+
+        {showCatalog && assistantMode === 'business' && (
+          <BusinessCatalogPanel
+            catalog={catalog}
+            currency={currency}
+            onCatalogChange={setCatalog}
+            onQuickPrompt={(text) => void sendMessage(text)}
+          />
+        )}
 
         {showMemory && (
           <div
@@ -507,6 +703,62 @@ export function ConversationalAssistantView({
                   <p className="text-xs text-slate-400">As people chat, popular shows, genres, and safe tips will appear here to help future conversations.</p>
                 )}
               </div>
+            </div>
+
+            {/* Privacy-Safe Weighted Context Graph Summary */}
+            <div
+              data-testid="context-graph-card"
+              className="rounded-xl border border-emerald-200 bg-white p-3.5 space-y-2.5"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Network className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />
+                  <div>
+                    <div className="text-[11px] font-semibold text-slate-900">
+                      Context Graph Summary (Zero Raw Text)
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Learns only abstract topics, tone, and outcomes — no personal details or original messages are stored.
+                    </p>
+                  </div>
+                </div>
+                {contextGraph && contextGraph.totalInteractions > 0 && (
+                  <button
+                    type="button"
+                    disabled={clearingGraph}
+                    onClick={() => void handleClearContextGraph()}
+                    className="min-h-[32px] shrink-0 rounded-lg border border-slate-200 bg-slate-50 px-2 text-[11px] font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer disabled:opacity-50"
+                  >
+                    Clear graph
+                  </button>
+                )}
+              </div>
+
+              <p className="text-xs text-slate-800 bg-slate-50 border border-slate-100 rounded-lg px-3 py-2">
+                {contextGraph?.summary ||
+                  'No context signals learned yet. Only abstract topics and outcomes are kept — never raw text.'}
+              </p>
+
+              {contextGraph && contextGraph.totalInteractions > 0 && (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-slate-600">
+                  <span>
+                    Responsiveness weight:{' '}
+                    <span className="font-semibold text-emerald-800 tabular-nums">
+                      {contextGraph.responsivenessWeight.toFixed(2)}
+                    </span>
+                  </span>
+                  {contextGraph.nextPredictions.length > 0 && (
+                    <span>
+                      Likely next:{' '}
+                      <span className="font-medium text-slate-900">
+                        {contextGraph.nextPredictions
+                          .map((p) => `${p.label} (${Math.round(p.probability * 100)}%)`)
+                          .join(' · ')}
+                      </span>
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -620,6 +872,54 @@ export function ConversationalAssistantView({
         aria-label="Assistant chat conversation"
         className="bg-white border border-slate-200 rounded-2xl flex flex-col overflow-hidden"
       >
+        {/* Compact Privacy & Human-Takeover Control Strip */}
+        <div className="px-3.5 py-2 sm:px-6 border-b border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex flex-wrap items-center gap-2 text-slate-600">
+            <span className="inline-flex items-center gap-1 font-semibold text-slate-800">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+              Auto-reply:{' '}
+              <span className={privacyStatus?.autoReplyEnabled === false ? 'text-amber-700' : 'text-emerald-700'}>
+                {privacyStatus?.autoReplyEnabled === false ? 'OFF' : 'ON'}
+              </span>
+            </span>
+            <span className="text-slate-300">·</span>
+            <span>
+              E2E key:{' '}
+              <span className="font-medium text-slate-800">
+                {privacyStatus?.encryption.unlocked
+                  ? `Locked (${privacyStatus.encryption.fingerprint})`
+                  : privacyStatus?.encryption.enabled
+                    ? 'Configured'
+                    : 'Not set'}
+              </span>
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={togglingTakeover}
+              onClick={() => void handleToggleTakeover()}
+              className={`min-h-[32px] inline-flex items-center gap-1 rounded-lg border px-2.5 text-[11px] font-semibold cursor-pointer disabled:opacity-50 ${
+                isCurrentChatPaused
+                  ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              {isCurrentChatPaused ? (
+                <>
+                  <PlayCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Resume Bot</span>
+                </>
+              ) : (
+                <>
+                  <PauseCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>I Replied (Pause Bot)</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
         <div
           ref={messagesContainerRef}
           data-testid="assistant-messages"
@@ -749,7 +1049,7 @@ export function ConversationalAssistantView({
                 {lastUserMessage.length > 18 ? '…' : ''}&rdquo; again
               </button>
             )}
-            {QUICK_PROMPTS.map((chip) => (
+            {activeQuickPrompts.map((chip) => (
               <button
                 key={chip.label}
                 type="button"

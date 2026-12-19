@@ -118,3 +118,31 @@ test('syncDeviceListWithGowa reconciles WhatsApp devices and leaves non-WhatsApp
   assert.equal(synced[2].connection_status, 'CONNECTED');
   assert.deepEqual(updates, ['wa-1:CONNECTED', 'wa-2:QR_READY']);
 });
+
+test('syncSingleDeviceWithGowa clears stale phone_number and triggers onUnlinked when GOWA reports DISCONNECTED', async () => {
+  const updates: Array<{ id: string; status: string; phone: string | null }> = [];
+  const unlinkedIds: string[] = [];
+  const connected = makeDevice({
+    id: 'wa-disc',
+    gowa_device_id: 'wa-session-old',
+    connection_status: 'CONNECTED',
+    phone_number: '919888877777',
+  });
+
+  const synced = await syncSingleDeviceWithGowa(connected, {
+    gowaEnabled: true,
+    checkStatus: async () => ({ status: 'DISCONNECTED', phone_number: null, unlinked: true }),
+    updateConnection: async (id, status, phone) => {
+      updates.push({ id, status, phone });
+    },
+    onUnlinked: (gowaId) => {
+      unlinkedIds.push(gowaId);
+    },
+  });
+
+  assert.equal(synced.connection_status, 'DISCONNECTED');
+  assert.equal(synced.phone_number, null);
+  assert.deepEqual(updates, [{ id: 'wa-disc', status: 'DISCONNECTED', phone: null }]);
+  assert.deepEqual(unlinkedIds, ['wa-session-old']);
+});
+

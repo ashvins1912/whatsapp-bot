@@ -7,14 +7,14 @@ import crypto from 'node:crypto';
 import express from 'express';
 import QRCode from 'qrcode';
 import { countUserDevices, createDeviceRecord, deleteDeviceRecord, findChannelWithSecretsBySlug, findUserDevice, getSubscriptionByUserId, listMessageLogs, listUserDevices, recordSecurityEvent, updateDeviceConfig, updateDeviceConnection } from '../db';
-import { checkGowaDeviceStatus, ensureGowaDeviceRegistered, fetchGowaQrOrStatus, logoutAndDeleteGowaDevice, MIN_QR_HOLD_SECONDS, requestGowaPairingCode } from '../gowaClient';
+import { checkGowaDeviceStatus, clearGowaQrCache, ensureGowaDeviceRegistered, fetchGowaQrOrStatus, logoutAndDeleteGowaDevice, MIN_QR_HOLD_SECONDS, requestGowaPairingCode } from '../gowaClient';
 import { canAddDevice, isValidChannelType, sanitizeGowaDeviceId, validateDeviceConfigForPlan, type ChannelType, type KeywordRule } from '../../src/lib/quotaRules';
 import { type ChannelCredentialsConfig } from '../../src/lib/channelHelpers';
 import { isValidUuid } from '../../src/lib/securityRules';
 import { isValidBotResponseLanguage, isValidBusinessMode } from '../../src/lib/affectiveEngine';
 
 import { GOWA_BASE_URL, type AuthedRequest, sandboxPairedDevices, getIpHash, getGowaContext, authMiddleware, resolveRequestCurrency } from '../runtime';
-import { syncDeviceListWithGowa } from '../services/gowaStatusSync';
+import { syncDeviceListWithGowa, syncSingleDeviceWithGowa } from '../services/gowaStatusSync';
 
 function getGowaStatusSyncDeps() {
   return {
@@ -22,6 +22,7 @@ function getGowaStatusSyncDeps() {
     checkStatus: (gowaDeviceId: string, currentPhone: string | null) =>
       checkGowaDeviceStatus(getGowaContext(), gowaDeviceId, currentPhone),
     updateConnection: updateDeviceConnection,
+    onUnlinked: (gowaDeviceId: string) => clearGowaQrCache(gowaDeviceId),
   };
 }
 
@@ -230,17 +231,25 @@ export function registerDevicesRoutes(app: express.Express) {
           device.gowa_device_id,
           device.phone_number
         );
+        const shouldUnlink = gowaState.status === 'DISCONNECTED' || gowaState.unlinked === true;
+        const nextPhone = shouldUnlink ? null : gowaState.phone_number ?? device.phone_number;
+        if (shouldUnlink) {
+          clearGowaQrCache(device.gowa_device_id);
+        }
         if (
           gowaState.status !== device.connection_status ||
-          (gowaState.phone_number && gowaState.phone_number !== device.phone_number)
+          (shouldUnlink
+            ? device.phone_number !== null
+            : Boolean(gowaState.phone_number && gowaState.phone_number !== device.phone_number))
         ) {
-          await updateDeviceConnection(device.id, gowaState.status, gowaState.phone_number);
+          await updateDeviceConnection(device.id, gowaState.status, nextPhone);
         }
         return res.json({
           device_id: device.id,
           gowa_device_id: device.gowa_device_id,
           status: gowaState.status,
-          phone_number: gowaState.phone_number,
+          phone_number: nextPhone,
+          unlinked: shouldUnlink,
           gowa_mode: 'live',
         });
       }
@@ -251,13 +260,48 @@ export function registerDevicesRoutes(app: express.Express) {
       return res.json({
         device_id: device.id,
         gowa_device_id: device.gowa_device_id,
-        status: isConnected ? 'CONNECTED' : 'QR_READY',
-        phone_number: phone,
+        status: isConnected ? 'CONNECTED' : device.connection_status === 'DISCONNECTED' ? 'DISCONNECTED' : 'QR_READY',
+        phone_number: isConnected ? phone : null,
+        unlinked: !isConnected && device.connection_status === 'DISCONNECTED',
         gowa_mode: 'sandbox',
       });
     } catch (err: unknown) {
       const e = err as Error & { status?: number };
       return res.status(e.status || 502).json({ error: e.message || 'Failed to check device status' });
+    }
+  });
+
+  // Explicit consistency check to reconcile a single WhatsApp device with GOWA
+  app.post('/api/devices/:deviceId/sync-status', authMiddleware, async (req: AuthedRequest, res) => {
+    const deviceId = String(req.params.deviceId || '');
+    if (!isValidUuid(deviceId)) {
+      return res.status(400).json({ error: 'Invalid device identifier' });
+    }
+
+    try {
+      const device = await findUserDevice(deviceId, req.user!.id);
+      if (!device) {
+        return res.status(404).json({ error: 'Device not found' });
+      }
+      if (device.channel_type !== 'WHATSAPP_GOWA') {
+        return res.json({ device, gowa_mode: GOWA_BASE_URL ? 'live' : 'sandbox', unlinked: false });
+      }
+      if (GOWA_BASE_URL) {
+        const synced = await syncSingleDeviceWithGowa(device, getGowaStatusSyncDeps());
+        return res.json({
+          device: synced,
+          gowa_mode: 'live',
+          unlinked: synced.connection_status === 'DISCONNECTED',
+        });
+      }
+      return res.json({
+        device,
+        gowa_mode: 'sandbox',
+        unlinked: device.connection_status === 'DISCONNECTED',
+      });
+    } catch (err: unknown) {
+      const e = err as Error & { status?: number };
+      return res.status(e.status || 502).json({ error: e.message || 'Failed to sync device status' });
     }
   });
 

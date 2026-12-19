@@ -89,7 +89,8 @@ test('self-message "9674222014 payment due amount of 100" confirms to self first
     created.user.id,
     'wa-test-device',
     'WHATSAPP_GOWA',
-    'CONNECTED'
+    'CONNECTED',
+    { business_mode: 'support' }
   );
   await db.updateDeviceConnection(device.id, 'CONNECTED', '+919876543210');
 

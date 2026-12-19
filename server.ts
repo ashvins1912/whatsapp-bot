@@ -22,6 +22,8 @@ import { registerCommerceRoutes } from './server/controllers/commerce';
 import { registerMessagingRoutes } from './server/controllers/messaging';
 import { registerOwnerCommandRoutes } from './server/controllers/ownerCommands';
 import { registerAssistantRoutes } from './server/controllers/assistant';
+import { registerCatalogRoutes } from './server/controllers/catalog';
+import { registerPrivacyRoutes } from './server/controllers/privacy';
 
 async function startServer() {
   const dbInfo = await initDatabase();
@@ -127,6 +129,8 @@ async function startServer() {
   registerMessagingRoutes(app);
   registerOwnerCommandRoutes(app);
   registerAssistantRoutes(app);
+  registerCatalogRoutes(app);
+  registerPrivacyRoutes(app);
 
   app.get('/api/metrics', async (req, res) => {
     const token=process.env.METRICS_TOKEN||INTERNAL_N8N_SECRET;

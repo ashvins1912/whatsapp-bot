@@ -544,8 +544,19 @@ export const api = {
       gowa_device_id: string;
       status: 'CONNECTED' | 'QR_READY' | 'DISCONNECTED';
       phone_number: string | null;
+      unlinked?: boolean;
       gowa_mode: 'live' | 'sandbox';
     }>(`/api/devices/${encodeURIComponent(deviceId)}/status`);
+  },
+
+  async syncDeviceStatus(deviceId: string) {
+    return request<{
+      device: WhatsAppDevice;
+      unlinked: boolean;
+      gowa_mode: 'live' | 'sandbox';
+    }>(`/api/devices/${encodeURIComponent(deviceId)}/sync-status`, {
+      method: 'POST',
+    });
   },
 
   async requestPairingCode(deviceId: string, phone: string) {
@@ -785,6 +796,8 @@ export const api = {
     session_id: string;
     channel_id?: string;
     persona: AssistantPersonaConfig;
+    mode?: 'general' | 'business';
+    currency?: SupportedCurrencyCode;
   }) {
     return request<{
       reply: string;
@@ -806,9 +819,100 @@ export const api = {
       topic?: import('./conversationMemory').ConversationTopic;
       user_memory?: import('./conversationMemory').UserKnowledgeProfile | null;
       shared_knowledge?: import('./conversationMemory').SharedKnowledgeSnapshot;
+      catalog_updated?: boolean;
+      catalog?: import('./businessCatalog').BusinessCatalogSnapshot;
+      product_matches?: import('./businessCatalog').ProductMatchResult[];
+      privacy_status?: PrivacyStatusSnapshot;
+      context_graph?: import('./contextGraph').ContextGraphSnapshot;
     }>('/api/assistant/chat', {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  },
+
+  async getBusinessCatalog() {
+    return request<import('./businessCatalog').BusinessCatalogSnapshot>('/api/catalog');
+  },
+
+  async seedBusinessCatalog(currency: SupportedCurrencyCode = 'INR') {
+    return request<import('./businessCatalog').BusinessCatalogSnapshot>('/api/catalog/seed', {
+      method: 'POST',
+      body: JSON.stringify({ currency }),
+    });
+  },
+
+  async saveCatalogCategory(payload: {
+    id?: string;
+    name: string;
+    description?: string;
+    aliases?: string[];
+  }) {
+    return request<{
+      category: import('./businessCatalog').CatalogCategory;
+      catalog: import('./businessCatalog').BusinessCatalogSnapshot;
+    }>('/api/catalog/categories', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteCatalogCategory(id: string) {
+    return request<{
+      deleted: boolean;
+      catalog: import('./businessCatalog').BusinessCatalogSnapshot;
+    }>(`/api/catalog/categories/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async saveCatalogProduct(payload: {
+    id?: string;
+    name: string;
+    categoryId?: string;
+    categoryName?: string;
+    price: number;
+    currency: SupportedCurrencyCode;
+    unit?: string;
+    sku?: string;
+    stockStatus?: import('./businessCatalog').StockStatus;
+    description?: string;
+    tags?: string[];
+    variants?: string[];
+  }) {
+    return request<{
+      product: import('./businessCatalog').CatalogProduct;
+      catalog: import('./businessCatalog').BusinessCatalogSnapshot;
+    }>('/api/catalog/products', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteCatalogProduct(id: string) {
+    return request<{
+      deleted: boolean;
+      catalog: import('./businessCatalog').BusinessCatalogSnapshot;
+    }>(`/api/catalog/products/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async matchCatalogProducts(query: string) {
+    return request<{
+      matches: import('./businessCatalog').ProductMatchResult[];
+    }>('/api/catalog/match', {
+      method: 'POST',
+      body: JSON.stringify({ query }),
+    });
+  },
+
+  async fetchGoogleProduct(query: string) {
+    return request<{
+      query: string;
+      items: import('./businessCatalog').GoogleProductNewsItem[];
+    }>('/api/catalog/google-fetch', {
+      method: 'POST',
+      body: JSON.stringify({ query }),
     });
   },
 
@@ -834,4 +938,99 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
+
+  async getPrivacySettings() {
+    return request<{
+      status: PrivacyStatusSnapshot;
+      commands: Array<{ command: string; description: string }>;
+    }>('/api/privacy/settings');
+  },
+
+  async updatePrivacySettings(patch: {
+    autoReplyEnabled?: boolean;
+    autoPauseOnOwnerReply?: boolean;
+    ownerTakeoverCooldownMinutes?: number;
+    zeroPlaintextLogs?: boolean;
+  }) {
+    return request<{ status: PrivacyStatusSnapshot }>('/api/privacy/settings', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  async setPrivacyEncryptionKey(passphrase: string) {
+    return request<{ status: PrivacyStatusSnapshot }>('/api/privacy/key', {
+      method: 'POST',
+      body: JSON.stringify({ passphrase }),
+    });
+  },
+
+  async clearPrivacyEncryptionKey() {
+    return request<{ status: PrivacyStatusSnapshot }>('/api/privacy/key', {
+      method: 'DELETE',
+    });
+  },
+
+  async testPrivacyEncryptionRoundtrip() {
+    return request<{
+      ok: boolean;
+      algorithm: string;
+      fingerprint: string | null;
+      grover_margin_bits: number;
+      envelope_preview: string;
+    }>('/api/privacy/test-roundtrip', {
+      method: 'POST',
+    });
+  },
+
+  async updateChatTakeover(payload: {
+    action: 'pause' | 'resume';
+    scope_key: string;
+    contact_key: string;
+    reason?: 'owner_replied' | 'manual_pause';
+    cooldown_minutes?: number;
+  }) {
+    return request<{ status: PrivacyStatusSnapshot }>('/api/privacy/takeover', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getContextGraph() {
+    return request<{ graph: import('./contextGraph').ContextGraphSnapshot }>(
+      '/api/privacy/context-graph'
+    );
+  },
+
+  async clearContextGraph() {
+    return request<{ graph: import('./contextGraph').ContextGraphSnapshot }>(
+      '/api/privacy/context-graph',
+      { method: 'DELETE' }
+    );
+  },
 };
+
+export interface PrivacyStatusSnapshot {
+  autoReplyEnabled: boolean;
+  autoPauseOnOwnerReply: boolean;
+  ownerTakeoverCooldownMinutes: number;
+  zeroPlaintextLogs: boolean;
+  encryption: {
+    enabled: boolean;
+    unlocked: boolean;
+    fingerprint: string | null;
+    strengthLabel: 'Weak' | 'Fair' | 'Strong' | 'Very Strong' | null;
+    estimatedBits: number;
+    groverMarginBits: number;
+    algorithm: 'AES-256-GCM + PBKDF2-SHA256';
+    updatedAt: string | null;
+  };
+  pausedChats: Array<{
+    scopeKey: string;
+    contactKey: string;
+    pausedAt: string;
+    expiresAt: string;
+    reason: 'owner_replied' | 'manual_pause';
+  }>;
+  updatedAt: string;
+}

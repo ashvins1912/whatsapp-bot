@@ -59,6 +59,7 @@ import { sendGowaPresentedReply, fetchGowaVoiceAudio } from '../gowaClient';
 import { GOWA_BASE_URL, VOICE_ENABLED, VOICE_URL, VOICE_INTERNAL_SECRET, getGowaContext } from '../runtime';
 import { resolveLocalCurrencyCode, type SupportedCurrencyCode } from '../../src/lib/geoCurrency';
 import { traced, trackedFetch } from '../telemetry';
+import { isChatSuppressedByOwner } from './privacyStateStore';
 
 function reply(status:number,body:{sent?:boolean;allowed?:boolean;deduplicated?:boolean;reason?:string;error?:string;state?:string}) {return {status,body};}
 export async function processInbound(payload:InboundJobPayload) {
@@ -112,6 +113,26 @@ export async function processInbound(payload:InboundJobPayload) {
           .join('\n')
           .slice(0, 1024);
       };
+
+      const ownerSuppression = !selfKeyword
+        ? isChatSuppressedByOwner(`user:${channel.device.user_id}`, device, sender)
+        : { suppressed: false as const };
+      if (ownerSuppression.suppressed) {
+        await transitionInboundDelivery(
+          device,
+          id,
+          state,
+          'SKIPPED',
+          undefined,
+          undefined,
+          ownerSuppression.reason || 'AUTO_REPLY_PAUSED'
+        );
+        return reply(200, {
+          allowed: true,
+          sent: false,
+          reason: ownerSuppression.reason || 'AUTO_REPLY_PAUSED',
+        });
+      }
 
       const isGeneralChannel = (channel.device.channel_summary?.business_mode || 'general') === 'general';
       const isNaturalText =

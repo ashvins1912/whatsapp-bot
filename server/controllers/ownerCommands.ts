@@ -48,6 +48,16 @@ import {
   parseOwnerConfirmationDecision,
   shouldConfirmOwnerCommandBatch,
 } from '../../src/lib/ownerCommands';
+import { parseSelfChatControlCommand } from '../../src/lib/privacyCrypto';
+import {
+  clearOwnerTakeover,
+  clearTenantEncryptionKey,
+  formatPrivacyStatusSummary,
+  getTenantPrivacyStatus,
+  recordOwnerTakeover,
+  setTenantEncryptionKey,
+  updateTenantPrivacySettings,
+} from '../services/privacyStateStore';
 
 const phoneJid = /^([1-9]\d{6,14})(?::\d+)?@s\.whatsapp\.net$/i;
 
@@ -186,6 +196,58 @@ export async function handleNormalizedOwnerCommand(body: Record<string, unknown>
             result.body.deduplicated === true,
             result.body.allowed !== false
           );
+        }
+      }
+
+      // 0b. Verified owner wrote directly inside a customer chat — pause bot replies for that customer!
+      if (chat !== owner && !text.startsWith('/')) {
+        const privacyStatus = getTenantPrivacyStatus(`user:${device.user_id}`);
+        if (privacyStatus.autoPauseOnOwnerReply) {
+          recordOwnerTakeover(`user:${device.user_id}`, deviceId, chat, { reason: 'owner_replied' });
+        }
+      }
+
+      // 0c. Self-chat privacy, auto-reply ON/OFF, pause/resume chat, and AES-256-GCM key commands
+      if (chat === owner && text) {
+        const control = parseSelfChatControlCommand(text);
+        if (control) {
+          if (!(await claimOwnerCommandKey(deviceId, id))) {
+            return outcome('OWNER_COMMAND_ALREADY_CLAIMED', true, false, true);
+          }
+          const tKey = `user:${device.user_id}`;
+          let msg = '';
+          if (control.kind === 'auto_reply_off') {
+            updateTenantPrivacySettings(tKey, { autoReplyEnabled: false });
+            msg = '✅ Auto-reply is now OFF (paused everywhere). Send "auto reply on" anytime to reactivate.';
+          } else if (control.kind === 'auto_reply_on') {
+            updateTenantPrivacySettings(tKey, { autoReplyEnabled: true });
+            msg = '✅ Auto-reply is now ON (active).';
+          } else if (control.kind === 'pause_chat' && control.targetPhone) {
+            recordOwnerTakeover(tKey, deviceId, control.targetPhone, {
+              reason: 'owner_replied',
+              cooldownMinutes: control.cooldownMinutes,
+            });
+            msg = `✅ Bot paused for +${control.targetPhone}.`;
+          } else if (control.kind === 'resume_chat' && control.targetPhone) {
+            clearOwnerTakeover(tKey, deviceId, control.targetPhone);
+            msg = `✅ Bot resumed for +${control.targetPhone}.`;
+          } else if (control.kind === 'set_key') {
+            try {
+              const st = setTenantEncryptionKey(tKey, control.secretKey || '');
+              msg = `🔐 Encryption key active (${st.encryption.algorithm}, ID ${st.encryption.fingerprint}, ~${st.encryption.groverMarginBits}-bit quantum margin). Your raw passphrase was NOT saved.`;
+            } catch (err) {
+              msg = `⚠️ ${err instanceof Error ? err.message : 'Please use a stronger key (8+ characters).'}`;
+            }
+          } else if (control.kind === 'clear_key') {
+            clearTenantEncryptionKey(tKey);
+            msg = '✅ Custom encryption key cleared from active memory.';
+          } else if (control.kind === 'privacy_status') {
+            msg = formatPrivacyStatusSummary(getTenantPrivacyStatus(tKey), 'en');
+          }
+          if (msg) {
+            await sendSelfMessage(msg, `owner-privacy:${id}`);
+            return outcome(`PRIVACY_${control.kind.toUpperCase()}`, true, true);
+          }
         }
       }
 

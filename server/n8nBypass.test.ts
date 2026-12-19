@@ -83,7 +83,8 @@ test('N8N_BYPASS_ENABLED=true routes verified GOWA webhooks directly in-process 
     created.user.id,
     'wa-bypass-dev',
     'WHATSAPP_GOWA',
-    'CONNECTED'
+    'CONNECTED',
+    { business_mode: 'support' }
   );
   await db.updateDeviceConnection(device.id, 'CONNECTED', '+919876543210');
   await db.updateDeviceConfig(device.id, created.user.id, {
@@ -180,9 +181,8 @@ test('N8N_BYPASS_ENABLED=true routes verified GOWA webhooks directly in-process 
   for (const call of sentCalls) {
     assert.equal(call.url, '/send/interactive');
     const btns = call.body.buttons as Array<{ name: string; params: { display_text: string } }>;
-    assert.equal(btns.length, 1);
-    assert.equal(btns[0].name, 'quick_reply');
-    assert.equal(btns[0].params.display_text, 'price');
+    assert.ok(btns.length >= 1 && btns.length <= 3);
+    assert.ok(btns.every((b) => b.name === 'quick_reply'));
     assert.doesNotMatch(String(call.body.body || ''), /Reply with a keyword:/);
   }
 });

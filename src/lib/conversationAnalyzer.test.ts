@@ -153,3 +153,30 @@ test('business mode still allows business tools and options on substantive busin
   assert.equal(result.allowBusinessFallback, true);
   assert.equal(result.allowBusinessTools, true);
 });
+
+test('Pass 0 hard suppression yields to owner reply or auto-reply pause in both General and Business modes', () => {
+  const ownerGeneral = analyzeConversationMessage({
+    text: 'Can you share latest India news?',
+    businessMode: 'general',
+    ownerAlreadyReplied: true,
+  });
+  assert.equal(ownerGeneral.shouldReply, false);
+  assert.equal(ownerGeneral.reason, 'USER_RESPONDED_TAKEOVER');
+
+  const pausedBusiness = analyzeConversationMessage({
+    text: 'What is the price of iPhone?',
+    businessMode: 'support',
+    autoReplyPaused: true,
+  });
+  assert.equal(pausedBusiness.shouldReply, false);
+  assert.equal(pausedBusiness.reason, 'AUTO_REPLY_PAUSED');
+
+  const chatPaused = analyzeConversationMessage({
+    text: 'Hello are you open?',
+    businessMode: 'support',
+    chatPaused: true,
+  });
+  assert.equal(chatPaused.shouldReply, false);
+  assert.equal(chatPaused.reason, 'CHAT_PAUSED');
+});
+
