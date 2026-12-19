@@ -18,7 +18,9 @@ import {
   type AssistantEmojiStyle,
   type AssistantPersonaConfig,
   type AssistantTone,
+  type ConversationalMatchMethod,
   type ConversationalMoment,
+  type ConversationalQuickReply,
 } from '../lib/conversationalAssistant';
 
 interface ChatMessage {
@@ -26,6 +28,10 @@ interface ChatMessage {
   role: 'user' | 'assistant';
   text: string;
   moment?: ConversationalMoment;
+  language?: 'en' | 'hi-Latn' | 'hi' | 'es';
+  matchMethod?: ConversationalMatchMethod;
+  matchConfidence?: number;
+  quickReplies?: ConversationalQuickReply[];
   timestamp: string;
 }
 
@@ -37,12 +43,12 @@ interface ConversationalAssistantViewProps {
 const QUICK_PROMPTS = [
   { label: 'Hi', text: 'Hi' },
   { label: 'Happy birthday!', text: 'Happy birthday!' },
-  { label: 'How are you?', text: 'How are you doing today?' },
-  { label: 'Thanks a lot', text: 'Thank you so much for your help!' },
-  { label: 'Congrats!', text: 'Congratulations and best wishes!' },
-  { label: 'Namaste', text: 'Namaste, kaise ho?' },
-  { label: 'Who are you?', text: 'Who are you?' },
-  { label: 'Bye, take care', text: 'Bye, take care!' },
+  { label: 'Hapy bday bhai', text: 'Hapy bday bhai' },
+  { label: 'Namaste, kaise ho?', text: 'Namaste, kaise ho?' },
+  { label: 'Thnx yaar!', text: 'Thnx yaar!' },
+  { label: 'Sb thik h?', text: 'Sb thik h?' },
+  { label: 'Congratz!', text: 'Congratz bro!' },
+  { label: 'Bye tc!', text: 'Bye tc!' },
 ];
 
 const MOMENT_LABELS: Record<ConversationalMoment, string> = {
@@ -55,6 +61,22 @@ const MOMENT_LABELS: Record<ConversationalMoment, string> = {
   identity: 'Intro',
   compliment: 'Appreciation',
   open_chat: 'Chat',
+};
+
+const LANG_LABELS: Record<'en' | 'hi-Latn' | 'hi' | 'es', string> = {
+  en: 'English',
+  'hi-Latn': 'Hinglish',
+  hi: 'Hindi',
+  es: 'Spanish',
+};
+
+const MATCH_LABELS: Record<ConversationalMatchMethod, string> = {
+  exact: 'Exact',
+  regex: 'Smart match',
+  phonetic_hinglish: 'Phonetic Hinglish',
+  fuzzy_ensemble: 'Fuzzy match',
+  ngram_dice: 'N-gram match',
+  fallback: 'Conversational',
 };
 
 function formatTime(date = new Date()): string {
@@ -110,7 +132,10 @@ export function ConversationalAssistantView({
   useEffect(() => {
     const el = messagesContainerRef.current;
     if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    const raf = requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(raf);
   }, [messages, sending]);
 
   function updatePersona(patch: Partial<AssistantPersonaConfig>) {
@@ -146,6 +171,10 @@ export function ConversationalAssistantView({
           role: 'assistant',
           text: res.reply,
           moment: res.moment,
+          language: res.language,
+          matchMethod: res.match_method,
+          matchConfidence: res.match_confidence,
+          quickReplies: res.quick_replies,
           timestamp: formatTime(),
         },
       ]);
@@ -208,7 +237,7 @@ export function ConversationalAssistantView({
                 <span className="hidden sm:inline"> · Personal Assistant</span>
               </h2>
               <p className="text-xs text-slate-500 truncate">
-                <span className="sm:hidden">Non-repeating chat assistant</span>
+                <span className="sm:hidden">English &amp; Hinglish chat</span>
                 <span className="hidden sm:inline">
                   Warm, human-like replies that remember context and never repeat.
                 </span>
@@ -356,45 +385,73 @@ export function ConversationalAssistantView({
         <div
           ref={messagesContainerRef}
           data-testid="assistant-messages"
-          className="px-3.5 py-3.5 sm:px-6 sm:py-4 space-y-3 min-h-[220px] max-h-[40dvh] sm:min-h-[320px] sm:max-h-[440px] overflow-y-auto bg-slate-50/60"
+          className="px-3.5 pt-3.5 pb-5 sm:px-6 sm:pt-4 sm:pb-6 space-y-3 min-h-[220px] max-h-[40dvh] sm:min-h-[320px] sm:max-h-[440px] overflow-y-auto bg-slate-50/60"
         >
-          {messages.map((msg) => {
+          {messages.map((msg, idx) => {
             const isUser = msg.role === 'user';
+            const isLatestAssistant =
+              !isUser && idx === messages.length - 1 && (msg.quickReplies?.length || 0) > 0;
             return (
-              <div
-                key={msg.id}
-                data-role={msg.role}
-                className={`flex items-end gap-2 ${isUser ? 'justify-end' : 'justify-start'}`}
-              >
-                {!isUser && (
-                  <div className="h-7 w-7 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0 mb-0.5">
-                    <Bot className="h-4 w-4" aria-hidden="true" />
-                  </div>
-                )}
+              <div key={msg.id} className="space-y-2">
                 <div
-                  className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed shadow-xs ${
-                    isUser
-                      ? 'bg-emerald-600 text-white rounded-br-md'
-                      : 'bg-white text-slate-900 border border-slate-200 rounded-bl-md'
-                  }`}
+                  data-role={msg.role}
+                  className={`flex items-end gap-2 ${isUser ? 'justify-end' : 'justify-start'}`}
                 >
-                  <p className="whitespace-pre-wrap break-words">{msg.text}</p>
+                  {!isUser && (
+                    <div className="h-7 w-7 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0 mb-0.5">
+                      <Bot className="h-4 w-4" aria-hidden="true" />
+                    </div>
+                  )}
                   <div
-                    className={`mt-1 flex items-center gap-2 text-[10px] ${
-                      isUser ? 'text-emerald-100 justify-end' : 'text-slate-400'
+                    className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed shadow-xs ${
+                      isUser
+                        ? 'bg-emerald-600 text-white rounded-br-md'
+                        : 'bg-white text-slate-900 border border-slate-200 rounded-bl-md'
                     }`}
                   >
-                    {!isUser && msg.moment && (
-                      <span className="font-medium text-emerald-700">
-                        {MOMENT_LABELS[msg.moment]}
-                      </span>
-                    )}
-                    <span className="tabular-nums">{msg.timestamp}</span>
+                    <p className="whitespace-pre-wrap break-words">{msg.text}</p>
+                    <div
+                      className={`mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] ${
+                        isUser ? 'text-emerald-100 justify-end' : 'text-slate-400'
+                      }`}
+                    >
+                      {!isUser && msg.moment && (
+                        <span className="font-medium text-emerald-700">
+                          {MOMENT_LABELS[msg.moment]}
+                        </span>
+                      )}
+                      {!isUser && msg.language && (
+                        <span className="text-slate-500">{LANG_LABELS[msg.language]}</span>
+                      )}
+                      {!isUser && msg.matchMethod && msg.matchMethod !== 'fallback' && (
+                        <span className="text-slate-400">{MATCH_LABELS[msg.matchMethod]}</span>
+                      )}
+                      <span className="tabular-nums">{msg.timestamp}</span>
+                    </div>
                   </div>
+                  {isUser && (
+                    <div className="h-7 w-7 rounded-full bg-slate-200 text-slate-700 flex items-center justify-center shrink-0 mb-0.5">
+                      <User className="h-4 w-4" aria-hidden="true" />
+                    </div>
+                  )}
                 </div>
-                {isUser && (
-                  <div className="h-7 w-7 rounded-full bg-slate-200 text-slate-700 flex items-center justify-center shrink-0 mb-0.5">
-                    <User className="h-4 w-4" aria-hidden="true" />
+
+                {isLatestAssistant && (
+                  <div
+                    data-testid="assistant-quick-replies"
+                    className="pl-9 flex flex-wrap gap-1.5"
+                  >
+                    {msg.quickReplies!.map((qr) => (
+                      <button
+                        key={qr.id}
+                        type="button"
+                        disabled={sending}
+                        onClick={() => void sendMessage(qr.text)}
+                        className="min-h-[36px] rounded-xl border border-emerald-300 bg-white px-3 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 active:scale-[0.98] transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {qr.label}
+                      </button>
+                    ))}
                   </div>
                 )}
               </div>

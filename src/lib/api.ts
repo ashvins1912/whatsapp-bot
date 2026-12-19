@@ -11,7 +11,12 @@ import type {
 } from './quotaRules';
 import type { ChannelCredentialsConfig, RedactedChannelSummary } from './channelMeta';
 import type { AffectiveAnalysis, InteractiveReplyOption } from './affectiveEngine';
-import type { AssistantPersonaConfig, ConversationalMoment } from './conversationalAssistant';
+import type {
+  AssistantPersonaConfig,
+  ConversationalMatchMethod,
+  ConversationalMoment,
+  ConversationalQuickReply,
+} from './conversationalAssistant';
 import type { GeoCurrencyResolution, SupportedCurrencyCode } from './geoCurrency';
 import type {
   CustomerFollowupTask,
@@ -779,6 +784,10 @@ export const api = {
       assistant_name: string;
       turn_count: number;
       recent_count: number;
+      quick_replies: ConversationalQuickReply[];
+      match_method: ConversationalMatchMethod;
+      match_confidence: number;
+      matched_phrase: string | null;
     }>('/api/assistant/chat', {
       method: 'POST',
       body: JSON.stringify(payload),

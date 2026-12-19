@@ -1,12 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildConversationalQuickReplies,
   buildConversationalSystemInstruction,
   buildHumanConversationalReply,
+  canonicalizeConversationalText,
   classifyConversationalMoment,
+  computeHinglishScore,
   detectConversationalLanguage,
   isConversationalOverrideForRule,
   isReplyTooSimilar,
+  matchConversationalIntent,
   normalizeReplyFingerprint,
   pickNonRepeatingVariation,
   replyJaccardSimilarity,
@@ -32,6 +36,57 @@ test('classifyConversationalMoment detects greetings, wishes, gratitude, wellbei
   assert.equal(classifyConversationalMoment('Tell me something fun today'), 'open_chat');
 });
 
+test('canonicalizeConversationalText expands Hinglish/English WhatsApp shorthand and collapses elongation', () => {
+  assert.equal(canonicalizeConversationalText('Hiiiiii'), 'hi');
+  assert.equal(canonicalizeConversationalText('hbd bhai'), 'happy birthday bhai');
+  assert.equal(canonicalizeConversationalText('thnx yr'), 'thanks yaar');
+  assert.equal(canonicalizeConversationalText('hw r u'), 'how are you');
+  assert.equal(canonicalizeConversationalText('sb thik h?'), 'sab theek hai');
+  assert.equal(canonicalizeConversationalText('nmste'), 'namaste');
+});
+
+test('matchConversationalIntent handles typos, phonetic Hinglish, SMS shorthand, and Devanagari', () => {
+  const bdayTypo = matchConversationalIntent('hapy brithday bhai');
+  assert.equal(bdayTypo.moment, 'birthday_wish');
+  assert.equal(bdayTypo.language, 'hi-Latn');
+  assert.ok(bdayTypo.confidence >= 0.85);
+
+  const bdayShort = matchConversationalIntent('hbd yaar!');
+  assert.equal(bdayShort.moment, 'birthday_wish');
+  assert.equal(bdayShort.language, 'hi-Latn');
+
+  const hiElongated = matchConversationalIntent('hiiiiiii');
+  assert.equal(hiElongated.moment, 'greeting');
+
+  const gudMrng = matchConversationalIntent('gud mroning');
+  assert.equal(gudMrng.moment, 'greeting');
+  assert.ok(gudMrng.confidence >= 0.74);
+
+  const thxShort = matchConversationalIntent('shukrya bhai');
+  assert.equal(thxShort.moment, 'gratitude');
+  assert.equal(thxShort.language, 'hi-Latn');
+
+  const congratz = matchConversationalIntent('congrtz bro');
+  assert.equal(congratz.moment, 'celebration_wish');
+
+  const wellbeing = matchConversationalIntent('sb thik h?');
+  assert.equal(wellbeing.moment, 'wellbeing');
+  assert.equal(wellbeing.language, 'hi-Latn');
+
+  const devanagari = matchConversationalIntent('जन्मदिन मुबारक हो');
+  assert.equal(devanagari.moment, 'birthday_wish');
+  assert.equal(devanagari.language, 'hi');
+
+  const byeShort = matchConversationalIntent('byeee tc gn');
+  assert.equal(byeShort.moment, 'farewell');
+});
+
+test('computeHinglishScore detects code-switched Hinglish accurately', () => {
+  assert.ok(computeHinglishScore('hi bhai happy birthday yaar') >= 0.34);
+  assert.ok(computeHinglishScore('kya haal hai') >= 0.5);
+  assert.equal(computeHinglishScore('Happy birthday dear friend'), 0);
+});
+
 test('classifyConversationalMoment yields null for transactional business queries', () => {
   assert.equal(classifyConversationalMoment('What is the price of Pro plan?'), null);
   assert.equal(classifyConversationalMoment('Track my order #ORD-1042'), null);
@@ -46,9 +101,9 @@ test('detectConversationalLanguage recognizes English, Hinglish, Hindi Devanagar
   assert.equal(detectConversationalLanguage('¡Hola, gracias!'), 'es');
 });
 
-test('buildHumanConversationalReply never repeats across 5 consecutive greetings', () => {
+test('buildHumanConversationalReply never repeats across 6 consecutive greetings', () => {
   const recent: string[] = [];
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 6; i++) {
     const res = buildHumanConversationalReply({
       text: 'Hi',
       recentReplies: recent,
@@ -67,16 +122,16 @@ test('buildHumanConversationalReply never repeats across 5 consecutive greetings
   }
 });
 
-test('buildHumanConversationalReply never repeats across 5 consecutive birthday wishes', () => {
+test('buildHumanConversationalReply never repeats across 6 consecutive birthday wishes', () => {
   const recent: string[] = [];
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 6; i++) {
     const res = buildHumanConversationalReply({
       text: 'Happy birthday!',
       recentReplies: recent,
       persona: { assistantName: 'Maya', tone: 'warm_friendly', emojiStyle: 'light' },
     });
     assert.equal(res.moment, 'birthday_wish');
-    assert.match(res.reply.toLowerCase(), /thank|appreciate|sweet|wish/);
+    assert.match(res.reply.toLowerCase(), /thank|appreciate|sweet|wish|grateful/);
     for (const prev of recent) {
       assert.notEqual(
         normalizeReplyFingerprint(res.reply),
@@ -90,7 +145,7 @@ test('buildHumanConversationalReply never repeats across 5 consecutive birthday 
 
 test('buildHumanConversationalReply supports Hinglish non-repeating birthday wishes', () => {
   const recent: string[] = [];
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 5; i++) {
     const res = buildHumanConversationalReply({
       text: 'Janamdin mubarak bhai!',
       recentReplies: recent,
@@ -102,6 +157,24 @@ test('buildHumanConversationalReply supports Hinglish non-repeating birthday wis
   }
 });
 
+test('buildConversationalQuickReplies returns language-matched chips and skips just-sent text', () => {
+  const hiChips = buildConversationalQuickReplies({
+    moment: 'birthday_wish',
+    language: 'hi-Latn',
+    lastUserText: 'Happy birthday bhai!',
+  });
+  assert.equal(hiChips.length, 3);
+  assert.ok(hiChips.some((c) => /kaise|badhai|sweet|bye/i.test(c.label)));
+
+  const enChips = buildConversationalQuickReplies({
+    moment: 'greeting',
+    language: 'en',
+    lastUserText: 'Hi',
+  });
+  assert.equal(enChips.length, 3);
+  assert.ok(enChips.every((c) => c.text.toLowerCase() !== 'hi'));
+});
+
 test('emojiStyle=none strips all emojis cleanly', () => {
   const res = buildHumanConversationalReply({
     text: 'Happy birthday!',
@@ -110,10 +183,11 @@ test('emojiStyle=none strips all emojis cleanly', () => {
   assert.equal(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(res.reply), false);
 });
 
-test('isReplyTooSimilar blocks exact and near-duplicate replies', () => {
+test('isReplyTooSimilar blocks exact, near-duplicate, and identical 3-word consecutive openers', () => {
   const recent = ['Hi there! Thank you so much for your message today.'];
   assert.equal(isReplyTooSimilar('hi there thank you so much for your message today', recent), true);
   assert.equal(isReplyTooSimilar('Hi there! Thank you so much for your message today 😊', recent), true);
+  assert.equal(isReplyTooSimilar('Hi there thank goodness you arrived!', recent), true);
   assert.equal(
     isReplyTooSimilar('Hey! Really glad you dropped by — how is everything going?', recent),
     false
@@ -128,7 +202,7 @@ test('isConversationalOverrideForRule overrides static hi/birthday rules but pre
   const priceRule = { id: '3', trigger: 'pricing', reply: 'Plans start at $29', matchType: 'contains' as const };
 
   assert.equal(isConversationalOverrideForRule(hiRule, 'hi', 'greeting'), true);
-  assert.equal(isConversationalOverrideForRule(bdayRule, 'happy birthday!', 'birthday_wish'), true);
+  assert.equal(isConversationalOverrideForRule(bdayRule, 'hapy bday bhai', 'birthday_wish'), true);
   assert.equal(isConversationalOverrideForRule(priceRule, 'what is pricing?', null), false);
   assert.equal(isConversationalOverrideForRule(hiRule, 'hi what is your price?', 'greeting'), false);
 });

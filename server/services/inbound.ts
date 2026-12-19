@@ -38,7 +38,17 @@ import { matchKeywordIntelligent } from '../../src/lib/intelligentMatcher';
 import { effectiveVoiceMode, voiceMenu, numberedMenu, keyboardGuidance } from './voiceMenu';
 import { INTERNAL_N8N_SECRET } from '../runtime';
 import { notifyOwnerSelfCustomerPaid } from '../controllers/commerce';
-import { executeChannelReply } from './replies';
+import {
+  executeChannelReply,
+  generateConversationalAssistantReply,
+  getConversationMemory,
+  saveConversationMemory,
+} from './replies';
+import {
+  isConversationalOverrideForRule,
+  isSocialMoment,
+  matchConversationalIntent,
+} from '../../src/lib/conversationalAssistant';
 import { recognizeVoice, voiceGrammar } from '../voiceReply.mjs';
 import { deliveryKey, gowaSendMessageId } from '../gowaWebhook.mjs';
 import { sendGowaPresentedReply, fetchGowaVoiceAudio } from '../gowaClient';
@@ -291,6 +301,7 @@ export async function processInbound(payload:InboundJobPayload) {
         }
       }
 
+      let activeTriggerForButtons: string | undefined = isNaturalText ? message : undefined;
       const result = preHandledPaymentResult
         ? preHandledPaymentResult
         : voice || selectionId || digit!==undefined || selfKeyword ? await (async () => {
@@ -309,7 +320,39 @@ export async function processInbound(payload:InboundJobPayload) {
           const selected=menu?.rows.find(r=>r.id===selectionId)?.rule
             || (interactiveEnabled?resolveReplyChoice(channel.device.keyword_rules,scope,selectionId):undefined);
           if(selected){
+            activeTriggerForButtons = selected.trigger;
             const auth=await consumeMessageQuota(device,sender,selected.trigger,deliveryKey(device,id),true,false,selected);
+            if (!auth.allowed) {
+              return {allowed:false as const,reason:auth.reason||'BLOCKED',deduplicated:!!auth.deduplicated,reply_text:''};
+            }
+            const triggerMatch = matchConversationalIntent(selected.trigger);
+            if (isSocialMoment(triggerMatch.moment) && isConversationalOverrideForRule(selected, selected.trigger, triggerMatch.moment)) {
+              const prior = getConversationMemory(device, sender);
+              const conversational = await generateConversationalAssistantReply({
+                incomingText: selected.trigger,
+                targetLanguage: triggerMatch.language,
+                turns: prior?.turns || [],
+                recentReplies: prior?.recentReplies || [],
+                moment: triggerMatch.moment,
+                businessContext: channel.device.system_prompt || undefined,
+                welcomeMessage: channel.device.welcome_message || undefined,
+              });
+              saveConversationMemory(device, sender, {
+                userTurn: selected.trigger,
+                assistantTurn: conversational.reply,
+              });
+              return {
+                allowed: true,
+                reason: 'CONVERSATIONAL_QUICK_REPLY',
+                deduplicated: !!auth.deduplicated,
+                reply_text: conversational.reply,
+                interactive_options: conversational.quickReplies.map((qr) => ({
+                  id: qr.id,
+                  label: qr.label,
+                  payload: qr.text,
+                })),
+              };
+            }
             return {allowed:auth.allowed,reason:auth.reason||'BLOCKED',deduplicated:!!auth.deduplicated,reply_text:auth.matched_rule?.reply||''};
           }
 
@@ -561,7 +604,8 @@ export async function processInbound(payload:InboundJobPayload) {
           : !voice && digit===undefined
             ? {...presentWhatsAppReply({text:result.reply_text,rules:channel.device.keyword_rules,
                 options:'interactive_options' in result?result.interactive_options:undefined,scope,
-                enabled:interactiveEnabled,native:true,businessPhone}),...imageAddon}
+                enabled:interactiveEnabled,native:true,businessPhone,
+                activeTrigger:activeTriggerForButtons}),...imageAddon}
             : {body:stripLinksFromMessageText(result.reply_text),buttons:[],...imageAddon};
       await prepareInboundSend(device,id,presentation.body);
       state = 'SENDING';

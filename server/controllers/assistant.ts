@@ -3,8 +3,7 @@ import { findUserDevice } from '../db';
 import { authMiddleware, type AuthedRequest } from '../runtime';
 import { isValidUuid } from '../../src/lib/securityRules';
 import {
-  classifyConversationalMoment,
-  detectConversationalLanguage,
+  matchConversationalIntent,
   sanitizePersonaConfig,
 } from '../../src/lib/conversationalAssistant';
 import {
@@ -48,8 +47,9 @@ export function registerAssistantRoutes(app: express.Express) {
 
     const senderKey = sessionId;
     const prior = getConversationMemory(memoryScope, senderKey);
-    const moment = classifyConversationalMoment(message) || 'open_chat';
-    const language = detectConversationalLanguage(message);
+    const matchInfo = matchConversationalIntent(message);
+    const moment = matchInfo.moment || 'open_chat';
+    const language = matchInfo.language;
 
     try {
       const senderName =
@@ -83,6 +83,10 @@ export function registerAssistantRoutes(app: express.Express) {
         assistant_name: persona.assistantName,
         turn_count: Math.floor((updatedMemory?.turns.length || 0) / 2),
         recent_count: updatedMemory?.recentReplies.length || 0,
+        quick_replies: result.quickReplies,
+        match_method: result.match.matchedBy,
+        match_confidence: result.match.confidence,
+        matched_phrase: result.match.matchedPhrase,
       });
     } catch (err) {
       console.error('Assistant chat error:', err);

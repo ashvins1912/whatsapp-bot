@@ -18,14 +18,18 @@ import { resolvePaymentQrImageDataUrl } from './paymentQr';
 import { formatAmountWithCurrency } from '../../src/lib/ownerCommands';
 import { stripLinksFromMessageText } from './replyPresentation';
 import {
+  buildConversationalQuickReplies,
   buildConversationalSystemInstruction,
   buildHumanConversationalReply,
   classifyConversationalMoment,
   isConversationalOverrideForRule,
   isReplyTooSimilar,
   isSocialMoment,
+  matchConversationalIntent,
   sanitizePersonaConfig,
   type AssistantPersonaConfig,
+  type ConversationalMatchResult,
+  type ConversationalQuickReply,
   type ConversationTurn,
   type ConversationalMoment,
 } from '../../src/lib/conversationalAssistant';
@@ -142,20 +146,32 @@ export async function generateConversationalAssistantReply(params: {
   moment: ConversationalMoment;
   usedGemini: boolean;
   language: 'en' | 'hi-Latn' | 'hi' | 'es';
+  match: ConversationalMatchResult;
+  quickReplies: ConversationalQuickReply[];
 }> {
   const persona = sanitizePersonaConfig(params.persona);
-  const moment = params.moment || classifyConversationalMoment(params.incomingText) || 'open_chat';
+  const detectedMatch = matchConversationalIntent(params.incomingText);
+  const moment = params.moment || detectedMatch.moment || 'open_chat';
   const recentReplies = params.recentReplies || [];
-  const langDirective =
-    LANGUAGE_DIRECTIVES[params.targetLanguage || 'en'] || LANGUAGE_DIRECTIVES.en;
+  const effectiveLang =
+    detectedMatch.language === 'hi' || detectedMatch.language === 'hi-Latn' || detectedMatch.language === 'es'
+      ? detectedMatch.language
+      : params.targetLanguage || 'en';
+  const langDirective = LANGUAGE_DIRECTIVES[effectiveLang] || LANGUAGE_DIRECTIVES.en;
 
   const fallbackResult = buildHumanConversationalReply({
     text: params.incomingText,
     moment,
-    language: params.targetLanguage,
+    language: effectiveLang,
     persona,
     recentReplies,
     senderName: params.senderName,
+  });
+
+  const quickReplies = buildConversationalQuickReplies({
+    moment: fallbackResult.moment,
+    language: fallbackResult.language,
+    lastUserText: params.incomingText,
   });
 
   if (GEMINI_API_KEY && GEMINI_API_KEY !== 'MY_GEMINI_API_KEY') {
@@ -196,6 +212,8 @@ export async function generateConversationalAssistantReply(params: {
           moment,
           usedGemini: true,
           language: fallbackResult.language,
+          match: fallbackResult.match,
+          quickReplies,
         };
       }
       if (candidate && isReplyTooSimilar(candidate, recentReplies)) {
@@ -204,6 +222,8 @@ export async function generateConversationalAssistantReply(params: {
           moment,
           usedGemini: false,
           language: fallbackResult.language,
+          match: fallbackResult.match,
+          quickReplies,
         };
       }
     } catch (err) {
@@ -216,6 +236,8 @@ export async function generateConversationalAssistantReply(params: {
     moment: fallbackResult.moment,
     usedGemini: false,
     language: fallbackResult.language,
+    match: fallbackResult.match,
+    quickReplies,
   };
 }
 
@@ -751,7 +773,8 @@ export async function executeChannelReply(params: {
     }
   }
 
-  const conversationalMoment = classifyConversationalMoment(params.messageText);
+  const conversationalMatch = matchConversationalIntent(params.messageText);
+  const conversationalMoment = conversationalMatch.moment;
   const shouldUseConversationalForSocial =
     isSocialMoment(conversationalMoment) &&
     (!matched || isConversationalOverrideForRule(matched, params.messageText, conversationalMoment));
@@ -761,7 +784,10 @@ export async function executeChannelReply(params: {
   if (!replyText && shouldUseConversationalForSocial) {
     const conversational = await generateConversationalAssistantReply({
       incomingText: params.messageText,
-      targetLanguage: affectBase.targetLanguage,
+      targetLanguage:
+        conversationalMatch.language === 'hi-Latn' || conversationalMatch.language === 'hi'
+          ? conversationalMatch.language
+          : affectBase.targetLanguage,
       turns: priorTurns,
       recentReplies: priorReplies,
       moment: conversationalMoment,
@@ -770,15 +796,18 @@ export async function executeChannelReply(params: {
     });
     replyText = conversational.reply;
     interactiveOptions = interactiveEnabled
-      ? buildInteractiveOptions({
-          businessMode,
-          strategy: affectBase.strategy,
-          targetLang: affectBase.targetLanguage,
-          inferredIntent: intelligent.inferredIntent,
-          rules,
-        })
+      ? conversational.quickReplies.map((qr) => ({
+          id: qr.id,
+          label: qr.label,
+          payload: qr.text,
+        }))
       : [];
     routeUsed = 'ai_agent';
+    finalAnalysis = {
+      ...finalAnalysis,
+      targetLanguage: conversational.language,
+      matchConfidence: conversational.match.confidence,
+    };
   } else if (!replyText && matched) {
     const adapted = composeAffectiveScenarioReply({
       incomingText: params.messageText,

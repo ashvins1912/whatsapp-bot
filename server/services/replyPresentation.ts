@@ -2,6 +2,10 @@ import { createHmac } from 'node:crypto';
 import type { KeywordRule } from '../../src/lib/quotaRules';
 import type { InteractiveReplyOption } from '../../src/lib/affectiveEngine';
 import { matchKeywordIntelligent } from '../../src/lib/intelligentMatcher';
+import {
+  canonicalizeConversationalText,
+  matchConversationalIntent,
+} from '../../src/lib/conversationalAssistant';
 
 export type QuickReplyButton = {
   name: 'quick_reply';
@@ -114,6 +118,7 @@ export function presentWhatsAppReply(params: {
   native: boolean;
   businessPhone?: string;
   choices?: boolean;
+  activeTrigger?: string;
 }) {
   const cleanText = stripLinksFromMessageText(params.text);
   if (!params.enabled) {
@@ -122,23 +127,47 @@ export function presentWhatsAppReply(params: {
 
   const maxChoices = 3;
   const available = pickable(params.rules);
-  // Generated options are hints, not executable commands. Expose actual
-  // configured triggers and bind each button operation to its exact saved rule.
+  const activeCanon = canonicalizeConversationalText(params.activeTrigger || '');
+  const activeMoment = params.activeTrigger
+    ? matchConversationalIntent(params.activeTrigger).moment
+    : null;
+
+  // Generated options are hints, not executable commands. Rank actual configured
+  // triggers using intelligent + conversational Hinglish/English matching.
   const preferred = (params.options || [])
-    .map((o) => matchKeywordIntelligent(o.payload, available).rule)
+    .map((o) => {
+      const exactOrIntelligent = matchKeywordIntelligent(o.payload, available).rule;
+      if (exactOrIntelligent) return exactOrIntelligent;
+      const optMoment = matchConversationalIntent(o.payload).moment;
+      if (optMoment && optMoment !== 'open_chat') {
+        return available.find((r) => matchConversationalIntent(r.trigger).moment === optMoment) || null;
+      }
+      return null;
+    })
     .filter((r): r is KeywordRule => !!r);
+
   const seen = new Set<string>();
-  const chosen =
-    params.choices === false
-      ? []
-      : [...preferred, ...available]
-          .filter((r) => {
-            const k = r.trigger.normalize('NFKC').trim().toLowerCase();
-            if (seen.has(k)) return false;
-            seen.add(k);
-            return true;
-          })
-          .slice(0, maxChoices);
+  const dedupedAll = [...preferred, ...available].filter((r) => {
+    const k = r.trigger.normalize('NFKC').trim().toLowerCase();
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+
+  // Avoid echoing the exact social trigger button the customer just sent when other rules exist
+  const filtered = dedupedAll.filter((r) => {
+    if (!activeCanon) return true;
+    const ruleCanon = canonicalizeConversationalText(r.trigger);
+    if (ruleCanon === activeCanon) return false;
+    if (activeMoment && activeMoment !== 'open_chat') {
+      const ruleMoment = matchConversationalIntent(r.trigger).moment;
+      if (ruleMoment === activeMoment) return false;
+    }
+    return true;
+  });
+
+  const orderedPool = filtered.length > 0 ? [...filtered, ...dedupedAll.filter((r) => !filtered.includes(r))] : dedupedAll;
+  const chosen = params.choices === false ? [] : orderedPool.slice(0, maxChoices);
 
   const buttons: QuickReplyButton[] = chosen.map((r) => ({
     name: 'quick_reply',
