@@ -13,6 +13,8 @@ import {
   isPunctuationOrSymbolOnly,
 } from './conversationAnalyzer';
 
+import { computeParaphraseSimilarity } from './contextComposer';
+
 export type ConversationalMoment =
   | 'greeting'
   | 'birthday_wish'
@@ -856,6 +858,7 @@ export function isReplyTooSimilar(candidate: string, recentReplies: string[]): b
     if (!prevFp) continue;
     if (candidateFp === prevFp) return true;
     if (replyJaccardSimilarity(candidate, prev) >= 0.7) return true;
+    if (computeParaphraseSimilarity(candidate, prev) >= 0.72) return true;
   }
 
   // Prevent starting back-to-back replies with the exact same 3-word opener

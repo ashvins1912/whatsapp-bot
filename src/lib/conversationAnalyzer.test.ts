@@ -178,5 +178,68 @@ test('Pass 0 hard suppression yields to owner reply or auto-reply pause in both 
   });
   assert.equal(chatPaused.shouldReply, false);
   assert.equal(chatPaused.reason, 'CHAT_PAUSED');
+  assert.ok(chatPaused.grounding);
 });
+
+test('Devanagari acknowledgements stay silent while Devanagari questions trigger replies', () => {
+  for (const closed of ['ठीक है', 'हाँ जी', 'शुक्रिया', 'धन्यवाद', 'बाय']) {
+    const res = analyzeConversationMessage({
+      text: closed,
+      businessMode: 'general',
+      lastAssistantMessage: 'आशा है यह मददगार रहा!',
+    });
+    assert.equal(res.shouldReply, false, `expected silence for ${closed}`);
+    assert.ok(res.grounding, 'expected grounding report on early return');
+  }
+
+  for (const q of ['राजस्थान की राजधानी क्या है', 'आज मौसम कैसा है बताओ']) {
+    const res = analyzeConversationMessage({ text: q, businessMode: 'general' });
+    assert.equal(res.shouldReply, true, `expected reply for ${q}`);
+    assert.equal(res.speechAct, 'question');
+    assert.ok(typeof res.calibratedConfidence === 'number' && res.calibratedConfidence > 0);
+  }
+});
+
+test('negated business and emotion cues do not trigger false business tools or emotion gates', () => {
+  const negatedBiz = analyzeConversationMessage({
+    text: 'no order issue, just saying good evening',
+    businessMode: 'support',
+  });
+  assert.equal(negatedBiz.hasBusinessSignal, false);
+  assert.equal(negatedBiz.allowBusinessTools, false);
+
+  const negatedEmotion = analyzeConversationMessage({
+    text: 'not stressed anymore',
+    businessMode: 'general',
+  });
+  assert.notEqual(negatedEmotion.speechAct, 'emotion_share');
+});
+
+test('graphResponsivenessWeight shifts open-conversation threshold safely within bounds without weakening hard silence gates', () => {
+  const highEngage = analyzeConversationMessage({
+    text: 'Thinking about weekend plans maybe movies',
+    businessMode: 'general',
+    graphResponsivenessWeight: 0.95,
+  });
+  const restrained = analyzeConversationMessage({
+    text: 'Thinking about weekend plans maybe movies',
+    businessMode: 'general',
+    graphResponsivenessWeight: 0.25,
+  });
+  assert.ok(typeof highEngage.adaptiveThreshold === 'number');
+  assert.ok(typeof restrained.adaptiveThreshold === 'number');
+  assert.ok(highEngage.adaptiveThreshold < restrained.adaptiveThreshold);
+  assert.ok(highEngage.adaptiveThreshold >= 0.38 && restrained.adaptiveThreshold <= 0.54);
+
+  // Hard emoji silence gate must stay silent even at max responsiveness
+  const emoji = analyzeConversationMessage({
+    text: '👍🔥',
+    businessMode: 'general',
+    graphResponsivenessWeight: 1.0,
+  });
+  assert.equal(emoji.shouldReply, false);
+  assert.equal(emoji.reason, 'EMOJI_ONLY');
+  assert.ok(emoji.grounding);
+});
+
 

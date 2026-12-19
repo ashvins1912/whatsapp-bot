@@ -62,7 +62,15 @@ import {
   type ConversationAnalysisResult,
 } from '../../src/lib/conversationAnalyzer';
 import { isChatSuppressedByOwner } from './privacyStateStore';
-import { recordContextTransition } from './contextGraphStore';
+import { getContextGraphSnapshot, recordContextTransition } from './contextGraphStore';
+import {
+  buildContextGraphPromptDirective,
+  type ContextGraphSnapshot,
+} from '../../src/lib/contextGraph';
+import {
+  auditReplyGrounding,
+  selectRelevantTurns,
+} from '../../src/lib/contextComposer';
 import {
   DEFAULT_ASSISTANT_PERSONA,
   buildConversationalQuickReplies,
@@ -187,7 +195,11 @@ function buildMultiTurnInput(
   turns: ConversationTurn[] | undefined,
   currentText: string
 ): string | Array<{ type: 'user_input' | 'model_output'; content: Array<{ type: 'text'; text: string }> }> {
-  const history = (turns || []).slice(-16);
+  const history = selectRelevantTurns(turns, currentText, {
+    maxTurns: 10,
+    maxChars: 2400,
+    guaranteedRecent: 4,
+  });
   if (history.length === 0) return currentText;
   return [
     ...history.map((turn) => ({
@@ -218,6 +230,7 @@ export async function generateConversationalAssistantReply(params: {
   rollingSummary?: string;
   userProfile?: UserKnowledgeProfile | null;
   sharedKnowledge?: SharedKnowledgeSnapshot | null;
+  contextGraph?: ContextGraphSnapshot | null;
   lastAssistantMessage?: string | null;
 }): Promise<{
   reply: string;
@@ -273,6 +286,7 @@ export async function generateConversationalAssistantReply(params: {
     hasGkMatch: Boolean(gkHit),
     socialMoment: detectedMatch.moment,
     socialConfidence: detectedMatch.confidence,
+    graphResponsivenessWeight: params.contextGraph?.responsivenessWeight,
   });
 
   if (!analysis.shouldReply) {
@@ -427,7 +441,7 @@ export async function generateConversationalAssistantReply(params: {
         httpOptions: { headers: { 'User-Agent': 'aistudio-build' }, timeout: 6000 },
       });
 
-      const knowledgeContext = buildKnowledgePromptContext({
+      const baseKnowledgeContext = buildKnowledgePromptContext({
         profile: params.userProfile,
         shared: params.sharedKnowledge,
         currentEmotion: emotion,
@@ -436,6 +450,8 @@ export async function generateConversationalAssistantReply(params: {
         rollingSummary: params.rollingSummary,
         recommendedTitles: params.recommendedTitles,
       });
+      const graphDirective = buildContextGraphPromptDirective(params.contextGraph);
+      const knowledgeContext = [baseKnowledgeContext, graphDirective].filter(Boolean).join('\n');
 
       const systemInstruction = buildConversationalSystemInstruction({
         persona,
@@ -463,7 +479,21 @@ export async function generateConversationalAssistantReply(params: {
         if (timeoutHandle) clearTimeout(timeoutHandle);
       });
 
-      const candidate = interaction.output_text?.trim() || '';
+      const rawCandidate = interaction.output_text?.trim() || '';
+      const audited = rawCandidate
+        ? auditReplyGrounding(rawCandidate, {
+            verifiedSourceText: [
+              params.isGeneralMode ? '' : params.businessContext || '',
+              params.isGeneralMode ? '' : params.welcomeMessage || '',
+              knowledgeContext,
+              params.incomingText,
+            ]
+              .filter(Boolean)
+              .join('\n'),
+            strictPriceCheck: false,
+          })
+        : null;
+      const candidate = audited?.safeText || '';
       if (candidate && !isReplyTooSimilar(candidate, recentReplies)) {
         return {
           reply: candidate,
@@ -474,6 +504,17 @@ export async function generateConversationalAssistantReply(params: {
           quickReplies,
           topic: isSocialMoment(moment) ? 'social' : params.activeTopic || 'chat',
           emotion,
+          analysis: audited
+            ? {
+                ...analysis,
+                grounding: {
+                  score: audited.score,
+                  hasVerifiedSource: Boolean(analysis.grounding?.hasVerifiedSource),
+                  requiresFactCheck: Boolean(analysis.grounding?.requiresFactCheck),
+                  safeToRespond: true,
+                },
+              }
+            : analysis,
         };
       }
       if (candidate && isReplyTooSimilar(candidate, recentReplies)) {
@@ -716,14 +757,24 @@ export async function generateAiReply(params: {
         });
 
         if (interaction2.output_text) {
-          return interaction2.output_text.trim();
+          const toolText = resultSteps.map((s) => s.result).join('\n');
+          const audited = auditReplyGrounding(interaction2.output_text.trim(), {
+            verifiedSourceText: `${richSystemInstruction}\n${toolText}`,
+            strictPriceCheck: true,
+          });
+          if (audited.safeText) {
+            return audited.safeText;
+          }
         }
       }
 
       if (interaction1.output_text) {
-        const trimmed = interaction1.output_text.trim();
-        if (!isReplyTooSimilar(trimmed, recentReplies)) {
-          return trimmed;
+        const audited = auditReplyGrounding(interaction1.output_text.trim(), {
+          verifiedSourceText: richSystemInstruction,
+          strictPriceCheck: true,
+        });
+        if (audited.safeText && !isReplyTooSimilar(audited.safeText, recentReplies)) {
+          return audited.safeText;
         }
       }
     } catch (err) {
@@ -1287,6 +1338,7 @@ export async function executeChannelReply(params: {
       lastAssistantMessage: lastAssistantMsg,
       userProfile,
       sharedKnowledge,
+      contextGraph: authResult.user_id ? getContextGraphSnapshot(`user:${authResult.user_id}`) : null,
     });
     if (conversational.shouldReply === false || !conversational.reply.trim()) {
       return {
@@ -1411,6 +1463,7 @@ export async function executeChannelReply(params: {
         moment: conversationalMoment || 'open_chat',
         businessContext: isGeneralMode ? undefined : authResult.system_prompt || undefined,
         isGeneralMode,
+        contextGraph: authResult.user_id ? getContextGraphSnapshot(`user:${authResult.user_id}`) : null,
       });
       replyText =
         conversational.shouldReply === false

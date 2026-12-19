@@ -84,11 +84,20 @@ function getTenantState(data: ContextGraphStoreFile, tenantKey: string): Context
  * Records strictly abstract interaction signals (mode, topic, emotion, outcome, conclusion).
  * Raw user/assistant text, names, phone numbers, and secrets are NEVER accepted here.
  */
+const MAX_TENANTS = 300;
+
 export function recordContextTransition(
   tenantKey: string,
   event: AbstractTurnEvent
 ): ContextGraphSnapshot {
   const data = loadStore();
+  if (!data.tenants[tenantKey]) {
+    const keys = Object.keys(data.tenants);
+    if (keys.length >= MAX_TENANTS) {
+      keys.sort((a, b) => (data.tenants[a]?.updatedAtMs || 0) - (data.tenants[b]?.updatedAtMs || 0));
+      if (keys[0]) delete data.tenants[keys[0]];
+    }
+  }
   const current = getTenantState(data, tenantKey);
   const next = recordAbstractTurn(current, event);
   data.tenants[tenantKey] = next;

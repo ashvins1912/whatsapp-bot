@@ -32,6 +32,7 @@ export interface ContextGraphState {
   totalInteractions: number;
   nodes: Record<string, ContextNode>;
   edges: Record<string, ContextEdge>;
+  bigramEdges?: Record<string, ContextEdge>;
   recentNodeTrail: string[];
   lastConclusionId: string | null;
 }
@@ -214,6 +215,7 @@ export function createEmptyContextGraph(nowMs = Date.now()): ContextGraphState {
     totalInteractions: 0,
     nodes: {},
     edges: {},
+    bigramEdges: {},
     recentNodeTrail: [],
     lastConclusionId: null,
   };
@@ -337,6 +339,48 @@ function pruneGraph(state: ContextGraphState, nowMs: number): void {
       if (!keepEdges.has(key)) delete state.edges[key];
     }
   }
+
+  if (state.bigramEdges) {
+    const bgEntries = Object.entries(state.bigramEdges);
+    if (bgEntries.length > MAX_EDGES) {
+      bgEntries.sort(
+        ([, a], [, b]) =>
+          b.weight * computeDecayFactor(nowMs - b.lastSeenMs) -
+          a.weight * computeDecayFactor(nowMs - a.lastSeenMs)
+      );
+      const keepBg = new Set(bgEntries.slice(0, MAX_EDGES).map(([key]) => key));
+      for (const key of Object.keys(state.bigramEdges)) {
+        if (!keepBg.has(key)) delete state.bigramEdges[key];
+      }
+    }
+  }
+}
+
+function upsertBigramEdge(
+  state: ContextGraphState,
+  prevPairKey: string,
+  toId: string,
+  nowMs: number,
+  increment = 1
+): void {
+  if (!prevPairKey || !toId) return;
+  if (!state.bigramEdges) state.bigramEdges = {};
+  const edgeKey = `${prevPairKey}=>${toId}`;
+  const existing = state.bigramEdges[edgeKey];
+  if (existing) {
+    const decayed = existing.weight * computeDecayFactor(nowMs - existing.lastSeenMs);
+    existing.weight = Number((decayed + increment).toFixed(4));
+    existing.count += 1;
+    existing.lastSeenMs = nowMs;
+  } else {
+    state.bigramEdges[edgeKey] = {
+      from: prevPairKey,
+      to: toId,
+      weight: increment,
+      count: 1,
+      lastSeenMs: nowMs,
+    };
+  }
 }
 
 /**
@@ -354,9 +398,16 @@ export function recordAbstractTurn(
     totalInteractions: inputState.totalInteractions + 1,
     nodes: Object.fromEntries(Object.entries(inputState.nodes).map(([k, v]) => [k, { ...v }])),
     edges: Object.fromEntries(Object.entries(inputState.edges).map(([k, v]) => [k, { ...v }])),
+    bigramEdges: Object.fromEntries(
+      Object.entries(inputState.bigramEdges || {}).map(([k, v]) => [k, { ...v }])
+    ),
     recentNodeTrail: [...inputState.recentNodeTrail],
     lastConclusionId: inputState.lastConclusionId,
   };
+
+  const recentTopics = state.recentNodeTrail.filter((id) => id.startsWith('topic:'));
+  const prevTopic = recentTopics.length >= 1 ? recentTopics[recentTopics.length - 1] : null;
+  const prevPrevTopic = recentTopics.length >= 2 ? recentTopics[recentTopics.length - 2] : null;
 
   const modeId = upsertNode(state, 'mode', event.mode, nowMs, 0.6);
   const topicId = upsertNode(state, 'topic', normalizeTopicToken(event.topic), nowMs, 1.0);
@@ -371,10 +422,13 @@ export function recordAbstractTurn(
   upsertEdge(state, topicId, outcomeId, nowMs, 1.0);
   upsertEdge(state, outcomeId, conclusionId, nowMs, 1.0);
 
-  // Inter-turn Markov transition from previous topic/conclusion to new topic
-  const prevTopic = [...state.recentNodeTrail].reverse().find((id) => id.startsWith('topic:'));
+  // 1st-order inter-turn Markov transition
   if (prevTopic && prevTopic !== topicId) {
     upsertEdge(state, prevTopic, topicId, nowMs, 1.0);
+  }
+  // 2nd-order bigram transition: (prevPrevTopic | prevTopic) => topicId
+  if (prevPrevTopic && prevTopic) {
+    upsertBigramEdge(state, `${prevPrevTopic}|${prevTopic}`, topicId, nowMs, 1.25);
   }
   if (state.lastConclusionId && state.lastConclusionId !== topicId) {
     upsertEdge(state, state.lastConclusionId, topicId, nowMs, 0.75);
@@ -387,57 +441,110 @@ export function recordAbstractTurn(
 }
 
 /**
- * Predicts the most likely next abstract context nodes using Laplace-smoothed
- * decayed Markov transition probabilities from the most recent topic/conclusion.
+ * Predicts the most likely next abstract context nodes using Reciprocal Rank
+ * Fusion (RRF) across 2nd-order bigram Markov transitions, 1st-order decayed
+ * Markov transitions, and global decayed priors.
  */
 export function predictNextContext(
   state: ContextGraphState,
   anchorNodeId?: string | null,
   limit = 3,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  prevAnchorNodeId?: string | null
 ): ContextPrediction[] {
+  const recentTopics = state.recentNodeTrail.filter((id) => id.startsWith('topic:'));
   const anchor =
     anchorNodeId && state.nodes[anchorNodeId]
       ? anchorNodeId
-      : [...state.recentNodeTrail].reverse().find((id) => id.startsWith('topic:')) ||
-        state.lastConclusionId;
+      : recentTopics[recentTopics.length - 1] || state.lastConclusionId;
 
-  const outgoing: Array<{ node: ContextNode; weight: number }> = [];
+  const rrfScores = new Map<string, { node: ContextNode; score: number }>();
+  const addRankedList = (items: Array<{ node: ContextNode; weight: number }>, boost: number) => {
+    items
+      .filter((i) => i.weight > 0.01)
+      .sort((a, b) => b.weight - a.weight)
+      .forEach((item, rank) => {
+        const contrib = boost / (2.5 + rank);
+        const cur = rrfScores.get(item.node.id);
+        if (cur) cur.score += contrib;
+        else rrfScores.set(item.node.id, { node: item.node, score: contrib });
+      });
+  };
+
+  // 1) 2nd-order bigram Markov list (strongest when multi-turn pattern exists)
+  const resolvedPairKey =
+    prevAnchorNodeId && anchor
+      ? `${prevAnchorNodeId}|${anchor}`
+      : !anchorNodeId && recentTopics.length >= 2
+        ? `${recentTopics[recentTopics.length - 2]}|${recentTopics[recentTopics.length - 1]}`
+        : null;
+  if (resolvedPairKey && state.bigramEdges) {
+    const bigramList: Array<{ node: ContextNode; weight: number }> = [];
+    for (const edge of Object.values(state.bigramEdges)) {
+      if (edge.from !== resolvedPairKey) continue;
+      const target = state.nodes[edge.to];
+      if (!target) continue;
+      bigramList.push({ node: target, weight: edge.weight * computeDecayFactor(nowMs - edge.lastSeenMs) });
+    }
+    addRankedList(bigramList, 1.45);
+  }
+
+  // 2) 1st-order Markov transition list
   if (anchor) {
+    const firstOrder: Array<{ node: ContextNode; weight: number }> = [];
     for (const edge of Object.values(state.edges)) {
       if (edge.from !== anchor) continue;
       const target = state.nodes[edge.to];
       if (!target) continue;
-      const decayedWeight = edge.weight * computeDecayFactor(nowMs - edge.lastSeenMs);
-      if (decayedWeight > 0.01) {
-        outgoing.push({ node: target, weight: decayedWeight });
-      }
+      firstOrder.push({ node: target, weight: edge.weight * computeDecayFactor(nowMs - edge.lastSeenMs) });
     }
+    addRankedList(firstOrder, 1.0);
   }
 
-  // Fallback to global decayed topic/conclusion priors when no outgoing edges exist yet
-  const candidates =
-    outgoing.length > 0
-      ? outgoing
-      : Object.values(state.nodes)
-          .filter((n) => n.kind === 'topic' || n.kind === 'conclusion')
-          .map((node) => ({
-            node,
-            weight: node.weight * computeDecayFactor(nowMs - node.lastSeenMs),
-          }));
+  // 3) Global decayed prior list (small smoothing weight or primary fallback)
+  const priors = Object.values(state.nodes)
+    .filter((n) => n.kind === 'topic' || n.kind === 'conclusion')
+    .map((node) => ({
+      node,
+      weight: node.weight * computeDecayFactor(nowMs - node.lastSeenMs),
+    }));
+  addRankedList(priors, rrfScores.size === 0 ? 1.0 : 0.28);
 
-  if (candidates.length === 0) return [];
+  if (rrfScores.size === 0) return [];
 
-  const totalMass = candidates.reduce((acc, item) => acc + item.weight + LAPLACE_ALPHA, 0);
-  return candidates
-    .map((item) => ({
-      nodeId: item.node.id,
-      label: item.node.label,
-      kind: item.node.kind,
-      probability: Number(((item.weight + LAPLACE_ALPHA) / totalMass).toFixed(2)),
-    }))
-    .sort((a, b) => b.probability - a.probability)
-    .slice(0, limit);
+  const entries = [...rrfScores.values()].sort((a, b) => b.score - a.score).slice(0, limit);
+  const totalMass = entries.reduce((acc, item) => acc + item.score + LAPLACE_ALPHA * 0.2, 0);
+  return entries.map((item) => ({
+    nodeId: item.node.id,
+    label: item.node.label,
+    kind: item.node.kind,
+    probability: Number(((item.score + LAPLACE_ALPHA * 0.2) / totalMass).toFixed(2)),
+  }));
+}
+
+/**
+ * Generates a concise, privacy-safe abstract guidance line for the LLM system
+ * prompt so learned interaction patterns improve responsiveness without ever
+ * exposing raw messages or personal identifiers.
+ */
+export function buildContextGraphPromptDirective(
+  snapshot: ContextGraphSnapshot | null | undefined
+): string {
+  if (!snapshot || snapshot.totalInteractions < 2) return '';
+  const parts: string[] = [];
+  if (snapshot.dominantTopic) parts.push(`typical focus: ${snapshot.dominantTopic}`);
+  if (snapshot.dominantEmotion) parts.push(`usual tone: ${snapshot.dominantEmotion}`);
+  if (snapshot.responsivenessWeight < 0.48) {
+    parts.push('style: keep replies concise and avoid unnecessary follow-up questions');
+  } else if (snapshot.responsivenessWeight > 0.78) {
+    parts.push('style: warm, engaging replies with one helpful follow-up when natural');
+  }
+  if (snapshot.nextPredictions.length > 0) {
+    const nextHint = snapshot.nextPredictions[0];
+    parts.push(`likely next turn: ${nextHint.label} (${Math.round(nextHint.probability * 100)}%)`);
+  }
+  if (parts.length === 0) return '';
+  return `Abstract Conversation Pattern (no PII): ${parts.join('; ')}.`;
 }
 
 /**

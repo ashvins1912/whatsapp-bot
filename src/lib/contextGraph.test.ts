@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildContextGraphPromptDirective,
   buildContextGraphSummary,
   computeDecayFactor,
   computeResponsivenessWeight,
@@ -96,3 +97,57 @@ test('responsiveness weight softens when owner repeatedly takes over or messages
       computeResponsivenessWeight(restrained, base + 6000)
   );
 });
+
+test('2nd-order bigram Markov edges and RRF predictions distinguish sequences with shared current state', () => {
+  const base = 30_000_000;
+  let state = createEmptyContextGraph(base);
+  // Pattern A: news -> ott -> casual_chat
+  for (let i = 0; i < 4; i++) {
+    state = recordAbstractTurn(state, { mode: 'general', topic: 'news', outcome: 'news_grounded', timestampMs: base + i * 30_000 });
+    state = recordAbstractTurn(state, { mode: 'general', topic: 'ott', outcome: 'answered', timestampMs: base + i * 30_000 + 10_000 });
+    state = recordAbstractTurn(state, { mode: 'general', topic: 'casual_chat', outcome: 'answered', timestampMs: base + i * 30_000 + 20_000 });
+  }
+  // Pattern B: india_states -> ott -> closed_ack
+  for (let i = 0; i < 4; i++) {
+    state = recordAbstractTurn(state, { mode: 'general', topic: 'india_states', outcome: 'answered', timestampMs: base + 200_000 + i * 30_000 });
+    state = recordAbstractTurn(state, { mode: 'general', topic: 'ott', outcome: 'answered', timestampMs: base + 200_000 + i * 30_000 + 10_000 });
+    state = recordAbstractTurn(state, { mode: 'general', topic: 'closed_ack', outcome: 'silent_realistic', timestampMs: base + 200_000 + i * 30_000 + 20_000 });
+  }
+
+  assert.ok(state.bigramEdges && Object.keys(state.bigramEdges).length >= 2);
+  const fromNewsOtt = predictNextContext(state, 'topic:ott', 3, base + 500_000, 'topic:news');
+  const fromIndiaOtt = predictNextContext(state, 'topic:ott', 3, base + 500_000, 'topic:india_states');
+  assert.ok(fromNewsOtt.length > 0 && fromIndiaOtt.length > 0);
+  assert.equal(fromNewsOtt[0].nodeId, 'topic:casual_chat');
+  assert.equal(fromIndiaOtt[0].nodeId, 'topic:closed_ack');
+});
+
+test('buildContextGraphPromptDirective emits strictly abstract guidance with no personal data', () => {
+  const base = 40_000_000;
+  let state = createEmptyContextGraph(base);
+  state = recordAbstractTurn(state, {
+    mode: 'general',
+    topic: normalizeTopicToken('My email is secret@example.com suggest OTT thriller'),
+    emotion: normalizeEmotionToken('feeling curious tonight'),
+    outcome: 'answered',
+    conclusion: 'followup_likely',
+    timestampMs: base + 1000,
+  });
+  // Single turn stays empty so cold noise doesn't bias prompts
+  assert.equal(buildContextGraphPromptDirective(buildContextGraphSummary(state, base + 1500)), '');
+
+  state = recordAbstractTurn(state, {
+    mode: 'general',
+    topic: 'ott',
+    emotion: 'curious',
+    outcome: 'answered',
+    conclusion: 'followup_likely',
+    timestampMs: base + 2000,
+  });
+  const snapshot = buildContextGraphSummary(state, base + 2500);
+  const directive = buildContextGraphPromptDirective(snapshot);
+  assert.ok(directive.length > 0);
+  assert.ok(!directive.includes('secret@example.com'));
+  assert.ok(buildContextGraphPromptDirective(null) === '');
+});
+

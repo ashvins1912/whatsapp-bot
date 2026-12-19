@@ -477,6 +477,7 @@ export function registerAssistantRoutes(app: express.Express) {
         }
       }
 
+      const tenantContextGraph = getContextGraphSnapshot(privacyTenantKey);
       const result = await generateConversationalAssistantReply({
         incomingText: message,
         targetLanguage: language,
@@ -494,6 +495,7 @@ export function registerAssistantRoutes(app: express.Express) {
         rollingSummary: prior?.rollingSummary,
         userProfile,
         sharedKnowledge,
+        contextGraph: tenantContextGraph,
         lastAssistantMessage,
       });
 
@@ -583,6 +585,8 @@ export function registerAssistantRoutes(app: express.Express) {
         emotion: resolvedEmotion,
         topic: resolvedTopic,
         context_graph: updatedGraph,
+        calibrated_confidence: result.analysis?.calibratedConfidence,
+        grounding_score: result.analysis?.grounding?.score,
         user_memory: learned.profile,
         shared_knowledge: updatedShared,
       });
@@ -613,11 +617,29 @@ export function registerAssistantRoutes(app: express.Express) {
   app.post('/api/assistant/reset', authMiddleware, async (req: AuthedRequest, res) => {
     const sessionId = sanitizeSessionId(req.body?.session_id);
     const channelId = typeof req.body?.channel_id === 'string' ? req.body.channel_id.trim() : '';
-    const memoryScope =
-      channelId && isValidUuid(channelId)
-        ? `assistant:${req.user!.id}:${channelId}`
-        : `assistant:${req.user!.id}`;
-    clearConversationMemory(memoryScope, sessionId);
-    return res.json({ reset: true, session_id: sessionId });
+    const requestedMode =
+      req.body?.mode === 'business'
+        ? 'business'
+        : req.body?.mode === 'general'
+          ? 'general'
+          : null;
+    const modesToClear: Array<'general' | 'business'> = requestedMode
+      ? [requestedMode]
+      : ['general', 'business'];
+
+    const baseScopes = new Set<string>([`assistant:${req.user!.id}`]);
+    for (const m of modesToClear) {
+      baseScopes.add(`assistant:${req.user!.id}:${m}`);
+    }
+    if (channelId && isValidUuid(channelId)) {
+      baseScopes.add(`assistant:${req.user!.id}:${channelId}`);
+      for (const m of modesToClear) {
+        baseScopes.add(`assistant:${req.user!.id}:${channelId}:${m}`);
+      }
+    }
+    for (const scope of baseScopes) {
+      clearConversationMemory(scope, sessionId);
+    }
+    return res.json({ reset: true, session_id: sessionId, cleared_scopes: baseScopes.size });
   });
 }

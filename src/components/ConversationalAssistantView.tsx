@@ -390,6 +390,7 @@ export function ConversationalAssistantView({
       .resetAssistant({
         session_id: prevSession,
         channel_id: selectedChannelId || undefined,
+        mode: assistantMode,
       })
       .catch(() => {});
   }

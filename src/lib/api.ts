@@ -932,11 +932,18 @@ export const api = {
     });
   },
 
-  async resetAssistant(payload: { session_id: string; channel_id?: string }) {
-    return request<{ reset: boolean; session_id: string }>('/api/assistant/reset', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+  async resetAssistant(payload: {
+    session_id: string;
+    channel_id?: string;
+    mode?: 'general' | 'business';
+  }) {
+    return request<{ reset: boolean; session_id: string; cleared_scopes?: number }>(
+      '/api/assistant/reset',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
   },
 
   async getPrivacySettings() {

@@ -1,3 +1,5 @@
+import { calibrateDecisionConfidence, hasNegatedCue } from './contextComposer';
+
 export type SpeechAct =
   | 'emoji_reaction'
   | 'punctuation_noise'
@@ -68,6 +70,8 @@ export interface ConversationAnalysisResult {
   explanation: string;
   passScores: AnalyzerPassBreakdown;
   grounding?: GroundednessReport;
+  adaptiveThreshold?: number;
+  calibratedConfidence?: number;
 }
 
 export interface AnalyzeMessageInput {
@@ -87,6 +91,8 @@ export interface AnalyzeMessageInput {
   ownerAlreadyReplied?: boolean;
   autoReplyPaused?: boolean;
   chatPaused?: boolean;
+  /** Learned 0..1 responsiveness prior from the privacy-safe context graph */
+  graphResponsivenessWeight?: number;
 }
 
 // Comprehensive Unicode emoji regex covering ZWJ sequences, variation selectors,
@@ -114,19 +120,24 @@ const CLOSED_ACK_TOKENS = new Set([
   'nahi', 'nai', 'na', 'mat', 'rehne', 'chalta', 'chalo', 'bas', 'kuch', 'koi',
   'samajh', 'gaya', 'gayi', 'ho', 'hua', 'done', 'okji', 'hanjii', 'hmji',
   'shukriya', 'dhanyavaad', 'dhanyawad', 'chhod', 'chodo', 'baad', 'mein', 'abhi',
+  // Devanagari closed acknowledgements & fillers
+  'ठीक', 'हाँ', 'हां', 'नहीं', 'अच्छा', 'शुक्रिया', 'धन्यवाद', 'बाय', 'समझ', 'जी', 'है',
 ]);
 
 const CLOSED_PHRASES_RE =
-  /^(?:ok(?:ay|ey|ie)?(?:\s+(?:ji|bro|bhai|yaar|boss|sir|ma'?am|dear|friend|thanks?|thank\s+you|cool|fine|done|great|good|got\s+it|noted))?|k{1,3}|hmm+|mhm+|oh+|ah+|got\s+it|noted(?:\s+thanks?)?|all\s+good|all\s+set|sounds?\s+good|fair\s+enough|no\s+worries|no\s+problem|no\s+thanks|nothing\s+(?:much|else|now)|never\s+mind|leave\s+it|forget\s+it|i\s+see|i\s+understand|makes?\s+sense|understood|copy\s+that|roger(?:\s+that)?|same\s+here|that'?s\s+(?:fine|good|ok|okay|cool|nice|great|all|it)|we'?re\s+good|i'?m\s+(?:good|fine|done|okay|ok|heading\s+out|going\s+to\s+sleep)|going\s+to\s+bed|talk\s+later|see\s+ya|catch\s+you\s+later|have\s+a\s+good\s+(?:day|night|one)|done(?:\s+deal)?|alright(?:\s+then)?|fine\s+by\s+me|ach?h?a+(?:\s+(?:ji|hai|th(?:ee|e|i)?k\s+hai|ok|okay|bhai|yaar))?|th(?:ee|e|i)?k\s+hai(?:\s+ji|\s+bhai|\s+yaar)?|sab\s+(?:th(?:ee|e|i)?k|badhiya|badiya|sahi)(?:\s+hai)?|sahi\s+hai|samajh\s+(?:gaya|gayi|aa\s+gaya)|kuch\s+nahi(?:\s+bas)?|koi\s+baat\s+nahi|bas\s+(?:itna\s+hi|yahi|th(?:ee|e|i)?k\s+hai)|chalo\s+(?:th(?:ee|e|i)?k\s+hai|bye|phir)|baad\s+mein\s+baat|abhi\s+busy\s+hoon|haan?\s+(?:ji|th(?:ee|e|i)?k\s+hai|ok|okay|sahi\s+hai|bhai|yaar)?|ji\s+(?:ha|haan|ok|okay|th(?:ee|e|i)?k\s+hai|bilkul)?|nahi\s+(?:shukriya|thanks?|bas|kuch\s+nahi)|rehne\s+do|chhod\s+do|ha+ha+|he+he+|lo+l+|lm+a+o+)[.!,\s]*$/i;
+  /^(?:ok(?:ay|ey|ie)?(?:\s+(?:ji|bro|bhai|yaar|boss|sir|ma'?am|dear|friend|thanks?|thank\s+you|cool|fine|done|great|good|got\s+it|noted))?|k{1,3}|hmm+|mhm+|oh+|ah+|got\s+it|noted(?:\s+thanks?)?|all\s+good|all\s+set|sounds?\s+good|fair\s+enough|no\s+worries|no\s+problem|no\s+thanks|nothing\s+(?:much|else|now)|never\s+mind|leave\s+it|forget\s+it|i\s+see|i\s+understand|makes?\s+sense|understood|copy\s+that|roger(?:\s+that)?|same\s+here|that'?s\s+(?:fine|good|ok|okay|cool|nice|great|all|it)|we'?re\s+good|i'?m\s+(?:good|fine|done|okay|ok|heading\s+out|going\s+to\s+sleep)|going\s+to\s+bed|talk\s+later|see\s+ya|catch\s+you\s+later|have\s+a\s+good\s+(?:day|night|one)|done(?:\s+deal)?|alright(?:\s+then)?|fine\s+by\s+me|ach?h?a+(?:\s+(?:ji|hai|th(?:ee|e|i)?k\s+hai|ok|okay|bhai|yaar))?|th(?:ee|e|i)?k\s+hai(?:\s+ji|\s+bhai|\s+yaar)?|sab\s+(?:th(?:ee|e|i)?k|badhiya|badiya|sahi)(?:\s+hai)?|sahi\s+hai|samajh\s+(?:gaya|gayi|aa\s+gaya)|kuch\s+nahi(?:\s+bas)?|koi\s+baat\s+nahi|bas\s+(?:itna\s+hi|yahi|th(?:ee|e|i)?k\s+hai)|chalo\s+(?:th(?:ee|e|i)?k\s+hai|bye|phir)|baad\s+mein\s+baat|abhi\s+busy\s+hoon|haan?\s+(?:ji|th(?:ee|e|i)?k\s+hai|ok|okay|sahi\s+hai|bhai|yaar)?|ji\s+(?:ha|haan|ok|okay|th(?:ee|e|i)?k\s+hai|bilkul)?|nahi\s+(?:shukriya|thanks?|bas|kuch\s+nahi)|rehne\s+do|chhod\s+do|ha+ha+|he+he+|lo+l+|lm+a+o+|ठीक\s+है|अच्छा\s+जी|हाँ\s+जी|हां\s+जी|समझ\s+गया|समझ\s+गई|शुक्रिया|धन्यवाद|बाय)[.!,\s]*$/i;
 
 const SHORT_CLOSING_RE =
-  /^(?:bye+|good\s*bye|gn|good\s*night|tc|take\s+care|thanks?|thank\s+you|thx|thnx|tysm|shukriya|dhanyavaad|dhanyawad|alvida|ok\s+bye|bye\s+bye|bye\s+ji|bye\s+bhai|bye\s+yaar)[.!,\s]*$/i;
+  /^(?:bye+|good\s*bye|gn|good\s*night|tc|take\s+care|thanks?|thank\s+you|thx|thnx|tysm|shukriya|dhanyavaad|dhanyawad|alvida|ok\s+bye|bye\s+bye|bye\s+ji|bye\s+bhai|bye\s+yaar|शुक्रिया|धन्यवाद|बाय|अलविदा)[.!,\s]*$/i;
 
 const EXPLICIT_BUSINESS_RE =
   /\b(price|pricing|cost|rate|rates|fee|fees|quote|kimat|keemat|daam|precio|prix|plan|plans|subscription|order|ord[-#\s]?\d+|tracking|track\s+(?:my\s+)?order|delivery|deliver|dispatch|ship|shipping|refund|return|exchange|warranty|payment|pay\s+now|upi|qr\s+code|bank\s+transfer|invoice|receipt|cod|opening\s+hours|store\s+hours|shop\s+timing|address|location|book\s+(?:an?\s+)?appointment|reschedule|slot|discount|coupon|offer|buy|purchase)\b/i;
 
 const QUESTION_WORD_RE =
   /\b(what|why|how|when|where|which|who|whose|whom|can\s+you|could\s+you|would\s+you|will\s+you|do\s+you|did\s+you|is\s+there|are\s+there|should\s+i|kya|kyun|kyu|kaise|kaisi|kab|kahan|kaha|kaun|kitne|kitna|kitni|kis|kisko|kisme|batao|bataiye|btaiye|btao|samjhao|explain|describe|define|suggest|recommend|find|search|share|show|dikhao|dikhaye|tell\s+me|help\s+me|list|give\s+me)\b/i;
+
+const DEVANAGARI_QUESTION_RE =
+  /(?:^|[\s.,!?;:])(?:क्या|कैसे|क्यों|कब|कहाँ|कहां|कौन|कितना|कितने|कितनी|बताओ|बताइए|समझाओ)(?=$|[\s.,!?;:?])/u;
 
 const EMOTION_DISCLOSURE_RE =
   /\b(stressed|stress|anxious|overwhelmed|tension|pareshan|worried|sad|lonely|down|upset|mood\s+off|dukhi|heartbroken|feeling\s+low|tired|exhausted|sleepy|thak|bored|boring|bore\s+ho|frustrated|angry|irritated|gussa|excited|thrilled|super\s+happy|hyped|miss\s+you|scared|nervous|confused|stuck|happy\s+today|feeling\s+great|feeling\s+good|rough\s+day|long\s+day|bad\s+day)\b/i;
@@ -159,8 +170,19 @@ const MAX_ANALYZER_CACHE = 256;
 const emojiOnlyCache = new Map<string, boolean>();
 const closedStmtCache = new Map<string, boolean>();
 
+function memoGet(cache: Map<string, boolean>, key: string): boolean | undefined {
+  const val = cache.get(key);
+  if (val === undefined) return undefined;
+  // True LRU promotion: move recently accessed entry to the tail
+  cache.delete(key);
+  cache.set(key, val);
+  return val;
+}
+
 function memoSet(cache: Map<string, boolean>, key: string, value: boolean): boolean {
-  if (cache.size >= MAX_ANALYZER_CACHE) {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= MAX_ANALYZER_CACHE) {
     const oldest = cache.keys().next().value;
     if (oldest !== undefined) cache.delete(oldest);
   }
@@ -187,7 +209,7 @@ export function stripEmojisFromText(raw: string): string {
 export function isEmojiOnlyMessage(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
-  const cached = emojiOnlyCache.get(trimmed);
+  const cached = memoGet(emojiOnlyCache, trimmed);
   if (cached !== undefined) return cached;
   const hasEmoji = /\p{Extended_Pictographic}|\p{Regional_Indicator}{2}/u.test(trimmed);
   if (!hasEmoji) return memoSet(emojiOnlyCache, trimmed, false);
@@ -207,21 +229,24 @@ export function isPunctuationOrSymbolOnly(raw: string): boolean {
 }
 
 /**
- * Returns true when text has explicit transactional/commerce intent.
+ * Returns true when text has explicit, non-negated transactional/commerce intent.
  */
 export function hasSubstantiveBusinessSignal(raw: string): boolean {
-  return EXPLICIT_BUSINESS_RE.test(raw.trim());
+  const trimmed = raw.trim();
+  if (!EXPLICIT_BUSINESS_RE.test(trimmed)) return false;
+  // Ignore negated mentions like "no order issue, just saying hi"
+  return !hasNegatedCue(trimmed, EXPLICIT_BUSINESS_RE);
 }
 
 /**
  * Checks whether a message is a closed conversational statement, filler, or
- * bare acknowledgement (English + Hinglish) that normally shouldn't receive
- * a robotic auto-reply.
+ * bare acknowledgement (English + Hinglish + Devanagari) that normally shouldn't
+ * receive a robotic auto-reply.
  */
 export function isClosedStatementOrBackchannel(raw: string): boolean {
   const key = raw.trim();
   if (!key) return true;
-  const cached = closedStmtCache.get(key);
+  const cached = memoGet(closedStmtCache, key);
   if (cached !== undefined) return cached;
 
   const stripped = stripEmojisFromText(key)
@@ -318,6 +343,7 @@ export function analyzeConversationMessage(
         requiresFactCheck: false,
         safeToRespond: false,
       },
+      calibratedConfidence: 0,
     };
   }
 
@@ -343,6 +369,13 @@ export function analyzeConversationMessage(
         discourseContext: 0,
         policyGate: 0,
       },
+      grounding: {
+        score: 1,
+        hasVerifiedSource: false,
+        requiresFactCheck: false,
+        safeToRespond: false,
+      },
+      calibratedConfidence: 0,
     };
   }
 
@@ -366,8 +399,12 @@ export function analyzeConversationMessage(
 
   // ── Pass 2: Speech-Act & Closed-Statement Classification ────────────────────
   const isClosed = !emojiOnly && !punctuationOnly && isClosedStatementOrBackchannel(textWithoutEmoji);
-  const isQuestion = raw.includes('?') || QUESTION_WORD_RE.test(lowerClean);
-  const isEmotionShare = EMOTION_DISCLOSURE_RE.test(lowerClean);
+  const isQuestion =
+    raw.includes('?') ||
+    QUESTION_WORD_RE.test(lowerClean) ||
+    DEVANAGARI_QUESTION_RE.test(textWithoutEmoji);
+  const rawEmotionHit = EMOTION_DISCLOSURE_RE.test(lowerClean);
+  const isEmotionShare = rawEmotionHit && !hasNegatedCue(lowerClean, EMOTION_DISCLOSURE_RE);
   const isShortClosing = SHORT_CLOSING_RE.test(lowerClean);
   const isAffirmative = AFFIRMATIVE_REPLY_RE.test(lowerClean);
   const isShortTopicAnswer = SHORT_TOPIC_ANSWER_RE.test(lowerClean);
@@ -520,6 +557,13 @@ export function analyzeConversationMessage(
         discourseContext: discourseScore,
         policyGate: 0,
       },
+      grounding: {
+        score: 1,
+        hasVerifiedSource: false,
+        requiresFactCheck: false,
+        safeToRespond: false,
+      },
+      calibratedConfidence: 0,
     };
   }
 
@@ -544,6 +588,13 @@ export function analyzeConversationMessage(
         discourseContext: discourseScore,
         policyGate: 0,
       },
+      grounding: {
+        score: 1,
+        hasVerifiedSource: false,
+        requiresFactCheck: false,
+        safeToRespond: false,
+      },
+      calibratedConfidence: 0,
     };
   }
 
@@ -577,16 +628,25 @@ export function analyzeConversationMessage(
         discourseContext: discourseScore,
         policyGate: 0,
       },
+      grounding: {
+        score: 1,
+        hasVerifiedSource: false,
+        requiresFactCheck: false,
+        safeToRespond: false,
+      },
+      calibratedConfidence: 0,
     };
   }
 
   // Direct reply to an open question we just asked (e.g. "Hindi" / "thriller" / "yes")
   if (answeringAssistantQuestion && (isShortTopicAnswer || isAffirmative)) {
+    const directScore = Math.max(weightedScore, 0.78);
+    const directGrounding = 0.84;
     return {
       shouldReply: true,
       reason: 'DIRECT_ANSWER_TO_QUESTION',
       speechAct: input.activeTopic === 'ott' ? 'refinement' : 'open_statement',
-      conversationalScore: Math.max(weightedScore, 0.78),
+      conversationalScore: directScore,
       hasBusinessSignal,
       allowBusinessOptions,
       allowBusinessFallback,
@@ -602,6 +662,18 @@ export function analyzeConversationMessage(
         discourseContext: discourseScore,
         policyGate: 1,
       },
+      grounding: {
+        score: directGrounding,
+        hasVerifiedSource: Boolean(input.hasOttIntent || input.hasGkMatch || input.hasNewsIntent),
+        requiresFactCheck: false,
+        safeToRespond: true,
+      },
+      calibratedConfidence: calibrateDecisionConfidence({
+        analyzerScore: directScore,
+        groundingScore: directGrounding,
+        matchConfidence: input.socialConfidence ?? directScore,
+        graphResponsivenessWeight: input.graphResponsivenessWeight,
+      }),
     };
   }
 
@@ -638,6 +710,13 @@ export function analyzeConversationMessage(
         discourseContext: discourseScore,
         policyGate: 0,
       },
+      grounding: {
+        score: 1,
+        hasVerifiedSource: false,
+        requiresFactCheck: false,
+        safeToRespond: false,
+      },
+      calibratedConfidence: 0,
     };
   }
 
@@ -651,10 +730,18 @@ export function analyzeConversationMessage(
   else if (isQuestion) reason = 'QUESTION_DETECTED';
   else if (input.socialMoment && input.socialMoment !== 'open_chat') reason = 'SOCIAL_MOMENT';
 
-  // Final realism threshold: reject low-signal fragments that carry no question,
-  // no emotion, no topic match, and low lexical richness.
-  const threshold = isGeneralMode ? 0.46 : 0.42;
-  const shouldReply = explicitOverride || weightedScore >= threshold || (!isGeneralMode && Boolean(input.hasMatchedBusinessRule));
+  // Bounded adaptive realism threshold driven by learned context-graph responsiveness.
+  // Never weakens Pass 0, emoji, punctuation, closing, or closed-statement hard gates.
+  const baseThreshold = isGeneralMode ? 0.46 : 0.42;
+  const graphShift =
+    typeof input.graphResponsivenessWeight === 'number' && Number.isFinite(input.graphResponsivenessWeight)
+      ? Math.max(-0.06, Math.min(0.06, (0.72 - input.graphResponsivenessWeight) * 0.14))
+      : 0;
+  const threshold = Number(Math.max(0.38, Math.min(0.54, baseThreshold + graphShift)).toFixed(3));
+  const shouldReply =
+    explicitOverride ||
+    weightedScore >= threshold ||
+    (!isGeneralMode && Boolean(input.hasMatchedBusinessRule));
 
   const hasVerifiedSource = Boolean(
     input.hasNewsIntent ||
@@ -676,6 +763,19 @@ export function analyzeConversationMessage(
             ? 0.45
             : 0.68
   );
+
+  const calibratedConfidence = shouldReply
+    ? calibrateDecisionConfidence({
+        analyzerScore: weightedScore,
+        groundingScore,
+        matchConfidence: Math.max(
+          input.socialConfidence ?? 0,
+          input.keywordConfidence ?? 0,
+          hasVerifiedSource ? 0.94 : weightedScore
+        ),
+        graphResponsivenessWeight: input.graphResponsivenessWeight,
+      })
+    : 0;
 
   return {
     shouldReply,
@@ -705,5 +805,7 @@ export function analyzeConversationMessage(
       requiresFactCheck,
       safeToRespond: shouldReply,
     },
+    adaptiveThreshold: threshold,
+    calibratedConfidence,
   };
 }
