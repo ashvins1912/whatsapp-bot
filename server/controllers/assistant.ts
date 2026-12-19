@@ -47,8 +47,14 @@ import {
   isChatSuppressedByOwner,
   recordOwnerTakeover,
   setTenantEncryptionKey,
+  unassignBotFromChat,
   updateTenantPrivacySettings,
 } from '../services/privacyStateStore';
+import {
+  assignAndOptionallyReply,
+  assignAndReplyAllPending,
+  formatPendingChatsSummary,
+} from '../services/botHandoff';
 import {
   getContextGraphSnapshot,
   recordContextTransition,
@@ -150,6 +156,50 @@ export function registerAssistantRoutes(app: express.Express) {
           controlReply = isHiTop
             ? 'Is chat ke liye bot dobara resume ho gaya hai!'
             : 'Bot resumed for this chat.';
+        } else if (controlCmd.kind === 'assign_bot' && controlCmd.targetPhone) {
+          const targetScope = channelId && isValidUuid(channelId) ? (await findUserDevice(channelId, req.user!.id).catch(() => null))?.gowa_device_id || 'assistant' : 'assistant';
+          const assignMode = controlCmd.assignMode || 'new_only';
+          const handoffRes = await assignAndOptionallyReply({
+            tenantKey: privacyTenantKey,
+            scopeKey: targetScope,
+            contactKey: controlCmd.targetPhone,
+            mode: assignMode,
+            durationMinutes: controlCmd.cooldownMinutes,
+            assignedBy: 'owner_command',
+          });
+          updatedStatus = getTenantPrivacyStatus(privacyTenantKey);
+          controlReply =
+            assignMode === 'reply_and_new'
+              ? handoffRes.replied
+                ? `Bot assigned to +${controlCmd.targetPhone} and replied to their waiting message.`
+                : `Bot assigned to +${controlCmd.targetPhone} (will handle new messages; no waiting WhatsApp message to reply to yet).`
+              : `Bot assigned to +${controlCmd.targetPhone} for upcoming new messages.`;
+        } else if (controlCmd.kind === 'unassign_bot' && controlCmd.targetPhone) {
+          const targetScope = channelId && isValidUuid(channelId) ? (await findUserDevice(channelId, req.user!.id).catch(() => null))?.gowa_device_id || 'assistant' : 'assistant';
+          const removed = unassignBotFromChat(privacyTenantKey, targetScope, controlCmd.targetPhone);
+          updatedStatus = getTenantPrivacyStatus(privacyTenantKey);
+          controlReply = removed
+            ? `Bot unassigned from +${controlCmd.targetPhone}. You have control again.`
+            : `No active bot assignment found for +${controlCmd.targetPhone}.`;
+        } else if (controlCmd.kind === 'assign_all_pending') {
+          const batch = await assignAndReplyAllPending({ tenantKey: privacyTenantKey, maxBatch: 10 });
+          updatedStatus = getTenantPrivacyStatus(privacyTenantKey);
+          controlReply =
+            batch.totalWaiting === 0
+              ? 'No unanswered chats are waiting right now.'
+              : `Assigned bot to ${batch.processed}/${batch.totalWaiting} waiting chat(s); sent ${batch.repliedCount} immediate reply(s).`;
+        } else if (controlCmd.kind === 'pending_chats') {
+          controlReply = formatPendingChatsSummary(updatedStatus);
+        } else if (controlCmd.kind === 'auto_assign_setting') {
+          updatedStatus = updateTenantPrivacySettings(privacyTenantKey, {
+            autoAssignUnansweredEnabled: controlCmd.autoAssignEnabled ?? true,
+            ...(controlCmd.autoAssignMinutes !== undefined
+              ? { autoAssignAfterMinutes: controlCmd.autoAssignMinutes }
+              : {}),
+          });
+          controlReply = updatedStatus.autoAssignUnansweredEnabled
+            ? `Auto-assign unanswered chats is ON (after ${updatedStatus.autoAssignAfterMinutes} min without your reply).`
+            : 'Auto-assign unanswered chats is OFF.';
         } else if (controlCmd.kind === 'set_key') {
           try {
             updatedStatus = setTenantEncryptionKey(privacyTenantKey, controlCmd.secretKey || '');

@@ -56,8 +56,14 @@ import {
   getTenantPrivacyStatus,
   recordOwnerTakeover,
   setTenantEncryptionKey,
+  unassignBotFromChat,
   updateTenantPrivacySettings,
 } from '../services/privacyStateStore';
+import {
+  assignAndOptionallyReply,
+  assignAndReplyAllPending,
+  formatPendingChatsSummary,
+} from '../services/botHandoff';
 
 const phoneJid = /^([1-9]\d{6,14})(?::\d+)?@s\.whatsapp\.net$/i;
 
@@ -231,6 +237,55 @@ export async function handleNormalizedOwnerCommand(body: Record<string, unknown>
           } else if (control.kind === 'resume_chat' && control.targetPhone) {
             clearOwnerTakeover(tKey, deviceId, control.targetPhone);
             msg = `✅ Bot resumed for +${control.targetPhone}.`;
+          } else if (control.kind === 'assign_bot' && control.targetPhone) {
+            const assignMode = control.assignMode || 'new_only';
+            const res = await assignAndOptionallyReply({
+              tenantKey: tKey,
+              scopeKey: deviceId,
+              contactKey: control.targetPhone,
+              mode: assignMode,
+              durationMinutes: control.cooldownMinutes,
+              assignedBy: 'owner_command',
+              triggerId: id,
+            });
+            const durText = control.cooldownMinutes ? ` for ${control.cooldownMinutes}m` : '';
+            if (assignMode === 'reply_and_new') {
+              msg = res.replied
+                ? `✅ Bot assigned to +${control.targetPhone}${durText} and replied to their last waiting message. It will handle new messages too.`
+                : res.reason === 'ASSIGNED_NO_PENDING_MESSAGE'
+                  ? `✅ Bot assigned to +${control.targetPhone}${durText}. No waiting unanswered message found, so it will handle all new messages.`
+                  : `✅ Bot assigned to +${control.targetPhone}${durText}. Could not auto-reply to the previous message (${res.reason}), will handle new messages.`;
+            } else {
+              msg = `✅ Bot assigned to +${control.targetPhone}${durText} for upcoming new messages. Send "unassign bot +${control.targetPhone}" to take control back.`;
+            }
+          } else if (control.kind === 'unassign_bot' && control.targetPhone) {
+            const existed = unassignBotFromChat(tKey, deviceId, control.targetPhone);
+            msg = existed
+              ? `✅ Bot unassigned from +${control.targetPhone}. You have control again.`
+              : `ℹ️ No active bot assignment found for +${control.targetPhone}.`;
+          } else if (control.kind === 'assign_all_pending') {
+            const batch = await assignAndReplyAllPending({
+              tenantKey: tKey,
+              scopeKey: deviceId,
+              maxBatch: 10,
+              triggerId: id,
+            });
+            msg =
+              batch.totalWaiting === 0
+                ? 'ℹ️ No unanswered chats are waiting right now.'
+                : `✅ Assigned bot to ${batch.processed}/${batch.totalWaiting} waiting chat(s); sent ${batch.repliedCount} immediate ${batch.repliedCount === 1 ? 'reply' : 'replies'}.`;
+          } else if (control.kind === 'pending_chats') {
+            msg = formatPendingChatsSummary(getTenantPrivacyStatus(tKey));
+          } else if (control.kind === 'auto_assign_setting') {
+            const updated = updateTenantPrivacySettings(tKey, {
+              autoAssignUnansweredEnabled: control.autoAssignEnabled ?? true,
+              ...(control.autoAssignMinutes !== undefined
+                ? { autoAssignAfterMinutes: control.autoAssignMinutes }
+                : {}),
+            });
+            msg = updated.autoAssignUnansweredEnabled
+              ? `✅ Auto-assign unanswered chats is ON (after ${updated.autoAssignAfterMinutes} min without your reply).`
+              : '✅ Auto-assign unanswered chats is OFF.';
           } else if (control.kind === 'set_key') {
             try {
               const st = setTenantEncryptionKey(tKey, control.secretKey || '');

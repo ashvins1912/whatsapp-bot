@@ -3,6 +3,7 @@ import { databaseReady } from './server/db';
 import { tenantRlsEnabled } from './server/tenantScope';
 import { telemetryMiddleware, metricsText, startTraceExporter } from './server/telemetry';
 import { startQueueWorker, INBOUND_QUEUE_ENABLED } from './server/services/queueWorker';
+import { startAutoAssignSweepWorker } from './server/services/botHandoff';
 import { queueSnapshot } from './server/db';
 import { constantTimeEqualStrings } from './server/crypto';
 import { INTERNAL_N8N_SECRET } from './server/runtime';
@@ -170,7 +171,7 @@ async function startServer() {
     }
   }
 
-  const stopWorker=startQueueWorker(),stopExporter=startTraceExporter();
+  const stopWorker=startQueueWorker(),stopExporter=startTraceExporter(),stopAutoAssign=startAutoAssignSweepWorker();
   const listener=app.listen(PORT, '0.0.0.0', () => {
     console.log(
       `RelayWA server running on http://0.0.0.0:${PORT} (db=${dbInfo.engine}, ssl=${dbInfo.sslActive})`
@@ -178,6 +179,7 @@ async function startServer() {
   });
   for(const signal of ['SIGTERM','SIGINT'] as const)process.once(signal,()=>{
     stopExporter();
+    stopAutoAssign();
     const serverClosed=new Promise<void>(resolve=>listener.close(()=>resolve()));
     void Promise.all([stopWorker(),serverClosed]).then(()=>process.exit(0));
     setTimeout(()=>process.exit(0),40000).unref();

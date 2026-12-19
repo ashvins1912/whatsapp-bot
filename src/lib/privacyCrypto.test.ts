@@ -62,3 +62,55 @@ test('redactSecretFromText strips raw encryption passphrases before display or h
   const untouched = redactSecretFromText('Recommend a Hindi comedy show');
   assert.equal(untouched, 'Recommend a Hindi comedy show');
 });
+
+test('parseSelfChatControlCommand parses bot handoff, seen-message reply, and auto-assign commands without collisions', () => {
+  const assignNew = parseSelfChatControlCommand('assign bot +91 98765 43210 new');
+  assert.equal(assignNew?.kind, 'assign_bot');
+  assert.equal(assignNew?.targetPhone, '919876543210');
+  assert.equal(assignNew?.assignMode, 'new_only');
+
+  const assignNow = parseSelfChatControlCommand('assign bot +919876543210 now 30m');
+  assert.equal(assignNow?.kind, 'assign_bot');
+  assert.equal(assignNow?.targetPhone, '919876543210');
+  assert.equal(assignNow?.assignMode, 'reply_and_new');
+  assert.equal(assignNow?.cooldownMinutes, 30);
+
+  const botReply = parseSelfChatControlCommand('bot reply +919876543210');
+  assert.equal(botReply?.kind, 'assign_bot');
+  assert.equal(botReply?.targetPhone, '919876543210');
+  assert.equal(botReply?.assignMode, 'reply_and_new');
+
+  const replySeen = parseSelfChatControlCommand('reply seen +919876543210');
+  assert.equal(replySeen?.kind, 'assign_bot');
+  assert.equal(replySeen?.targetPhone, '919876543210');
+  assert.equal(replySeen?.assignMode, 'reply_and_new');
+
+  const unassign = parseSelfChatControlCommand('unassign bot +919876543210');
+  assert.equal(unassign?.kind, 'unassign_bot');
+  assert.equal(unassign?.targetPhone, '919876543210');
+
+  assert.equal(parseSelfChatControlCommand('assign all pending')?.kind, 'assign_all_pending');
+  assert.equal(parseSelfChatControlCommand('sabko bot reply')?.kind, 'assign_all_pending');
+  assert.equal(parseSelfChatControlCommand('pending chats')?.kind, 'pending_chats');
+  assert.equal(parseSelfChatControlCommand('waiting chats')?.kind, 'pending_chats');
+
+  const autoOn = parseSelfChatControlCommand('auto assign 5m');
+  assert.equal(autoOn?.kind, 'auto_assign_setting');
+  assert.equal(autoOn?.autoAssignEnabled, true);
+  assert.equal(autoOn?.autoAssignMinutes, 5);
+
+  const autoHours = parseSelfChatControlCommand('auto assign 2h');
+  assert.equal(autoHours?.kind, 'auto_assign_setting');
+  assert.equal(autoHours?.autoAssignEnabled, true);
+  assert.equal(autoHours?.autoAssignMinutes, 120);
+
+  const autoOff = parseSelfChatControlCommand('auto assign off');
+  assert.equal(autoOff?.kind, 'auto_assign_setting');
+  assert.equal(autoOff?.autoAssignEnabled, false);
+
+  // Non-collision checks with payment commands and normal chat
+  assert.equal(parseSelfChatControlCommand('pay +919876543210 500'), null);
+  assert.equal(parseSelfChatControlCommand('received 500 from +919876543210'), null);
+  assert.equal(parseSelfChatControlCommand('I will reply to you soon'), null);
+});
+

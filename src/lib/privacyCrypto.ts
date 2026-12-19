@@ -29,15 +29,25 @@ export type SelfChatControlKind =
   | 'auto_reply_on'
   | 'pause_chat'
   | 'resume_chat'
+  | 'assign_bot'
+  | 'unassign_bot'
+  | 'assign_all_pending'
+  | 'pending_chats'
+  | 'auto_assign_setting'
   | 'set_key'
   | 'clear_key'
   | 'privacy_status';
+
+export type BotAssignReplyMode = 'new_only' | 'reply_and_new';
 
 export interface ParsedSelfChatControl {
   kind: SelfChatControlKind;
   secretKey?: string;
   targetPhone?: string;
   cooldownMinutes?: number;
+  assignMode?: BotAssignReplyMode;
+  autoAssignEnabled?: boolean;
+  autoAssignMinutes?: number;
 }
 
 export const PRIVACY_DISCLOSURE_COPY = {
@@ -80,11 +90,17 @@ export const SELF_CHAT_COMMAND_GUIDE: Array<{
 }> = [
   { command: 'auto reply off', description: 'Pause automatic replies everywhere (also: bot band karo)' },
   { command: 'auto reply on', description: 'Activate automatic replies (also: bot chalu karo)' },
+  { command: 'assign bot +919876543210 new', description: 'Let bot handle upcoming messages from this number' },
+  { command: 'bot reply +919876543210', description: 'Assign bot & reply immediately to seen/waiting message' },
+  { command: 'assign all pending', description: 'Assign bot to reply to all waiting unanswered chats' },
+  { command: 'unassign bot +919876543210', description: 'Take control back from the bot for this number' },
+  { command: 'pending chats', description: 'See contacts waiting for a reply & bot-assigned chats' },
+  { command: 'auto assign 5m', description: 'Auto-assign unanswered chats after 5 min (or: auto assign off)' },
   { command: 'pause chat', description: 'Mark current chat as owner-replied so the bot stays quiet' },
   { command: 'resume chat', description: 'Let the assistant reply in the current chat again' },
   { command: 'set key <your-passphrase>', description: 'Lock your workspace with an AES-256-GCM encryption key' },
   { command: 'clear key', description: 'Remove your active custom encryption key from memory' },
-  { command: 'privacy status', description: 'Check auto-reply state, paused chats, and encryption status' },
+  { command: 'privacy status', description: 'Check auto-reply, auto-assign, paused chats, and encryption' },
 ];
 
 /**
@@ -202,10 +218,41 @@ const RESUME_CHAT_RE =
 const PRIVACY_STATUS_RE =
   /^(?:\/)?(?:privacy\s+status|encryption\s+status|e2e\s+status|bot\s+status|auto[\s-]?reply\s+status|key\s+status)\s*[.?!]?$/i;
 
+const PENDING_CHATS_RE =
+  /^(?:\/)?(?:pending|waiting|unanswered|seen|assigned)(?:\s+chats?|\s+messages?|\s+list)?\s*[.?!]?$/i;
+
+const ASSIGN_ALL_PENDING_RE =
+  /^(?:\/)?(?:assign(?:\s+bot)?\s+(?:all|all\s+pending|pending|waiting)|bot\s+(?:handle|takeover|take\s+over|reply)\s+(?:all|all\s+pending|pending|waiting)|reply\s+(?:to\s+)?all(?:\s+pending|\s+waiting|\s+unanswered)?|sabko\s+bot\s+(?:reply|de\s*do))\s*[.!]?$/i;
+
+const AUTO_ASSIGN_SETTING_RE =
+  /^(?:\/)?auto[\s-]?assign(?:\s+(?:unanswered|bot|chats?))?(?:\s+(on|off|enable|disable|band|chalu|(\d{1,4})\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)))?\s*[.!]?$/i;
+
+const UNASSIGN_BOT_RE =
+  /^(?:\/)?(?:unassign(?:\s+bot)?|release(?:\s+bot)?|remove\s+bot(?:\s+from)?|take\s+back|stop\s+bot(?:\s+for)?)\s+(\+?\d[\d\s-]{6,18}\d)\s*[.!]?$/i;
+
+const ASSIGN_BOT_RE =
+  /^(?:\/)?(?:(bot\s+reply|reply\s+seen|reply\s+now|reply\s+to|assign(?:\s+bot)?(?:\s+to)?|bot\s+(?:handle|takeover|take\s+over|assign)))\s+(\+?\d[\d\s-]{6,18}\d)(?:\s+(now|seen|reply|last|new|upcoming|only\s+new))?(?:\s+(\d{1,4})\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours))?\s*[.!]?$/i;
+
+function parseDurationToMinutes(value: string | undefined, unit: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  const isHours = Boolean(unit && /^h/i.test(unit));
+  const mins = isHours ? n * 60 : n;
+  return Math.min(1440, Math.max(1, Math.round(mins)));
+}
+
+function normalizeInlinePhone(raw: string): string | undefined {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length < 7 || digits.length > 15) return undefined;
+  return digits;
+}
+
 /**
  * Parses self-chat control commands (English & Hinglish) for toggling auto-reply,
- * pausing/resuming individual chats, setting/clearing AES-256-GCM encryption keys,
- * and checking privacy status.
+ * pausing/resuming individual chats, assigning the bot to contacts (new messages
+ * or immediate reply to seen/waiting message), setting auto-assign timeouts,
+ * setting/clearing AES-256-GCM encryption keys, and checking privacy status.
  */
 export function parseSelfChatControlCommand(rawText: string): ParsedSelfChatControl | null {
   const trimmed = String(rawText || '').trim();
@@ -222,6 +269,59 @@ export function parseSelfChatControlCommand(rawText: string): ParsedSelfChatCont
   }
   if (CLEAR_KEY_RE.test(trimmed) || DISABLE_ENCRYPTION_RE.test(trimmed)) {
     return { kind: 'clear_key' };
+  }
+  if (PENDING_CHATS_RE.test(trimmed)) {
+    return { kind: 'pending_chats' };
+  }
+  if (ASSIGN_ALL_PENDING_RE.test(trimmed)) {
+    return { kind: 'assign_all_pending', assignMode: 'reply_and_new' };
+  }
+
+  const autoAssignMatch = AUTO_ASSIGN_SETTING_RE.exec(trimmed);
+  if (autoAssignMatch) {
+    const toggleToken = (autoAssignMatch[1] || '').toLowerCase();
+    const mins = parseDurationToMinutes(autoAssignMatch[2], autoAssignMatch[3]);
+    if (mins !== undefined) {
+      return {
+        kind: 'auto_assign_setting',
+        autoAssignEnabled: true,
+        autoAssignMinutes: mins,
+      };
+    }
+    if (toggleToken === 'off' || toggleToken === 'disable' || toggleToken === 'band') {
+      return { kind: 'auto_assign_setting', autoAssignEnabled: false };
+    }
+    return { kind: 'auto_assign_setting', autoAssignEnabled: true };
+  }
+
+  const unassignMatch = UNASSIGN_BOT_RE.exec(trimmed);
+  if (unassignMatch) {
+    const phone = normalizeInlinePhone(unassignMatch[1]);
+    if (phone) return { kind: 'unassign_bot', targetPhone: phone };
+  }
+
+  const assignMatch = ASSIGN_BOT_RE.exec(trimmed);
+  if (assignMatch) {
+    const verb = (assignMatch[1] || '').toLowerCase();
+    const phone = normalizeInlinePhone(assignMatch[2]);
+    const modeToken = (assignMatch[3] || '').toLowerCase();
+    const mins = parseDurationToMinutes(assignMatch[4], assignMatch[5]);
+    if (phone) {
+      const verbImpliesReplyNow = /reply|seen/.test(verb);
+      const explicitNewOnly = /new|upcoming/.test(modeToken);
+      const explicitReplyNow = /now|seen|reply|last/.test(modeToken);
+      const assignMode: BotAssignReplyMode = explicitNewOnly
+        ? 'new_only'
+        : explicitReplyNow || verbImpliesReplyNow
+          ? 'reply_and_new'
+          : 'new_only';
+      return {
+        kind: 'assign_bot',
+        targetPhone: phone,
+        assignMode,
+        cooldownMinutes: mins,
+      };
+    }
   }
 
   const pauseMatch = PAUSE_CHAT_RE.exec(trimmed);

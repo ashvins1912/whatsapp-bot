@@ -9,8 +9,13 @@ import {
   getTenantPrivacyStatus,
   recordOwnerTakeover,
   setTenantEncryptionKey,
+  unassignBotFromChat,
   updateTenantPrivacySettings,
 } from '../services/privacyStateStore';
+import {
+  assignAndOptionallyReply,
+  assignAndReplyAllPending,
+} from '../services/botHandoff';
 import { PRIVACY_DISCLOSURE_COPY, SELF_CHAT_COMMAND_GUIDE } from '../../src/lib/privacyCrypto';
 import {
   clearTenantContextGraph,
@@ -40,6 +45,12 @@ export function registerPrivacyRoutes(app: express.Express) {
       ...(typeof body.ownerTakeoverCooldownMinutes === 'number'
         ? { ownerTakeoverCooldownMinutes: body.ownerTakeoverCooldownMinutes }
         : {}),
+      ...(typeof body.autoAssignUnansweredEnabled === 'boolean'
+        ? { autoAssignUnansweredEnabled: body.autoAssignUnansweredEnabled }
+        : {}),
+      ...(typeof body.autoAssignAfterMinutes === 'number'
+        ? { autoAssignAfterMinutes: body.autoAssignAfterMinutes }
+        : {}),
       ...(typeof body.zeroPlaintextLogs === 'boolean'
         ? { zeroPlaintextLogs: body.zeroPlaintextLogs }
         : {}),
@@ -49,7 +60,7 @@ export function registerPrivacyRoutes(app: express.Express) {
       userId: req.user!.id,
       eventType: 'PRIVACY_SETTINGS_UPDATED',
       ipHash: getIpHash(req),
-      detail: `Auto-reply ${status.autoReplyEnabled ? 'ON' : 'OFF'}, owner-takeover pause ${status.autoPauseOnOwnerReply ? 'ON' : 'OFF'} (${status.ownerTakeoverCooldownMinutes}m).`,
+      detail: `Auto-reply ${status.autoReplyEnabled ? 'ON' : 'OFF'}, auto-assign ${status.autoAssignUnansweredEnabled ? `ON (${status.autoAssignAfterMinutes}m)` : 'OFF'}, owner-takeover pause ${status.autoPauseOnOwnerReply ? 'ON' : 'OFF'} (${status.ownerTakeoverCooldownMinutes}m).`,
     }).catch(() => {});
 
     return res.json({ status });
@@ -127,6 +138,56 @@ export function registerPrivacyRoutes(app: express.Express) {
     }
 
     return res.json({ status: getTenantPrivacyStatus(tenantKey) });
+  });
+
+  app.post('/api/privacy/assign', authMiddleware, async (req: AuthedRequest, res) => {
+    const tenantKey = `user:${req.user!.id}`;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const action = String(body.action || 'assign');
+    const rawScope = String(body.scope_key || '').trim().slice(0, 120);
+    const rawContact = String(body.contact_key || '').trim().slice(0, 40);
+    const contactDigits = rawContact.replace(/\D/g, '');
+    const durationMinutes =
+      typeof body.duration_minutes === 'number' && Number.isFinite(body.duration_minutes)
+        ? body.duration_minutes
+        : undefined;
+
+    if (action === 'assign_all') {
+      const batch = await assignAndReplyAllPending({
+        tenantKey,
+        scopeKey: rawScope || undefined,
+        maxBatch: 10,
+      });
+      return res.json({
+        status: getTenantPrivacyStatus(tenantKey),
+        batch,
+      });
+    }
+
+    if (!contactDigits || contactDigits.length < 7 || contactDigits.length > 15) {
+      return res.status(400).json({ error: 'Enter a valid contact phone number (7–15 digits).' });
+    }
+    const scopeKey = rawScope || 'assistant';
+
+    if (action === 'unassign') {
+      unassignBotFromChat(tenantKey, scopeKey, contactDigits);
+      return res.json({ status: getTenantPrivacyStatus(tenantKey) });
+    }
+
+    const mode = body.mode === 'reply_and_new' || action === 'reply_now' ? 'reply_and_new' : 'new_only';
+    const result = await assignAndOptionallyReply({
+      tenantKey,
+      scopeKey,
+      contactKey: contactDigits,
+      mode,
+      durationMinutes,
+      assignedBy: 'dashboard',
+    });
+
+    return res.json({
+      status: getTenantPrivacyStatus(tenantKey),
+      result,
+    });
   });
 
   app.get('/api/privacy/context-graph', authMiddleware, (req: AuthedRequest, res) => {

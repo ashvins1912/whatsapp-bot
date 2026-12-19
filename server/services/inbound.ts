@@ -59,7 +59,11 @@ import { sendGowaPresentedReply, fetchGowaVoiceAudio } from '../gowaClient';
 import { GOWA_BASE_URL, VOICE_ENABLED, VOICE_URL, VOICE_INTERNAL_SECRET, getGowaContext } from '../runtime';
 import { resolveLocalCurrencyCode, type SupportedCurrencyCode } from '../../src/lib/geoCurrency';
 import { traced, trackedFetch } from '../telemetry';
-import { isChatSuppressedByOwner } from './privacyStateStore';
+import {
+  clearPendingIncomingMessage,
+  isChatSuppressedByOwner,
+  recordPendingIncomingMessage,
+} from './privacyStateStore';
 
 function reply(status:number,body:{sent?:boolean;allowed?:boolean;deduplicated?:boolean;reason?:string;error?:string;state?:string}) {return {status,body};}
 export async function processInbound(payload:InboundJobPayload) {
@@ -118,6 +122,15 @@ export async function processInbound(payload:InboundJobPayload) {
         ? isChatSuppressedByOwner(`user:${channel.device.user_id}`, device, sender)
         : { suppressed: false as const };
       if (ownerSuppression.suppressed) {
+        if (message.trim()) {
+          recordPendingIncomingMessage(
+            `user:${channel.device.user_id}`,
+            device,
+            sender,
+            id,
+            message
+          );
+        }
         await transitionInboundDelivery(
           device,
           id,
@@ -700,6 +713,9 @@ export async function processInbound(payload:InboundJobPayload) {
         ()=>sendGowaPresentedReply(getGowaContext(),device,sender,presentation,deliveryKey(device,id)));
       const providerMsgId = gowaSendMessageId(sent);
       await transitionInboundDelivery(device,id,state,'SENT',providerMsgId,sender,undefined,session);
+      if (!selfKeyword) {
+        clearPendingIncomingMessage(`user:${channel.device.user_id}`, device, sender);
+      }
       if (outboundFollowupTaskId && providerMsgId) {
         await updateCustomerFollowupOutboundMessageId(
           channel.device.user_id,

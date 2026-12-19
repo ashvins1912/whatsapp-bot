@@ -957,6 +957,8 @@ export const api = {
     autoReplyEnabled?: boolean;
     autoPauseOnOwnerReply?: boolean;
     ownerTakeoverCooldownMinutes?: number;
+    autoAssignUnansweredEnabled?: boolean;
+    autoAssignAfterMinutes?: number;
     zeroPlaintextLogs?: boolean;
   }) {
     return request<{ status: PrivacyStatusSnapshot }>('/api/privacy/settings', {
@@ -1003,6 +1005,23 @@ export const api = {
     });
   },
 
+  async assignBotToChat(payload: {
+    action: 'assign' | 'unassign' | 'reply_now' | 'assign_all';
+    scope_key?: string;
+    contact_key?: string;
+    mode?: 'new_only' | 'reply_and_new';
+    duration_minutes?: number;
+  }) {
+    return request<{
+      status: PrivacyStatusSnapshot;
+      result?: { contactKey: string; scopeKey: string; replied: boolean; reason: string };
+      batch?: { totalWaiting: number; processed: number; repliedCount: number };
+    }>('/api/privacy/assign', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   async getContextGraph() {
     return request<{ graph: import('./contextGraph').ContextGraphSnapshot }>(
       '/api/privacy/context-graph'
@@ -1021,6 +1040,8 @@ export interface PrivacyStatusSnapshot {
   autoReplyEnabled: boolean;
   autoPauseOnOwnerReply: boolean;
   ownerTakeoverCooldownMinutes: number;
+  autoAssignUnansweredEnabled: boolean;
+  autoAssignAfterMinutes: number;
   zeroPlaintextLogs: boolean;
   encryption: {
     enabled: boolean;
@@ -1038,6 +1059,22 @@ export interface PrivacyStatusSnapshot {
     pausedAt: string;
     expiresAt: string;
     reason: 'owner_replied' | 'manual_pause';
+  }>;
+  assignedChats: Array<{
+    scopeKey: string;
+    contactKey: string;
+    mode: 'new_only' | 'reply_and_new';
+    assignedAt: string;
+    expiresAt: string | null;
+    assignedBy: 'owner_command' | 'dashboard' | 'auto_timeout';
+  }>;
+  waitingChats: Array<{
+    scopeKey: string;
+    contactKey: string;
+    waitingSince: string;
+    lastMessageAt: string;
+    messageCount: number;
+    autoAttempted: boolean;
   }>;
   updatedAt: string;
 }

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
+  Bot,
   CheckCircle2,
+  Clock,
   Copy,
   KeyRound,
   Lock,
@@ -8,6 +10,7 @@ import {
   PlayCircle,
   ShieldCheck,
   Trash2,
+  UserCheck,
 } from 'lucide-react';
 import { ApiError, api, type PrivacyStatusSnapshot } from '../lib/api';
 import {
@@ -23,6 +26,10 @@ export function PrivacyEncryptionPanel() {
   const [passphrase, setPassphrase] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+  const [assignPhone, setAssignPhone] = useState('');
+  const [assignMode, setAssignMode] = useState<'new_only' | 'reply_and_new'>('reply_and_new');
+  const [assignScope, setAssignScope] = useState('');
+  const [devices, setDevices] = useState<Array<{ slug: string; label: string }>>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -32,8 +39,21 @@ export function PrivacyEncryptionPanel() {
     setLoading(true);
     setError(null);
     try {
-      const res = await api.getPrivacySettings();
+      const [res, devRes] = await Promise.all([
+        api.getPrivacySettings(),
+        api.listDevices().catch(() => ({ devices: [], gowa_mode: 'sandbox' as const })),
+      ]);
       setStatus(res.status);
+      const waDevices = (Array.isArray(devRes?.devices) ? devRes.devices : [])
+        .filter((d) => Boolean(d.gowa_device_id))
+        .map((d) => ({
+          slug: String(d.gowa_device_id),
+          label: d.phone_number
+            ? `${d.phone_number} (${d.channel_type})`
+            : String(d.channel_summary?.widget_title || d.gowa_device_id),
+        }));
+      setDevices(waDevices);
+      setAssignScope((prev) => prev || waDevices[0]?.slug || 'assistant');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not load privacy settings.');
     } finally {
@@ -49,6 +69,8 @@ export function PrivacyEncryptionPanel() {
     autoReplyEnabled?: boolean;
     autoPauseOnOwnerReply?: boolean;
     ownerTakeoverCooldownMinutes?: number;
+    autoAssignUnansweredEnabled?: boolean;
+    autoAssignAfterMinutes?: number;
     zeroPlaintextLogs?: boolean;
   }) {
     setSaving(true);
@@ -133,6 +155,76 @@ export function PrivacyEncryptionPanel() {
       setNotice(`Resumed bot replies for ${contactKey}.`);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not resume chat.');
+    }
+  }
+
+  async function handleAssignBot(e: FormEvent) {
+    e.preventDefault();
+    const digits = assignPhone.replace(/\D/g, '');
+    if (digits.length < 7 || digits.length > 15) {
+      setError('Enter a valid contact phone number (7–15 digits, include country code).');
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.assignBotToChat({
+        action: assignMode === 'reply_and_new' ? 'reply_now' : 'assign',
+        scope_key: assignScope || 'assistant',
+        contact_key: digits,
+        mode: assignMode,
+      });
+      setStatus(res.status);
+      setAssignPhone('');
+      if (assignMode === 'reply_and_new') {
+        setNotice(
+          res.result?.replied
+            ? `Bot assigned to +${digits} and replied to their waiting message.`
+            : `Bot assigned to +${digits}. It will handle new messages automatically (no waiting message to reply to yet).`
+        );
+      } else {
+        setNotice(`Bot assigned to +${digits} for upcoming new messages.`);
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not assign bot to contact.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleQuickAssignAction(payload: {
+    action: 'assign' | 'unassign' | 'reply_now' | 'assign_all';
+    scope_key?: string;
+    contact_key?: string;
+  }) {
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.assignBotToChat(payload);
+      setStatus(res.status);
+      if (payload.action === 'unassign') {
+        setNotice(`Bot unassigned from +${payload.contact_key}. You have control again.`);
+      } else if (payload.action === 'assign_all') {
+        setNotice(
+          res.batch && res.batch.totalWaiting > 0
+            ? `Assigned bot to ${res.batch.processed} waiting chat(s); sent ${res.batch.repliedCount} immediate reply(s).`
+            : 'No unanswered chats are waiting right now.'
+        );
+      } else if (payload.action === 'reply_now') {
+        setNotice(
+          res.result?.replied
+            ? `Bot replied to +${payload.contact_key} and took over new messages.`
+            : `Bot assigned to +${payload.contact_key} for upcoming messages.`
+        );
+      } else {
+        setNotice(`Bot assigned to +${payload.contact_key} for new messages only.`);
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not update bot assignment.');
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -262,6 +354,218 @@ export function PrivacyEncryptionPanel() {
               <option value={1440}>24 hours</option>
             </select>
           </label>
+        </div>
+      )}
+
+      {/* Bot Assignment & Auto-Assign Unanswered Chats */}
+      {status && (
+        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3.5">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <Bot className="h-4 w-4 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
+              <div>
+                <h3 className="text-xs sm:text-sm font-semibold text-slate-900">
+                  Bot Handoff &amp; Auto-Assign Unanswered Chats
+                </h3>
+                <p className="text-[11px] text-slate-600">
+                  Assign the bot to a specific number (seen message or new messages only), or let it step in automatically if you haven&apos;t replied.
+                </p>
+              </div>
+            </div>
+            <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={status.autoAssignUnansweredEnabled}
+                disabled={saving}
+                onChange={(e) =>
+                  void patchSettings({ autoAssignUnansweredEnabled: e.target.checked })
+                }
+                className="h-4 w-4 accent-emerald-600"
+              />
+              <span>Auto-assign if no reply</span>
+            </label>
+          </div>
+
+          {status.autoAssignUnansweredEnabled && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <Clock className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+              <span className="text-slate-600">Assign unanswered chats to bot after</span>
+              <select
+                aria-label="Auto-assign delay"
+                value={status.autoAssignAfterMinutes}
+                disabled={saving}
+                onChange={(e) =>
+                  void patchSettings({ autoAssignAfterMinutes: Number(e.target.value) })
+                }
+                className="min-h-[32px] rounded-md border border-slate-300 bg-white px-2 text-xs text-slate-800"
+              >
+                <option value={1}>1 minute</option>
+                <option value={2}>2 minutes</option>
+                <option value={5}>5 minutes (recommended)</option>
+                <option value={10}>10 minutes</option>
+                <option value={15}>15 minutes</option>
+                <option value={30}>30 minutes</option>
+                <option value={60}>1 hour</option>
+              </select>
+            </div>
+          )}
+
+          <form onSubmit={handleAssignBot} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+            <input
+              type="tel"
+              value={assignPhone}
+              onChange={(e) => setAssignPhone(e.target.value)}
+              placeholder="+919876543210"
+              aria-label="Contact number to assign bot"
+              className="sm:col-span-4 min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900 font-mono focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-600"
+            />
+            <select
+              aria-label="Bot reply mode"
+              value={assignMode}
+              onChange={(e) =>
+                setAssignMode(e.target.value === 'new_only' ? 'new_only' : 'reply_and_new')
+              }
+              className="sm:col-span-3 min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs text-slate-800"
+            >
+              <option value="reply_and_new">Reply to seen + new</option>
+              <option value="new_only">New messages only</option>
+            </select>
+            {devices.length > 0 ? (
+              <select
+                aria-label="WhatsApp channel for assignment"
+                value={assignScope}
+                onChange={(e) => setAssignScope(e.target.value)}
+                className="sm:col-span-3 min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs text-slate-800"
+              >
+                {devices.map((d) => (
+                  <option key={d.slug} value={d.slug}>
+                    {d.label}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div className="sm:col-span-3 flex items-center rounded-lg border border-dashed border-slate-300 bg-white/70 px-3 text-[11px] text-slate-500">
+                Assistant / default channel
+              </div>
+            )}
+            <button
+              type="submit"
+              disabled={saving || !assignPhone.trim()}
+              className="sm:col-span-2 min-h-[40px] rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              Assign Bot
+            </button>
+          </form>
+
+          {status.waitingChats.length > 0 && (
+            <div className="space-y-1.5 pt-2 border-t border-slate-200">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-slate-800">
+                  Waiting for Reply ({status.waitingChats.length})
+                </span>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleQuickAssignAction({ action: 'assign_all' })}
+                  className="text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+                >
+                  Assign all to bot
+                </button>
+              </div>
+              <ul className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white overflow-hidden">
+                {status.waitingChats.map((w) => (
+                  <li
+                    key={`${w.scopeKey}:${w.contactKey}`}
+                    className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono font-semibold text-slate-900">
+                        +{w.contactKey.replace(/^\+/, '')}
+                      </span>
+                      <span className="ml-2 text-[11px] text-slate-500">
+                        {w.messageCount} msg · waiting since{' '}
+                        {new Date(w.waitingSince).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() =>
+                          void handleQuickAssignAction({
+                            action: 'reply_now',
+                            scope_key: w.scopeKey,
+                            contact_key: w.contactKey,
+                          })
+                        }
+                        className="min-h-[30px] rounded-md bg-emerald-600 px-2.5 text-[11px] font-semibold text-white hover:bg-emerald-700 cursor-pointer"
+                      >
+                        Reply Now
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() =>
+                          void handleQuickAssignAction({
+                            action: 'assign',
+                            scope_key: w.scopeKey,
+                            contact_key: w.contactKey,
+                          })
+                        }
+                        className="min-h-[30px] rounded-md border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        New Only
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {status.assignedChats.length > 0 && (
+            <div className="space-y-1.5 pt-2 border-t border-slate-200">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-800">
+                <UserCheck className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                <span>Assigned to Bot ({status.assignedChats.length})</span>
+              </div>
+              <ul className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white overflow-hidden">
+                {status.assignedChats.map((a) => (
+                  <li
+                    key={`${a.scopeKey}:${a.contactKey}`}
+                    className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono font-semibold text-slate-900">
+                        +{a.contactKey.replace(/^\+/, '')}
+                      </span>
+                      <span className="ml-2 text-[11px] text-slate-500">
+                        {a.mode === 'reply_and_new' ? 'Seen + new' : 'New messages only'}
+                        {a.assignedBy === 'auto_timeout' ? ' · Auto-assigned' : ''}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() =>
+                        void handleQuickAssignAction({
+                          action: 'unassign',
+                          scope_key: a.scopeKey,
+                          contact_key: a.contactKey,
+                        })
+                      }
+                      className="min-h-[30px] rounded-md border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer shrink-0"
+                    >
+                      Hand Back
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       )}
 

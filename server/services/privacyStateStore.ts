@@ -17,6 +17,36 @@ export interface PausedChatEntry {
   reason: 'owner_replied' | 'manual_pause';
 }
 
+export interface AssignedChatEntry {
+  scopeKey: string;
+  contactKey: string;
+  mode: 'new_only' | 'reply_and_new';
+  assignedAt: number;
+  expiresAt: number | null;
+  assignedBy: 'owner_command' | 'dashboard' | 'auto_timeout';
+}
+
+export interface PublicPendingChatItem {
+  scopeKey: string;
+  contactKey: string;
+  waitingSince: string;
+  lastMessageAt: string;
+  messageCount: number;
+  autoAttempted: boolean;
+}
+
+export interface VolatilePendingEntry {
+  tenantKey: string;
+  scopeKey: string;
+  contactKey: string;
+  lastMessageId: string;
+  lastMessageText: string;
+  waitingSince: number;
+  lastMessageAt: number;
+  messageCount: number;
+  autoAttempted: boolean;
+}
+
 export interface PersistedEncryptionMeta {
   enabled: boolean;
   saltHex: string;
@@ -32,9 +62,12 @@ export interface TenantPrivacyRecord {
   autoReplyEnabled: boolean;
   autoPauseOnOwnerReply: boolean;
   ownerTakeoverCooldownMinutes: number;
+  autoAssignUnansweredEnabled: boolean;
+  autoAssignAfterMinutes: number;
   zeroPlaintextLogs: boolean;
   encryption: PersistedEncryptionMeta;
   pausedChats: Record<string, PausedChatEntry>;
+  assignedChats: Record<string, AssignedChatEntry>;
   updatedAt: string;
 }
 
@@ -42,6 +75,8 @@ export interface PublicPrivacyStatus {
   autoReplyEnabled: boolean;
   autoPauseOnOwnerReply: boolean;
   ownerTakeoverCooldownMinutes: number;
+  autoAssignUnansweredEnabled: boolean;
+  autoAssignAfterMinutes: number;
   zeroPlaintextLogs: boolean;
   encryption: {
     enabled: boolean;
@@ -60,6 +95,15 @@ export interface PublicPrivacyStatus {
     expiresAt: string;
     reason: 'owner_replied' | 'manual_pause';
   }>;
+  assignedChats: Array<{
+    scopeKey: string;
+    contactKey: string;
+    mode: 'new_only' | 'reply_and_new';
+    assignedAt: string;
+    expiresAt: string | null;
+    assignedBy: 'owner_command' | 'dashboard' | 'auto_timeout';
+  }>;
+  waitingChats: PublicPendingChatItem[];
   updatedAt: string;
 }
 
@@ -72,19 +116,25 @@ const DEFAULT_STORE_PATH = path.resolve(process.cwd(), '.data', 'privacy-state.j
 const MAX_TENANTS = 400;
 const MAX_PAUSED_CHATS_PER_TENANT = 250;
 const DEFAULT_COOLDOWN_MINUTES = 60;
+const DEFAULT_AUTO_ASSIGN_MINUTES = 5;
+const MAX_ASSIGNED_CHATS_PER_TENANT = 250;
+const MAX_PENDING_PER_TENANT = 200;
+const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
 
 let storeFilePath = DEFAULT_STORE_PATH;
 let cachedStore: PrivacyStoreData | null = null;
 let lastStoreMtimeMs = 0;
 
-// In-memory only: derived 256-bit keys are NEVER persisted to disk.
+// In-memory only: derived 256-bit keys and pending message previews are NEVER persisted to disk.
 const activeDerivedKeys = new Map<string, Buffer>();
+const volatilePendingByTenant = new Map<string, Map<string, VolatilePendingEntry>>();
 
 export function setPrivacyStorePathForTests(customPath: string | null): void {
   storeFilePath = customPath || DEFAULT_STORE_PATH;
   cachedStore = null;
   lastStoreMtimeMs = 0;
   activeDerivedKeys.clear();
+  volatilePendingByTenant.clear();
 }
 
 function sanitizeKey(raw: string): string {
@@ -113,9 +163,12 @@ function createDefaultRecord(): TenantPrivacyRecord {
     autoReplyEnabled: true,
     autoPauseOnOwnerReply: true,
     ownerTakeoverCooldownMinutes: DEFAULT_COOLDOWN_MINUTES,
+    autoAssignUnansweredEnabled: false,
+    autoAssignAfterMinutes: DEFAULT_AUTO_ASSIGN_MINUTES,
     zeroPlaintextLogs: true,
     encryption: createEmptyEncryptionMeta(),
     pausedChats: {},
+    assignedChats: {},
     updatedAt: new Date().toISOString(),
   };
 }
@@ -170,11 +223,19 @@ function ensureRecord(store: PrivacyStoreData, rawTenantKey: string): TenantPriv
       if (keys[0]) {
         delete store.tenants[keys[0]];
         activeDerivedKeys.delete(keys[0]);
+        volatilePendingByTenant.delete(keys[0]);
       }
     }
     store.tenants[key] = createDefaultRecord();
   }
-  return store.tenants[key];
+  const rec = store.tenants[key];
+  if (typeof rec.autoAssignUnansweredEnabled !== 'boolean') rec.autoAssignUnansweredEnabled = false;
+  if (typeof rec.autoAssignAfterMinutes !== 'number' || !Number.isFinite(rec.autoAssignAfterMinutes)) {
+    rec.autoAssignAfterMinutes = DEFAULT_AUTO_ASSIGN_MINUTES;
+  }
+  if (!rec.assignedChats || typeof rec.assignedChats !== 'object') rec.assignedChats = {};
+  if (!rec.pausedChats || typeof rec.pausedChats !== 'object') rec.pausedChats = {};
+  return rec;
 }
 
 function pruneExpiredPausedChats(record: TenantPrivacyRecord, now = Date.now()): boolean {
@@ -185,7 +246,28 @@ function pruneExpiredPausedChats(record: TenantPrivacyRecord, now = Date.now()):
       changed = true;
     }
   }
+  for (const [k, entry] of Object.entries(record.assignedChats || {})) {
+    if (!entry || (entry.expiresAt !== null && entry.expiresAt <= now)) {
+      delete record.assignedChats[k];
+      changed = true;
+    }
+  }
   return changed;
+}
+
+function pruneTenantPendingMap(tenantKey: string, now = Date.now()): Map<string, VolatilePendingEntry> | null {
+  const map = volatilePendingByTenant.get(tenantKey);
+  if (!map) return null;
+  for (const [k, entry] of map.entries()) {
+    if (now - entry.lastMessageAt > PENDING_TTL_MS) {
+      map.delete(k);
+    }
+  }
+  if (map.size === 0) {
+    volatilePendingByTenant.delete(tenantKey);
+    return null;
+  }
+  return map;
 }
 
 export function getTenantPrivacyStatus(rawTenantKey: string): PublicPrivacyStatus {
@@ -208,10 +290,26 @@ export function getTenantPrivacyStatus(rawTenantKey: string): PublicPrivacyStatu
       reason: entry.reason,
     }));
 
+  const assignedList = Object.values(record.assignedChats)
+    .sort((a, b) => b.assignedAt - a.assignedAt)
+    .slice(0, 40)
+    .map((entry) => ({
+      scopeKey: entry.scopeKey,
+      contactKey: entry.contactKey,
+      mode: entry.mode,
+      assignedAt: new Date(entry.assignedAt).toISOString(),
+      expiresAt: entry.expiresAt !== null ? new Date(entry.expiresAt).toISOString() : null,
+      assignedBy: entry.assignedBy,
+    }));
+
+  const waitingChats = listPendingUnansweredChats(key);
+
   return {
     autoReplyEnabled: record.autoReplyEnabled,
     autoPauseOnOwnerReply: record.autoPauseOnOwnerReply,
     ownerTakeoverCooldownMinutes: record.ownerTakeoverCooldownMinutes,
+    autoAssignUnansweredEnabled: record.autoAssignUnansweredEnabled,
+    autoAssignAfterMinutes: record.autoAssignAfterMinutes,
     zeroPlaintextLogs: record.zeroPlaintextLogs,
     encryption: {
       enabled: record.encryption.enabled,
@@ -226,6 +324,8 @@ export function getTenantPrivacyStatus(rawTenantKey: string): PublicPrivacyStatu
       updatedAt: record.encryption.updatedAt,
     },
     pausedChats: pausedList,
+    assignedChats: assignedList,
+    waitingChats,
     updatedAt: record.updatedAt,
   };
 }
@@ -236,6 +336,8 @@ export function updateTenantPrivacySettings(
     autoReplyEnabled?: boolean;
     autoPauseOnOwnerReply?: boolean;
     ownerTakeoverCooldownMinutes?: number;
+    autoAssignUnansweredEnabled?: boolean;
+    autoAssignAfterMinutes?: number;
     zeroPlaintextLogs?: boolean;
   }
 ): PublicPrivacyStatus {
@@ -249,6 +351,12 @@ export function updateTenantPrivacySettings(
   }
   if (typeof patch.ownerTakeoverCooldownMinutes === 'number' && Number.isFinite(patch.ownerTakeoverCooldownMinutes)) {
     record.ownerTakeoverCooldownMinutes = Math.min(1440, Math.max(5, Math.round(patch.ownerTakeoverCooldownMinutes)));
+  }
+  if (typeof patch.autoAssignUnansweredEnabled === 'boolean') {
+    record.autoAssignUnansweredEnabled = patch.autoAssignUnansweredEnabled;
+  }
+  if (typeof patch.autoAssignAfterMinutes === 'number' && Number.isFinite(patch.autoAssignAfterMinutes)) {
+    record.autoAssignAfterMinutes = Math.min(1440, Math.max(1, Math.round(patch.autoAssignAfterMinutes)));
   }
   if (typeof patch.zeroPlaintextLogs === 'boolean') {
     record.zeroPlaintextLogs = patch.zeroPlaintextLogs;
@@ -394,6 +502,11 @@ export function recordOwnerTakeover(
     if (entries[0]) delete record.pausedChats[entries[0]];
   }
   record.pausedChats[composite] = entry;
+  // When the owner personally replies or manually pauses, release any bot assignment and clear waiting badge.
+  if (record.assignedChats[composite]) {
+    delete record.assignedChats[composite];
+  }
+  clearPendingIncomingMessage(rawTenantKey, entry.scopeKey, entry.contactKey);
   record.updatedAt = new Date().toISOString();
   saveStore(store);
   return { ...entry };
@@ -416,6 +529,200 @@ export function clearOwnerTakeover(
   return existed;
 }
 
+export function assignBotToChat(
+  rawTenantKey: string,
+  scopeKey: string,
+  contactKey: string,
+  options?: {
+    mode?: 'new_only' | 'reply_and_new';
+    durationMinutes?: number;
+    assignedBy?: 'owner_command' | 'dashboard' | 'auto_timeout';
+  }
+): AssignedChatEntry {
+  const store = loadStore();
+  const record = ensureRecord(store, rawTenantKey);
+  pruneExpiredPausedChats(record);
+  const now = Date.now();
+  const entry: AssignedChatEntry = {
+    scopeKey: sanitizeKey(scopeKey),
+    contactKey: sanitizeKey(contactKey),
+    mode: options?.mode || 'new_only',
+    assignedAt: now,
+    expiresAt:
+      typeof options?.durationMinutes === 'number' && options.durationMinutes > 0
+        ? now + Math.min(1440, Math.max(1, Math.round(options.durationMinutes))) * 60_000
+        : null,
+    assignedBy: options?.assignedBy || 'owner_command',
+  };
+  const composite = makeChatKey(entry.scopeKey, entry.contactKey);
+  const keys = Object.keys(record.assignedChats);
+  if (!record.assignedChats[composite] && keys.length >= MAX_ASSIGNED_CHATS_PER_TENANT) {
+    keys.sort((a, b) => (record.assignedChats[a]?.assignedAt || 0) - (record.assignedChats[b]?.assignedAt || 0));
+    if (keys[0]) delete record.assignedChats[keys[0]];
+  }
+  // Assigning the bot explicitly overrides any previous owner pause for this contact.
+  if (record.pausedChats[composite]) {
+    delete record.pausedChats[composite];
+  }
+  record.assignedChats[composite] = entry;
+  record.updatedAt = new Date().toISOString();
+  saveStore(store);
+  return { ...entry };
+}
+
+export function unassignBotFromChat(
+  rawTenantKey: string,
+  scopeKey: string,
+  contactKey: string
+): boolean {
+  const store = loadStore();
+  const record = ensureRecord(store, rawTenantKey);
+  const composite = makeChatKey(scopeKey, contactKey);
+  const existed = Boolean(record.assignedChats[composite]);
+  if (existed) {
+    delete record.assignedChats[composite];
+    record.updatedAt = new Date().toISOString();
+    saveStore(store);
+  }
+  return existed;
+}
+
+export function isChatAssignedToBot(
+  rawTenantKey: string,
+  scopeKey: string,
+  contactKey: string,
+  now = Date.now()
+): { assigned: boolean; entry?: AssignedChatEntry } {
+  const store = loadStore();
+  const key = sanitizeKey(rawTenantKey);
+  const record = store.tenants[key];
+  if (!record || !record.assignedChats) return { assigned: false };
+  const composite = makeChatKey(scopeKey, contactKey);
+  const entry = record.assignedChats[composite];
+  if (!entry) return { assigned: false };
+  if (entry.expiresAt !== null && entry.expiresAt <= now) {
+    delete record.assignedChats[composite];
+    saveStore(store);
+    return { assigned: false };
+  }
+  return { assigned: true, entry: { ...entry } };
+}
+
+/**
+ * Records a waiting/unanswered incoming message in VOLATILE RAM ONLY (never written to disk)
+ * so the owner can run `bot reply <number>` or auto-assign unanswered chats after N minutes.
+ */
+export function recordPendingIncomingMessage(
+  rawTenantKey: string,
+  scopeKey: string,
+  contactKey: string,
+  messageId: string,
+  messageText: string,
+  now = Date.now()
+): void {
+  const tenantKey = sanitizeKey(rawTenantKey);
+  const cleanScope = sanitizeKey(scopeKey);
+  const cleanContact = sanitizeKey(contactKey);
+  const text = String(messageText || '').trim().slice(0, 800);
+  if (!cleanContact || !text) return;
+
+  let map = pruneTenantPendingMap(tenantKey, now);
+  if (!map) {
+    map = new Map<string, VolatilePendingEntry>();
+    volatilePendingByTenant.set(tenantKey, map);
+  }
+  const composite = makeChatKey(cleanScope, cleanContact);
+  const existing = map.get(composite);
+  if (!existing && map.size >= MAX_PENDING_PER_TENANT) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey) map.delete(oldestKey);
+  }
+  map.set(composite, {
+    tenantKey,
+    scopeKey: cleanScope,
+    contactKey: cleanContact,
+    lastMessageId: String(messageId || `${now}`).slice(0, 120),
+    lastMessageText: text,
+    waitingSince: existing ? existing.waitingSince : now,
+    lastMessageAt: now,
+    messageCount: existing ? existing.messageCount + 1 : 1,
+    autoAttempted: false,
+  });
+}
+
+export function clearPendingIncomingMessage(
+  rawTenantKey: string,
+  scopeKey: string,
+  contactKey: string
+): boolean {
+  const tenantKey = sanitizeKey(rawTenantKey);
+  const map = volatilePendingByTenant.get(tenantKey);
+  if (!map) return false;
+  const deleted = map.delete(makeChatKey(scopeKey, contactKey));
+  if (map.size === 0) volatilePendingByTenant.delete(tenantKey);
+  return deleted;
+}
+
+export function listPendingUnansweredChats(
+  rawTenantKey: string,
+  now = Date.now()
+): PublicPendingChatItem[] {
+  const tenantKey = sanitizeKey(rawTenantKey);
+  const map = pruneTenantPendingMap(tenantKey, now);
+  if (!map) return [];
+  return [...map.values()]
+    .sort((a, b) => a.waitingSince - b.waitingSince)
+    .slice(0, 40)
+    .map((entry) => ({
+      scopeKey: entry.scopeKey,
+      contactKey: entry.contactKey,
+      waitingSince: new Date(entry.waitingSince).toISOString(),
+      lastMessageAt: new Date(entry.lastMessageAt).toISOString(),
+      messageCount: entry.messageCount,
+      autoAttempted: entry.autoAttempted,
+    }));
+}
+
+export function getPendingMessageForReply(
+  rawTenantKey: string,
+  scopeKey: string,
+  contactKey: string,
+  now = Date.now()
+): VolatilePendingEntry | null {
+  const tenantKey = sanitizeKey(rawTenantKey);
+  const map = pruneTenantPendingMap(tenantKey, now);
+  if (!map) return null;
+  const entry = map.get(makeChatKey(scopeKey, contactKey));
+  return entry ? { ...entry } : null;
+}
+
+/**
+ * Finds and atomically marks unanswered chats whose wait time reached the tenant's
+ * configured autoAssignAfterMinutes delay.
+ */
+export function claimDueUnansweredAssignments(now = Date.now()): VolatilePendingEntry[] {
+  const store = loadStore();
+  const due: VolatilePendingEntry[] = [];
+  for (const [tenantKey, map] of volatilePendingByTenant.entries()) {
+    const record = store.tenants[tenantKey];
+    if (!record || !record.autoAssignUnansweredEnabled) continue;
+    const thresholdMs = Math.max(1, record.autoAssignAfterMinutes || DEFAULT_AUTO_ASSIGN_MINUTES) * 60_000;
+    for (const [composite, entry] of map.entries()) {
+      if (now - entry.lastMessageAt > PENDING_TTL_MS) {
+        map.delete(composite);
+        continue;
+      }
+      if (entry.autoAttempted) continue;
+      if (now - entry.waitingSince >= thresholdMs) {
+        entry.autoAttempted = true;
+        due.push({ ...entry });
+      }
+    }
+    if (map.size === 0) volatilePendingByTenant.delete(tenantKey);
+  }
+  return due;
+}
+
 export function isChatSuppressedByOwner(
   rawTenantKey: string,
   scopeKey: string,
@@ -424,21 +731,34 @@ export function isChatSuppressedByOwner(
   suppressed: boolean;
   reason?: 'AUTO_REPLY_PAUSED' | 'USER_RESPONDED_TAKEOVER' | 'CHAT_PAUSED';
   expiresAt?: number;
+  assignedOverride?: boolean;
 } {
   const store = loadStore();
   const key = sanitizeKey(rawTenantKey);
   const record = store.tenants[key];
   if (!record) return { suppressed: false };
 
+  const composite = makeChatKey(scopeKey, contactKey);
+  const now = Date.now();
+
+  // Explicit bot assignment overrides global OFF / old pause until unassigned or owner replies personally.
+  const assigned = record.assignedChats?.[composite];
+  if (assigned) {
+    if (assigned.expiresAt === null || assigned.expiresAt > now) {
+      return { suppressed: false, assignedOverride: true };
+    }
+    delete record.assignedChats[composite];
+    saveStore(store);
+  }
+
   if (!record.autoReplyEnabled) {
     return { suppressed: true, reason: 'AUTO_REPLY_PAUSED' };
   }
 
-  const composite = makeChatKey(scopeKey, contactKey);
   const entry = record.pausedChats[composite];
   if (!entry) return { suppressed: false };
 
-  if (entry.expiresAt <= Date.now()) {
+  if (entry.expiresAt <= now) {
     delete record.pausedChats[composite];
     saveStore(store);
     return { suppressed: false };
@@ -463,6 +783,13 @@ export function formatPrivacyStatusSummary(
     : isHi
       ? 'Auto-reply: OFF (Paused)'
       : 'Auto-reply: Paused (OFF)';
+  const autoAssignLine = status.autoAssignUnansweredEnabled
+    ? isHi
+      ? `Auto-assign unanswered: ON (${status.autoAssignAfterMinutes} min ke baad)`
+      : `Auto-assign unanswered: ON (after ${status.autoAssignAfterMinutes} min)`
+    : isHi
+      ? 'Auto-assign unanswered: OFF'
+      : 'Auto-assign unanswered: OFF';
   const takeoverLine = status.autoPauseOnOwnerReply
     ? isHi
       ? `Owner reply par auto-pause: ON (${status.ownerTakeoverCooldownMinutes} min)`
@@ -477,25 +804,22 @@ export function formatPrivacyStatusSummary(
     : isHi
       ? 'Encryption key: Set nahi hai ("set key <passphrase>" bhejein)'
       : 'Encryption key: Not set (send "set key <passphrase>" anytime)';
-  const pausedCount = status.pausedChats.length;
-  const pausedLine = isHi
-    ? `Paused chats: ${pausedCount}`
-    : `Paused chats: ${pausedCount}`;
+  const pausedLine = `Paused: ${status.pausedChats.length} · Bot-assigned: ${status.assignedChats.length} · Waiting: ${status.waitingChats.length}`;
   return [
     isHi ? 'Privacy & Control Status:' : 'Privacy & Control Status:',
     `• ${botLine}`,
+    `• ${autoAssignLine}`,
     `• ${takeoverLine}`,
     `• ${keyLine}`,
     `• ${pausedLine}`,
-    isHi
-      ? '\nCommands: "auto reply off", "auto reply on", "pause chat", "resume chat", "clear key".'
-      : '\nCommands: "auto reply off", "auto reply on", "pause chat", "resume chat", "clear key".',
+    '\nCommands: "assign bot +91...", "bot reply +91...", "pending chats", "auto assign 5m", "unassign bot +91...", "auto reply on/off".',
   ].join('\n');
 }
 
 export function clearTenantPrivacyStateForTests(rawTenantKey: string): void {
   const key = sanitizeKey(rawTenantKey);
   activeDerivedKeys.delete(key);
+  volatilePendingByTenant.delete(key);
   const store = loadStore();
   delete store.tenants[key];
   saveStore(store);
