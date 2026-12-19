@@ -1,0 +1,155 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  analyzeConversationMessage,
+  isEmojiOnlyMessage,
+  isPunctuationOrSymbolOnly,
+  isClosedStatementOrBackchannel,
+  stripEmojisFromText,
+} from './conversationAnalyzer';
+import { matchConversationalIntent } from './conversationalAssistant';
+import { buildInteractiveOptions } from './affectiveEngine';
+
+test('emoji-only messages stay silent across single, repeated, ZWJ, skin-tone, flag, and emoji+punctuation forms', () => {
+  const samples = ['👍', '😂😂😂', '🙏🏻', '👨‍👩‍👧', '🇮🇳', '❤️!!', '  🔥  👌  ', '💯...'];
+  for (const text of samples) {
+    assert.equal(isEmojiOnlyMessage(text), true, `expected emoji-only for ${JSON.stringify(text)}`);
+    const result = analyzeConversationMessage({ text, businessMode: 'general' });
+    assert.equal(result.shouldReply, false, `expected silence for ${JSON.stringify(text)}`);
+    assert.equal(result.reason, 'EMOJI_ONLY');
+    assert.equal(result.allowBusinessOptions, false);
+    assert.equal(result.allowBusinessFallback, false);
+    assert.equal(result.allowBusinessTools, false);
+    assert.equal(matchConversationalIntent(text).moment, null, `expected null moment for ${JSON.stringify(text)}`);
+  }
+  assert.equal(stripEmojisFromText('Hello 👋 friend!'), 'Hello friend!');
+});
+
+test('punctuation-only messages stay silent', () => {
+  for (const text of ['...', '???', '!!!', '---', '• • •']) {
+    assert.equal(isPunctuationOrSymbolOnly(text), true, `expected punctuation-only for ${JSON.stringify(text)}`);
+    const result = analyzeConversationMessage({ text, businessMode: 'general' });
+    assert.equal(result.shouldReply, false);
+    assert.equal(result.reason, 'PUNCTUATION_ONLY');
+    assert.equal(matchConversationalIntent(text).moment, null);
+  }
+});
+
+test('fillers, backchannels, and closed English/Hinglish acknowledgements stay silent without an open question', () => {
+  const closedSamples = [
+    'ok',
+    'k',
+    'noted',
+    'got it',
+    'achha',
+    'thik hai',
+    'haan',
+    'lol',
+    'done',
+    'hmm',
+    'oh',
+    'ok thanks',
+    'alright',
+    'sab theek hai',
+  ];
+  for (const text of closedSamples) {
+    assert.equal(
+      isClosedStatementOrBackchannel(text),
+      true,
+      `expected closed statement for ${JSON.stringify(text)}`
+    );
+    const result = analyzeConversationMessage({
+      text,
+      businessMode: 'general',
+      lastAssistantMessage: 'Hope that helps!',
+    });
+    assert.equal(result.shouldReply, false, `expected silence for ${JSON.stringify(text)}`);
+    assert.equal(result.allowBusinessOptions, false);
+    assert.equal(result.allowBusinessTools, false);
+  }
+});
+
+test('post-closing follow-ups stay silent to avoid unnatural reply loops', () => {
+  for (const text of ['thanks', 'ok', 'bye', 'shukriya']) {
+    const result = analyzeConversationMessage({
+      text,
+      businessMode: 'general',
+      lastAssistantMessage: 'Bye! Take care and have a great day.',
+      socialMoment: text === 'bye' ? 'farewell' : text === 'thanks' || text === 'shukriya' ? 'gratitude' : null,
+    });
+    assert.equal(result.shouldReply, false, `expected post-close silence for ${JSON.stringify(text)}`);
+    assert.equal(result.reason, 'CLOSING_FOLLOWUP');
+  }
+});
+
+test('direct short answers to an open assistant question keep the conversation going', () => {
+  const cases = [
+    { text: 'yes', activeTopic: 'ott' },
+    { text: 'Hindi', activeTopic: 'ott' },
+    { text: 'thriller', activeTopic: 'ott' },
+    { text: 'haan', activeTopic: 'chat' },
+  ];
+  for (const c of cases) {
+    const result = analyzeConversationMessage({
+      text: c.text,
+      businessMode: 'general',
+      activeTopic: c.activeTopic,
+      lastAssistantMessage: 'Want something lighter or more thrilling?',
+    });
+    assert.equal(result.shouldReply, true, `expected reply for direct answer ${JSON.stringify(c.text)}`);
+    assert.equal(result.reason, 'DIRECT_ANSWER_TO_QUESTION');
+  }
+});
+
+test('genuine conversational, knowledge, news, OTT, and emotion messages get replied to', () => {
+  const inputs = [
+    { text: 'Happy birthday!', socialMoment: 'birthday_wish', socialConfidence: 0.95 },
+    { text: 'Rajasthan capital?', hasGkMatch: true },
+    { text: 'Latest India news', hasNewsIntent: true },
+    { text: "I'm bored, suggest a show", hasOttIntent: true },
+    { text: 'Feeling stressed today' },
+  ];
+  for (const inp of inputs) {
+    const result = analyzeConversationMessage({ ...inp, businessMode: 'general' });
+    assert.equal(result.shouldReply, true, `expected reply for ${JSON.stringify(inp.text)}`);
+    assert.equal(result.allowBusinessOptions, false);
+    assert.equal(result.allowBusinessFallback, false);
+    assert.equal(result.allowBusinessTools, false);
+  }
+});
+
+test('general mode strictly blocks business options, fallback, and tools even on pricing/order keywords', () => {
+  for (const text of ['pricing', 'track order', 'opening hours', 'View Pricing']) {
+    const result = analyzeConversationMessage({
+      text,
+      businessMode: 'general',
+      hasMatchedBusinessRule: true,
+    });
+    assert.equal(result.allowBusinessOptions, false);
+    assert.equal(result.allowBusinessFallback, false);
+    assert.equal(result.allowBusinessTools, false);
+  }
+
+  const langs = ['en', 'hi-Latn', 'hi', 'es', 'fr', 'ar', 'pt', 'id'] as const;
+  for (const targetLang of langs) {
+    const options = buildInteractiveOptions({
+      businessMode: 'general',
+      strategy: 'warm_assist',
+      targetLang,
+      inferredIntent: 'pricing',
+    });
+    assert.deepEqual(options, [], `expected zero business options in general mode for ${targetLang}`);
+  }
+});
+
+test('business mode still allows business tools and options on substantive business queries', () => {
+  const result = analyzeConversationMessage({
+    text: 'Can you share your pricing plans?',
+    businessMode: 'support',
+  });
+  assert.equal(result.shouldReply, true);
+  assert.equal(result.hasBusinessSignal, true);
+  assert.equal(result.allowBusinessOptions, true);
+  assert.equal(result.allowBusinessFallback, true);
+  assert.equal(result.allowBusinessTools, true);
+});

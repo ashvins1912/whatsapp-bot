@@ -113,11 +113,13 @@ export async function processInbound(payload:InboundJobPayload) {
           .slice(0, 1024);
       };
 
+      const isGeneralChannel = (channel.device.channel_summary?.business_mode || 'general') === 'general';
       const isNaturalText =
         !voice && !selectionId && digit === undefined && !selfKeyword && Boolean(message.trim());
       const naturalPaymentDone =
-        isNaturalText && channel.device.bot_active && detectPaymentDoneMessage(message);
+        !isGeneralChannel && isNaturalText && channel.device.bot_active && detectPaymentDoneMessage(message);
       const naturalGetQr =
+        !isGeneralChannel &&
         isNaturalText &&
         channel.device.bot_active &&
         !naturalPaymentDone &&
@@ -642,7 +644,10 @@ export async function processInbound(payload:InboundJobPayload) {
         return reply(409,{error:'Prior quota consumption requires reconciliation'});
       }
       if (!result.allowed || !result.reply_text) {
-        const reason = result.allowed === false ? result.reason : 'NO_REPLY_GENERATED';
+        const reason =
+          result.allowed === false
+            ? result.reason
+            : ('skip_reason' in result && result.skip_reason) || 'NO_REPLY_GENERATED';
         await transitionInboundDelivery(device,id,state,'SKIPPED',undefined,undefined,reason);
         return reply(200,{allowed:result.allowed,sent:false,reason});
       }

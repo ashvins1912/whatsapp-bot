@@ -69,6 +69,11 @@ export function registerAssistantRoutes(app: express.Express) {
         typeof req.body?.sender_name === 'string'
           ? req.body.sender_name.trim().slice(0, 40)
           : undefined;
+      const lastAssistantMessage =
+        [...(prior?.turns || [])].reverse().find((t) => t.role === 'assistant')?.text ??
+        prior?.recentReplies?.[prior.recentReplies.length - 1] ??
+        null;
+
       const result = await generateConversationalAssistantReply({
         incomingText: message,
         targetLanguage: language,
@@ -86,10 +91,35 @@ export function registerAssistantRoutes(app: express.Express) {
         rollingSummary: prior?.rollingSummary,
         userProfile,
         sharedKnowledge,
+        lastAssistantMessage,
       });
 
       const resolvedTopic = result.topic || prior?.activeTopic || 'chat';
       const resolvedEmotion = result.emotion || extracted.emotion;
+
+      if (result.shouldReply === false || !result.reply.trim()) {
+        return res.json({
+          reply: '',
+          should_reply: false,
+          skip_reason: result.skipReason || 'LOW_CONVERSATIONAL_WEIGHT',
+          analysis: result.analysis,
+          moment: result.moment,
+          language: result.language,
+          used_gemini: false,
+          assistant_name: persona.assistantName,
+          turn_count: Math.floor((prior?.turns.length || 0) / 2),
+          recent_count: prior?.recentReplies.length || 0,
+          quick_replies: [],
+          has_news_links: false,
+          match_method: result.match.matchedBy,
+          match_confidence: result.match.confidence,
+          matched_phrase: result.match.matchedPhrase,
+          emotion: resolvedEmotion,
+          topic: resolvedTopic,
+          user_memory: userProfile,
+          shared_knowledge: sharedKnowledge,
+        });
+      }
 
       saveConversationMemory(memoryScope, senderKey, {
         userTurn: message,
@@ -113,6 +143,8 @@ export function registerAssistantRoutes(app: express.Express) {
 
       return res.json({
         reply: result.reply,
+        should_reply: true,
+        analysis: result.analysis,
         moment: result.moment,
         language: result.language,
         used_gemini: result.usedGemini,

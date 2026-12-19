@@ -49,6 +49,10 @@ import {
   recordConversationLearning,
 } from './assistantKnowledgeStore';
 import {
+  analyzeConversationMessage,
+  type ConversationAnalysisResult,
+} from '../../src/lib/conversationAnalyzer';
+import {
   DEFAULT_ASSISTANT_PERSONA,
   buildConversationalQuickReplies,
   buildConversationalSystemInstruction,
@@ -203,6 +207,7 @@ export async function generateConversationalAssistantReply(params: {
   rollingSummary?: string;
   userProfile?: UserKnowledgeProfile | null;
   sharedKnowledge?: SharedKnowledgeSnapshot | null;
+  lastAssistantMessage?: string | null;
 }): Promise<{
   reply: string;
   moment: ConversationalMoment;
@@ -214,6 +219,9 @@ export async function generateConversationalAssistantReply(params: {
   topic?: ConversationTopic;
   emotion?: UserEmotion;
   recommendedTitles?: string[];
+  shouldReply?: boolean;
+  skipReason?: string;
+  analysis?: ConversationAnalysisResult;
 }> {
   const persona = sanitizePersonaConfig(params.persona);
   const detectedMatch = matchConversationalIntent(params.incomingText);
@@ -230,8 +238,50 @@ export async function generateConversationalAssistantReply(params: {
       : 'en';
   const langDirective = LANGUAGE_DIRECTIVES[effectiveLang] || LANGUAGE_DIRECTIVES.en;
 
-  // 1. Live Google News search with verified clickable links + interactive follow-up
   const newsIntent = detectNewsIntent(params.incomingText);
+  const ottIntent = !newsIntent.isNews
+    ? detectOttIntent(params.incomingText, params.activeTopic)
+    : { isOtt: false, platform: null, genre: null, language: null, mood: 'neutral' as UserEmotion, wantsLatest: false, wantsMore: false, query: '' };
+  const gkHit = !newsIntent.isNews && !ottIntent.isOtt
+    ? matchGeneralKnowledge(params.incomingText, effectiveLang)
+    : null;
+
+  const lastAssistantMsg =
+    params.lastAssistantMessage ??
+    [...(params.turns || [])].reverse().find((t) => t.role === 'assistant')?.text ??
+    recentReplies[recentReplies.length - 1] ??
+    null;
+
+  const analysis = analyzeConversationMessage({
+    text: params.incomingText,
+    businessMode: params.isGeneralMode ? 'general' : 'support',
+    activeTopic: params.activeTopic,
+    lastAssistantMessage: lastAssistantMsg,
+    hasNewsIntent: newsIntent.isNews,
+    hasOttIntent: ottIntent.isOtt,
+    hasGkMatch: Boolean(gkHit),
+    socialMoment: detectedMatch.moment,
+    socialConfidence: detectedMatch.confidence,
+  });
+
+  if (!analysis.shouldReply) {
+    return {
+      reply: '',
+      moment: 'open_chat',
+      usedGemini: false,
+      language: typedLang,
+      match: detectedMatch,
+      quickReplies: [],
+      hasNewsLinks: false,
+      topic: params.activeTopic || 'chat',
+      emotion,
+      shouldReply: false,
+      skipReason: analysis.reason,
+      analysis,
+    };
+  }
+
+  // 1. Live Google News search with verified clickable links + interactive follow-up
   if (newsIntent.isNews) {
     const items = await fetchGoogleNews({
       query: newsIntent.query,
@@ -269,7 +319,6 @@ export async function generateConversationalAssistantReply(params: {
   }
 
   // 2. OTT recommendations (curated + emotion-aware + user/community memory + live Google News releases)
-  const ottIntent = detectOttIntent(params.incomingText, params.activeTopic);
   if (ottIntent.isOtt) {
     const [liveHeadlines] = await Promise.all([
       fetchLatestOttNews({
@@ -318,7 +367,6 @@ export async function generateConversationalAssistantReply(params: {
   }
 
   // 3. Instant accurate general knowledge (India, 28 states + 8 UTs, international) + engaging follow-up
-  const gkHit = matchGeneralKnowledge(params.incomingText, effectiveLang);
   if (gkHit) {
     const closing = buildInteractiveClosingQuestion({
       topic: 'gk',
@@ -729,6 +777,9 @@ export async function executeChannelReply(params: {
       interactive_options: InteractiveReplyOption[];
       suppress_buttons?: boolean;
       allow_news_links?: boolean;
+      should_reply?: boolean;
+      skip_reason?: string;
+      message_analysis?: ConversationAnalysisResult;
       payment_qr_url?: string | null;
       remaining_quota: number;
       messages_used_this_cycle: number;
@@ -869,8 +920,60 @@ export async function executeChannelReply(params: {
     }).catch(() => {});
   }
 
+  // Multi-pass analytical gate: silently skip emoji-only, closed statements,
+  // and non-conversational noise so chats stay realistic and never leak business replies.
+  const preConvMatch = matchConversationalIntent(params.messageText);
+  const preNewsIntent = detectNewsIntent(params.messageText);
+  const preOttIntent = !preNewsIntent.isNews
+    ? detectOttIntent(params.messageText, priorContext?.activeTopic)
+    : { isOtt: false, platform: null, genre: null, language: null, mood: 'neutral' as UserEmotion, wantsLatest: false, wantsMore: false, query: '' };
+  const preGkMatch = !preNewsIntent.isNews && !preOttIntent.isOtt
+    ? matchGeneralKnowledge(params.messageText, affectBase.targetLanguage)
+    : null;
+  const lastAssistantMsg =
+    [...(priorContext?.turns || [])].reverse().find((t) => t.role === 'assistant')?.text ??
+    priorContext?.recentReplies?.[priorContext.recentReplies.length - 1] ??
+    null;
+
+  const messageAnalysis = analyzeConversationMessage({
+    text: params.messageText,
+    businessMode,
+    activeTopic: priorContext?.activeTopic,
+    lastAssistantMessage: lastAssistantMsg,
+    hasNewsIntent: preNewsIntent.isNews,
+    hasOttIntent: preOttIntent.isOtt,
+    hasGkMatch: Boolean(preGkMatch),
+    socialMoment: preConvMatch.moment,
+    socialConfidence: preConvMatch.confidence,
+    keywordConfidence: intelligent.confidence,
+    hasMatchedBusinessRule: Boolean(matched),
+  });
+
+  if (!messageAnalysis.shouldReply) {
+    return {
+      allowed: true,
+      deduplicated: Boolean(authResult.deduplicated),
+      route_used: 'none',
+      matched_trigger: null,
+      reply_text: '',
+      affective_analysis: finalAnalysis,
+      interactive_options: [],
+      suppress_buttons: true,
+      allow_news_links: false,
+      should_reply: false,
+      skip_reason: messageAnalysis.reason,
+      message_analysis: messageAnalysis,
+      payment_qr_url: null,
+      remaining_quota: authResult.remaining_quota ?? 0,
+      messages_used_this_cycle: authResult.messages_used_this_cycle ?? 0,
+      monthly_message_limit: authResult.monthly_message_limit ?? 0,
+    };
+  }
+
   const wantsPaymentInfo =
-    !detectPaymentDoneMessage(params.messageText) && intelligent.inferredIntent === 'payment';
+    !isGeneralMode &&
+    !detectPaymentDoneMessage(params.messageText) &&
+    intelligent.inferredIntent === 'payment';
 
   if (wantsPaymentInfo && authResult.user_id) {
     const matchedTask = await findMatchingCustomerFollowupByIdentifiers(authResult.user_id, {
@@ -988,15 +1091,11 @@ export async function executeChannelReply(params: {
     }
   }
 
-  const conversationalMatch = matchConversationalIntent(params.messageText);
+  const conversationalMatch = preConvMatch;
   const conversationalMoment = conversationalMatch.moment;
-  const newsIntent = detectNewsIntent(params.messageText);
-  const ottIntent = !newsIntent.isNews
-    ? detectOttIntent(params.messageText, priorContext?.activeTopic)
-    : { isOtt: false, platform: null, genre: null, language: null, mood: 'neutral' as UserEmotion, wantsLatest: false, wantsMore: false, query: '' };
-  const gkMatch = !newsIntent.isNews && !ottIntent.isOtt
-    ? matchGeneralKnowledge(params.messageText, affectBase.targetLanguage)
-    : null;
+  const newsIntent = preNewsIntent;
+  const ottIntent = preOttIntent;
+  const gkMatch = preGkMatch;
   const knowledgeUserKey = `wa:${params.gowaDeviceId}:${params.senderPhone}`;
   const userProfile = getUserKnowledgeProfile(knowledgeUserKey);
   const sharedKnowledge = getSharedKnowledgeSnapshot();
@@ -1004,14 +1103,17 @@ export async function executeChannelReply(params: {
   let nextTopic: ConversationTopic | undefined;
   let nextRecommendedTitles: string[] | undefined;
 
+  // In General mode, ALWAYS route through the pure human conversational engine
+  // (never leak business keyword rules, business AI tools, or business buttons).
   const shouldUseConversationalForSocial =
     assistantEnabled &&
-    (isSocialMoment(conversationalMoment) || newsIntent.isNews || ottIntent.isOtt || Boolean(gkMatch)) &&
-    (!matched ||
-      newsIntent.isNews ||
-      ottIntent.isOtt ||
-      Boolean(gkMatch) ||
-      isConversationalOverrideForRule(matched, params.messageText, conversationalMoment));
+    (isGeneralMode ||
+      ((isSocialMoment(conversationalMoment) || newsIntent.isNews || ottIntent.isOtt || Boolean(gkMatch)) &&
+        (!matched ||
+          newsIntent.isNews ||
+          ottIntent.isOtt ||
+          Boolean(gkMatch) ||
+          isConversationalOverrideForRule(matched, params.messageText, conversationalMoment))));
   const priorTurns = priorContext?.turns || [];
   const priorReplies = priorContext?.recentReplies || [];
 
@@ -1033,9 +1135,28 @@ export async function executeChannelReply(params: {
       recentEmotions: priorContext?.recentEmotions,
       recommendedTitles: priorContext?.recommendedTitles,
       rollingSummary: priorContext?.rollingSummary,
+      lastAssistantMessage: lastAssistantMsg,
       userProfile,
       sharedKnowledge,
     });
+    if (conversational.shouldReply === false || !conversational.reply.trim()) {
+      return {
+        allowed: true,
+        deduplicated: Boolean(authResult.deduplicated),
+        route_used: 'none',
+        matched_trigger: null,
+        reply_text: '',
+        affective_analysis: finalAnalysis,
+        interactive_options: [],
+        suppress_buttons: true,
+        should_reply: false,
+        skip_reason: conversational.skipReason || messageAnalysis.reason,
+        message_analysis: conversational.analysis || messageAnalysis,
+        remaining_quota: authResult.remaining_quota ?? 0,
+        messages_used_this_cycle: authResult.messages_used_this_cycle ?? 0,
+        monthly_message_limit: authResult.monthly_message_limit ?? 0,
+      };
+    }
     replyText = conversational.reply;
     allowNewsLinks = Boolean(conversational.hasNewsLinks);
     nextTopic = conversational.topic;
@@ -1061,7 +1182,7 @@ export async function executeChannelReply(params: {
       targetLanguage: conversational.language,
       matchConfidence: conversational.match.confidence,
     };
-  } else if (!replyText && matched) {
+  } else if (!replyText && !isGeneralMode && matched) {
     const adapted = composeAffectiveScenarioReply({
       incomingText: params.messageText,
       baseReply: matched.reply,
@@ -1076,7 +1197,7 @@ export async function executeChannelReply(params: {
     finalAnalysis = adapted.analysis;
     interactiveOptions = adapted.interactiveOptions;
     routeUsed = 'keyword';
-  } else if (!replyText && authResult.ai_enabled) {
+  } else if (!replyText && !isGeneralMode && authResult.ai_enabled) {
     const rawAiReply = await generateAiReply({
       systemPrompt: authResult.system_prompt || '',
       incomingText: params.messageText,
@@ -1142,7 +1263,10 @@ export async function executeChannelReply(params: {
         businessContext: isGeneralMode ? undefined : authResult.system_prompt || undefined,
         isGeneralMode,
       });
-      replyText = conversational.reply || defaultWhatsAppReply(affectBase.targetLanguage);
+      replyText =
+        conversational.shouldReply === false
+          ? ''
+          : conversational.reply || defaultWhatsAppReply(affectBase.targetLanguage);
       allowNewsLinks = Boolean(conversational.hasNewsLinks);
       const showQuickOptions =
         !allowNewsLinks &&
@@ -1201,16 +1325,29 @@ export async function executeChannelReply(params: {
     }
   }
 
+  if (isGeneralMode) {
+    const allowGeneralButtons =
+      nextTopic === 'ott' ||
+      (conversationalMatch.moment === 'greeting' || conversationalMatch.moment === 'identity');
+    if (!allowGeneralButtons) {
+      suppressButtons = true;
+      interactiveOptions = [];
+    }
+  }
+
   return {
     allowed: true,
     deduplicated: Boolean(authResult.deduplicated),
     route_used: routeUsed,
-    matched_trigger: matched?.trigger || null,
+    matched_trigger: isGeneralMode ? null : matched?.trigger || null,
     reply_text: finalText,
     affective_analysis: finalAnalysis,
     interactive_options: interactiveOptions,
     suppress_buttons: suppressButtons,
     allow_news_links: allowNewsLinks,
+    should_reply: Boolean(finalText),
+    skip_reason: finalText ? undefined : messageAnalysis.reason,
+    message_analysis: messageAnalysis,
     payment_qr_url: paymentQrUrl,
     remaining_quota: authResult.remaining_quota ?? 0,
     messages_used_this_cycle: authResult.messages_used_this_cycle ?? 0,

@@ -788,6 +788,9 @@ export const api = {
   }) {
     return request<{
       reply: string;
+      should_reply?: boolean;
+      skip_reason?: string;
+      analysis?: import('./conversationAnalyzer').ConversationAnalysisResult;
       moment: ConversationalMoment;
       language: 'en' | 'hi-Latn' | 'hi' | 'es';
       used_gemini: boolean;

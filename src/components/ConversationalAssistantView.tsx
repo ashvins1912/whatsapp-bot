@@ -33,7 +33,7 @@ import {
 
 interface ChatMessage {
   id: string;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'system_skip';
   text: string;
   moment?: ConversationalMoment;
   language?: 'en' | 'hi-Latn' | 'hi' | 'es';
@@ -42,6 +42,8 @@ interface ChatMessage {
   quickReplies?: ConversationalQuickReply[];
   emotion?: UserEmotion;
   topic?: ConversationTopic;
+  skipReason?: string;
+  analysisScore?: number;
   timestamp: string;
 }
 
@@ -59,7 +61,19 @@ const QUICK_PROMPTS = [
   { label: 'India states?', text: 'How many states in India?' },
   { label: 'Capital of Japan?', text: 'Capital of Japan?' },
   { label: 'Happy birthday!', text: 'Happy birthday!' },
+  { label: '👍', text: '👍' },
+  { label: 'ok', text: 'ok' },
 ];
+
+const SKIP_REASON_LABELS: Record<string, string> = {
+  EMOJI_ONLY: 'Emoji-only reaction',
+  PUNCTUATION_ONLY: 'Punctuation only',
+  FILLER_NOISE: 'Filler sound',
+  CLOSED_STATEMENT: 'Closed statement',
+  ACKNOWLEDGEMENT_ONLY: 'Acknowledgement only',
+  CLOSING_FOLLOWUP: 'Conversation already closed',
+  LOW_CONVERSATIONAL_WEIGHT: 'Low conversational intent',
+};
 
 function renderMessageWithNewsLinks(text: string, isUser: boolean) {
   if (isUser) return text;
@@ -243,24 +257,40 @@ export function ConversationalAssistantView({
         channel_id: selectedChannelId || undefined,
         persona,
       });
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          role: 'assistant',
-          text: res.reply,
-          moment: res.moment,
-          language: res.language,
-          matchMethod: res.match_method,
-          matchConfidence: res.match_confidence,
-          quickReplies: res.quick_replies,
-          emotion: res.emotion,
-          topic: res.topic,
-          timestamp: formatTime(),
-        },
-      ]);
-      if (res.user_memory !== undefined) setUserMemory(res.user_memory);
-      if (res.shared_knowledge) setSharedKnowledge(res.shared_knowledge);
+      if (res.should_reply === false || !res.reply.trim()) {
+        const reasonText =
+          (res.skip_reason && SKIP_REASON_LABELS[res.skip_reason]) || 'No reply needed';
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `s_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            role: 'system_skip',
+            text: `No reply sent · ${reasonText}`,
+            skipReason: res.skip_reason,
+            analysisScore: res.analysis?.conversationalScore,
+            timestamp: formatTime(),
+          },
+        ]);
+      } else {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            role: 'assistant',
+            text: res.reply,
+            moment: res.moment,
+            language: res.language,
+            matchMethod: res.match_method,
+            matchConfidence: res.match_confidence,
+            quickReplies: res.quick_replies,
+            emotion: res.emotion,
+            topic: res.topic,
+            timestamp: formatTime(),
+          },
+        ]);
+        if (res.user_memory !== undefined) setUserMemory(res.user_memory);
+        if (res.shared_knowledge) setSharedKnowledge(res.shared_knowledge);
+      }
     } catch (err) {
       setError(
         err instanceof ApiError
@@ -596,6 +626,24 @@ export function ConversationalAssistantView({
           className="px-3.5 pt-3.5 pb-5 sm:px-6 sm:pt-4 sm:pb-6 space-y-3 min-h-[220px] max-h-[40dvh] sm:min-h-[320px] sm:max-h-[440px] overflow-y-auto bg-slate-50/60"
         >
           {messages.map((msg, idx) => {
+            if (msg.role === 'system_skip') {
+              return (
+                <div
+                  key={msg.id}
+                  data-role="system_skip"
+                  className="flex items-center justify-center py-0.5"
+                >
+                  <p className="text-[11px] text-slate-500 italic">
+                    {msg.text}
+                    {typeof msg.analysisScore === 'number' && (
+                      <span className="ml-1.5 not-italic tabular-nums text-slate-400">
+                        (score {msg.analysisScore.toFixed(2)})
+                      </span>
+                    )}
+                  </p>
+                </div>
+              );
+            }
             const isUser = msg.role === 'user';
             const isLatestAssistant =
               !isUser && idx === messages.length - 1 && (msg.quickReplies?.length || 0) > 0;

@@ -130,9 +130,9 @@ test('native validation rejection falls back to plain text only; timeout or miss
   }
 });
 
-test('fallback help message emits native quick_reply buttons even when channel has no saved keyword rules', () => {
+test('fallback help message emits native quick_reply buttons for business modes even without saved keyword rules', () => {
   const options = buildInteractiveOptions({
-    businessMode: 'general',
+    businessMode: 'support',
     strategy: 'warm_assist',
     targetLang: 'en',
     inferredIntent: null,

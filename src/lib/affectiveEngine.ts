@@ -705,8 +705,8 @@ export function buildSmartContextualFallback(params: {
 
   if (businessMode === 'general') {
     return targetLang === 'hi-Latn'
-      ? 'Arre nice message! Batao kya chal raha hai — koi baat karni ho, India/world GK poochni ho, ya aaj ki Google News jaanni ho toh seedha likho.'
-      : "Hey, thanks for messaging! Tell me what's on your mind — we can just chat, look up facts about India or the world, or pull the latest Google News.";
+      ? 'Arre nice message! Batao kya chal raha hai — normal baat karni ho, India/world GK poochni ho, latest Google News jaanni ho, ya OTT show suggest karoon?'
+      : "Hey, thanks for messaging! Tell me what's on your mind — we can just chat, explore India or world facts, pull the latest Google News, or find a great OTT watch.";
   }
 
   return targetLang === 'hi-Latn'
@@ -824,6 +824,12 @@ export function buildInteractiveOptions(params: {
   rules?: KeywordRule[];
 }): InteractiveReplyOption[] {
   const { businessMode, strategy, targetLang, inferredIntent, matchedTrigger } = params;
+
+  // General mode is strictly human everyday conversation — never attach
+  // business quick-options like View Pricing, Opening Hours, or Track Order.
+  if (businessMode === 'general') {
+    return [];
+  }
 
   let baseOptions: InteractiveReplyOption[];
 

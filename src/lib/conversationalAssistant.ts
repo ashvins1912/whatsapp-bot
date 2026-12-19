@@ -8,6 +8,10 @@ import {
   phoneticSkeleton,
   transliterateToPhoneticLatin,
 } from './intelligentMatcher';
+import {
+  isEmojiOnlyMessage,
+  isPunctuationOrSymbolOnly,
+} from './conversationAnalyzer';
 
 export type ConversationalMoment =
   | 'greeting'
@@ -623,7 +627,7 @@ export function matchConversationalIntent(rawText: string): ConversationalMatchR
   const hinglishScore = computeHinglishScore(clean);
   const language = detectConversationalLanguage(clean);
 
-  if (!clean) {
+  if (!clean || isEmojiOnlyMessage(clean) || isPunctuationOrSymbolOnly(clean)) {
     return {
       moment: null,
       confidence: 0,
@@ -635,6 +639,16 @@ export function matchConversationalIntent(rawText: string): ConversationalMatchR
   }
 
   const canonical = canonicalizeConversationalText(clean);
+  if (!canonical) {
+    return {
+      moment: null,
+      confidence: 0,
+      matchedBy: 'fallback',
+      matchedPhrase: null,
+      language,
+      hinglishScore,
+    };
+  }
 
   // Fast path: celebrations & wishes (checked on both raw and canonicalized text!)
   if (BIRTHDAY_RE.test(clean) || BIRTHDAY_RE.test(canonical)) {
