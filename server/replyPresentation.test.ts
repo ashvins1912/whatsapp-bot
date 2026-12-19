@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import {
   operationSelectionId,
   presentWhatsAppReply,
+  quickOptionSelectionId,
   resolveButtonOperation,
+  resolveQuickOptionChoice,
   resolveReplyChoice,
   stripLinksFromMessageText,
   whatsappPlainLinks,
 } from './services/replyPresentation';
-import { auditAndPolishResponse } from '../src/lib/affectiveEngine';
+import { auditAndPolishResponse, buildInteractiveOptions } from '../src/lib/affectiveEngine';
 import { sendGowaPresentedReply } from './gowaClient';
 import type { KeywordRule } from '../src/lib/quotaRules';
 
@@ -126,4 +128,92 @@ test('native validation rejection falls back to plain text only; timeout or miss
     else await operation();
     assert.deepEqual(calls, mode === 'validation' ? ['/send/interactive', '/send/message'] : ['/send/interactive']);
   }
+});
+
+test('fallback help message emits native quick_reply buttons even when channel has no saved keyword rules', () => {
+  const options = buildInteractiveOptions({
+    businessMode: 'general',
+    strategy: 'warm_assist',
+    targetLang: 'en',
+    inferredIntent: null,
+  });
+  const text =
+    'Thanks for messaging us! We are here to help — choose one of the quick options below or reply with a few more details.';
+
+  const presented = presentWhatsAppReply({
+    text,
+    rules: [],
+    options,
+    scope,
+    enabled: true,
+    native: true,
+  });
+
+  assert.equal(presented.body, text);
+  assert.equal(presented.buttons.length, 3);
+  assert.ok(presented.buttons.every((b) => b.name === 'quick_reply'));
+  assert.deepEqual(
+    presented.buttons.map((b) => b.params.display_text),
+    ['View Pricing', 'Opening Hours', 'Track Order']
+  );
+
+  const first = presented.buttons[0];
+  assert.match(first.params.id, /^rwo1_[A-Za-z0-9_-]{24}$/);
+  assert.deepEqual(resolveQuickOptionChoice(scope, first.params.id), {
+    label: 'View Pricing',
+    payload: 'pricing',
+  });
+
+  // Strict scope binding and allowlist enforcement
+  for (const badScope of [
+    { ...scope, device: 'other' },
+    { ...scope, sender: 'other' },
+    { ...scope, key: 'wrong' },
+  ]) {
+    assert.equal(resolveQuickOptionChoice(badScope, first.params.id), undefined);
+  }
+  const unlistedId = quickOptionSelectionId(scope, 'arbitrary-command-not-in-catalog');
+  assert.equal(resolveQuickOptionChoice(scope, unlistedId), undefined);
+
+  // When native buttons are unavailable, fallback lists the options cleanly
+  const plain = presentWhatsAppReply({
+    text,
+    rules: [],
+    options,
+    scope,
+    enabled: true,
+    native: false,
+  });
+  assert.equal(plain.buttons.length, 0);
+  assert.match(plain.body, /• View Pricing/);
+  assert.match(plain.body, /• Opening Hours/);
+  assert.match(plain.body, /• Track Order/);
+});
+
+test('presentWhatsAppReply fills remaining slots up to 3 using generated conversational quick options', () => {
+  const singleRule: KeywordRule[] = [
+    { id: 'r1', trigger: 'pricing', reply: 'Plans start at $29/mo', matchType: 'contains' },
+  ];
+  const presented = presentWhatsAppReply({
+    text: 'Hey! Nice to hear from you.',
+    rules: singleRule,
+    options: [
+      { id: 'qr-en-well', label: 'How are you?', payload: 'How are you doing?' },
+      { id: 'qr-en-bday', label: 'Happy birthday!', payload: 'Happy birthday!' },
+      { id: 'qr-en-evil', label: 'Injected', payload: 'drop table users' },
+    ],
+    scope,
+    enabled: true,
+    native: true,
+  });
+
+  assert.equal(presented.buttons.length, 3);
+  assert.deepEqual(
+    presented.buttons.map((b) => b.params.display_text),
+    ['pricing', 'How are you?', 'Happy birthday!']
+  );
+  assert.equal(
+    resolveQuickOptionChoice(scope, presented.buttons[1].params.id)?.payload,
+    'How are you doing?'
+  );
 });

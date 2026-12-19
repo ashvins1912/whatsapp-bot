@@ -897,8 +897,24 @@ export async function executeChannelReply(params: {
         businessContext: authResult.system_prompt || undefined,
       });
       replyText = conversational.reply || defaultWhatsAppReply(affectBase.targetLanguage);
+      interactiveOptions = interactiveEnabled
+        ? conversational.quickReplies.map((qr) => ({
+            id: qr.id,
+            label: qr.label,
+            payload: qr.text,
+          }))
+        : [];
     } else {
       replyText = defaultWhatsAppReply(affectBase.targetLanguage);
+      interactiveOptions = interactiveEnabled
+        ? buildInteractiveOptions({
+            businessMode,
+            strategy: affectBase.strategy,
+            targetLang: affectBase.targetLanguage,
+            inferredIntent: intelligent.inferredIntent,
+            rules,
+          })
+        : [];
     }
     routeUsed = 'ai_agent';
   }

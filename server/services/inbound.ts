@@ -19,6 +19,7 @@ import {
   operationSelectionId,
   presentWhatsAppReply,
   resolveButtonOperation,
+  resolveQuickOptionChoice,
   resolveReplyChoice,
   stripLinksFromMessageText,
   type QuickReplyButton,
@@ -370,6 +371,40 @@ export async function processInbound(payload:InboundJobPayload) {
               };
             }
             return {allowed:auth.allowed,reason:auth.reason||'BLOCKED',deduplicated:!!auth.deduplicated,reply_text:auth.matched_rule?.reply||''};
+          }
+
+          if (interactiveEnabled) {
+            const quickOpt = resolveQuickOptionChoice(scope, selectionId);
+            if (quickOpt) {
+              activeTriggerForButtons = quickOpt.payload;
+              const optReply = await executeChannelReply({
+                gowaDeviceId: device,
+                senderPhone: sender,
+                messageText: quickOpt.payload,
+                idempotencyKey: deliveryKey(device, id),
+                deferOutboundLog: true,
+                allowDefaultReply: true,
+                regionalCurrency: payload.currency as SupportedCurrencyCode,
+                quotedMessageId,
+                senderLid,
+              });
+              if (!optReply.allowed) {
+                return {
+                  allowed: false as const,
+                  reason: optReply.reason || 'BLOCKED',
+                  deduplicated: !!optReply.deduplicated,
+                  reply_text: '',
+                };
+              }
+              return {
+                allowed: true,
+                reason: 'QUICK_OPTION_REPLY',
+                deduplicated: !!optReply.deduplicated,
+                reply_text: optReply.reply_text,
+                interactive_options: optReply.interactive_options,
+                payment_qr_url: optReply.payment_qr_url,
+              };
+            }
           }
 
           if (interactiveEnabled) {

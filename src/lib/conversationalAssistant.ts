@@ -1360,6 +1360,38 @@ export function buildConversationalQuickReplies(params: {
   return (filtered.length >= 3 ? filtered : pool).slice(0, 3);
 }
 
+/**
+ * Returns all unique built-in conversational quick-reply options across
+ * moments and languages so signed WhatsApp button taps can be verified safely.
+ */
+export function getConversationalQuickReplyCatalog(): ConversationalQuickReply[] {
+  const moments: ConversationalMoment[] = [
+    'greeting',
+    'birthday_wish',
+    'celebration_wish',
+    'gratitude',
+    'wellbeing',
+    'farewell',
+    'identity',
+    'compliment',
+    'open_chat',
+  ];
+  const languages: Array<'en' | 'hi-Latn'> = ['en', 'hi-Latn'];
+  const seen = new Set<string>();
+  const catalog: ConversationalQuickReply[] = [];
+  for (const language of languages) {
+    for (const moment of moments) {
+      for (const item of buildConversationalQuickReplies({ moment, language })) {
+        const key = item.text.trim().toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        catalog.push(item);
+      }
+    }
+  }
+  return catalog;
+}
+
 export function buildConversationalSystemInstruction(params: {
   persona?: Partial<AssistantPersonaConfig>;
   languageDirective: string;

@@ -966,6 +966,38 @@ export function buildInteractiveOptions(params: {
   return filterContextualOptions(baseOptions, inferredIntent, matchedTrigger).slice(0, 3);
 }
 
+/**
+ * Returns the complete bounded catalog of built-in quick-reply option payloads
+ * across business modes and languages so signed WhatsApp button taps can be
+ * verified strictly against an allowlist.
+ */
+export function getFallbackQuickOptionCatalog(): InteractiveReplyOption[] {
+  const modes: BusinessMode[] = ['general', 'support', 'ecommerce', 'booking', 'sales', 'hospitality'];
+  const langs: BotLanguageCode[] = ['en', 'hi-Latn', 'hi', 'es', 'fr', 'ar', 'pt', 'id'];
+  const strategies: ScenarioStrategy[] = ['warm_assist', 'deescalate_empathy'];
+  const seen = new Set<string>();
+  const catalog: InteractiveReplyOption[] = [];
+  for (const businessMode of modes) {
+    for (const targetLang of langs) {
+      for (const strategy of strategies) {
+        const list = buildInteractiveOptions({
+          businessMode,
+          strategy,
+          targetLang,
+          inferredIntent: null,
+        });
+        for (const opt of list) {
+          const key = opt.payload.trim().toLowerCase();
+          if (!key || seen.has(key)) continue;
+          seen.add(key);
+          catalog.push(opt);
+        }
+      }
+    }
+  }
+  return catalog;
+}
+
 export function defaultWhatsAppReply(language: BotLanguageCode): string {
     const defaults: Record<string,string> = {
       en: 'Thanks for your message. Could you share a little more about what you need?',

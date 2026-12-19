@@ -1,9 +1,13 @@
 import { createHmac } from 'node:crypto';
 import type { KeywordRule } from '../../src/lib/quotaRules';
-import type { InteractiveReplyOption } from '../../src/lib/affectiveEngine';
+import {
+  getFallbackQuickOptionCatalog,
+  type InteractiveReplyOption,
+} from '../../src/lib/affectiveEngine';
 import { matchKeywordIntelligent } from '../../src/lib/intelligentMatcher';
 import {
   canonicalizeConversationalText,
+  getConversationalQuickReplyCatalog,
   matchConversationalIntent,
 } from '../../src/lib/conversationalAssistant';
 
@@ -91,6 +95,45 @@ export function resolveReplyChoice(rules: KeywordRule[], scope: Scope, id: strin
   return pickable(rules).find((r) => selectionId(scope, r) === id);
 }
 
+export function quickOptionSelectionId(scope: Scope, payload: string): string {
+  const normalized = payload.normalize('NFKC').trim().toLowerCase();
+  return (
+    'rwo1_' +
+    createHmac('sha256', scope.key)
+      .update(JSON.stringify(['opt-v1', scope.device, scope.sender, normalized]))
+      .digest('base64url')
+      .slice(0, 24)
+  );
+}
+
+function getAllowedQuickOptionPayloads(): Array<{ label: string; payload: string }> {
+  const seen = new Set<string>();
+  const all: Array<{ label: string; payload: string }> = [];
+  for (const opt of getFallbackQuickOptionCatalog()) {
+    const key = opt.payload.normalize('NFKC').trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    all.push({ label: opt.label, payload: opt.payload });
+  }
+  for (const qr of getConversationalQuickReplyCatalog()) {
+    const key = qr.text.normalize('NFKC').trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    all.push({ label: qr.label, payload: qr.text });
+  }
+  return all;
+}
+
+export function resolveQuickOptionChoice(
+  scope: Scope,
+  id: string
+): { label: string; payload: string } | undefined {
+  if (!id || !id.startsWith('rwo1_')) return undefined;
+  return getAllowedQuickOptionPayloads().find(
+    (opt) => quickOptionSelectionId(scope, opt.payload) === id
+  );
+}
+
 // Remove Markdown hyperlinks and raw http(s)/wa.me URLs from outbound message text.
 // All interactive actions are delivered via button operations instead of links.
 export function stripLinksFromMessageText(text: string): string {
@@ -169,7 +212,7 @@ export function presentWhatsAppReply(params: {
   const orderedPool = filtered.length > 0 ? [...filtered, ...dedupedAll.filter((r) => !filtered.includes(r))] : dedupedAll;
   const chosen = params.choices === false ? [] : orderedPool.slice(0, maxChoices);
 
-  const buttons: QuickReplyButton[] = chosen.map((r) => ({
+  const ruleButtons: QuickReplyButton[] = chosen.map((r) => ({
     name: 'quick_reply',
     params: {
       display_text: Array.from(r.trigger.replace(/[\r\n\t]+/g, ' ').trim())
@@ -178,6 +221,49 @@ export function presentWhatsAppReply(params: {
       id: selectionId(params.scope, r),
     },
   }));
+
+  const usedLabels = new Set(
+    chosen.map((r) => r.trigger.normalize('NFKC').trim().toLowerCase())
+  );
+  const usedCanons = new Set(
+    chosen.map((r) => canonicalizeConversationalText(r.trigger))
+  );
+  const fallbackOptionItems: Array<{ label: string; payload: string }> = [];
+
+  if (params.choices !== false && ruleButtons.length < maxChoices && params.options?.length) {
+    const allowedSet = new Set(
+      getAllowedQuickOptionPayloads().map((item) => item.payload.normalize('NFKC').trim().toLowerCase())
+    );
+    for (const opt of params.options) {
+      if (ruleButtons.length + fallbackOptionItems.length >= maxChoices) break;
+      const cleanPayload = (opt.payload || '').trim();
+      const cleanLabel = (opt.label || opt.payload || '').replace(/[\r\n\t]+/g, ' ').trim();
+      if (!cleanPayload || !cleanLabel) continue;
+      const payloadKey = cleanPayload.normalize('NFKC').toLowerCase();
+      if (!allowedSet.has(payloadKey)) continue;
+      const labelKey = cleanLabel.normalize('NFKC').toLowerCase();
+      const optCanon = canonicalizeConversationalText(cleanPayload);
+      if (activeCanon && optCanon === activeCanon) continue;
+      if (usedLabels.has(labelKey) || usedLabels.has(payloadKey) || (optCanon && usedCanons.has(optCanon))) {
+        continue;
+      }
+      usedLabels.add(labelKey);
+      usedLabels.add(payloadKey);
+      if (optCanon) usedCanons.add(optCanon);
+      fallbackOptionItems.push({ label: cleanLabel, payload: cleanPayload });
+    }
+  }
+
+  const buttons: QuickReplyButton[] = [
+    ...ruleButtons,
+    ...fallbackOptionItems.map((opt) => ({
+      name: 'quick_reply' as const,
+      params: {
+        display_text: Array.from(opt.label).slice(0, 20).join(''),
+        id: quickOptionSelectionId(params.scope, opt.payload),
+      },
+    })),
+  ];
 
   const canAttachNativeButtons =
     params.native && buttons.length > 0 && Buffer.byteLength(cleanText, 'utf8') <= 4096;
@@ -190,7 +276,10 @@ export function presentWhatsAppReply(params: {
   }
 
   // Plain-text fallback when native buttons are unavailable or oversized: never embed links.
-  const lines = chosen.map((r) => '• ' + r.trigger.replace(/[\r\n\t]+/g, ' ').trim());
+  const lines = [
+    ...chosen.map((r) => '• ' + r.trigger.replace(/[\r\n\t]+/g, ' ').trim()),
+    ...fallbackOptionItems.map((opt) => '• ' + opt.label),
+  ];
   const body = lines.length
     ? [cleanText, 'Reply with a keyword:', ...lines].filter(Boolean).join('\n\n')
     : cleanText;
