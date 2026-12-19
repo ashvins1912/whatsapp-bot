@@ -703,6 +703,12 @@ export function buildSmartContextualFallback(params: {
       : 'Thanks for messaging us! Tap an option below to book an appointment, check opening hours, or reach our desk.';
   }
 
+  if (businessMode === 'general') {
+    return targetLang === 'hi-Latn'
+      ? 'Arre nice message! Batao kya chal raha hai — koi baat karni ho, India/world GK poochni ho, ya aaj ki Google News jaanni ho toh seedha likho.'
+      : "Hey, thanks for messaging! Tell me what's on your mind — we can just chat, look up facts about India or the world, or pull the latest Google News.";
+  }
+
   return targetLang === 'hi-Latn'
     ? 'Aapke message ke liye shukriya! Hamari team aapki sahayata ke liye taiyaar hai — niche diye vikalp chunein ya apna sawaal likhein.'
     : 'Thanks for messaging us! We are here to help — choose one of the quick options below or reply with a few more details.';

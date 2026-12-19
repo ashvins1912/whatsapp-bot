@@ -34,13 +34,15 @@ export function registerAssistantRoutes(app: express.Express) {
 
     let businessContext: string | undefined;
     let welcomeMessage: string | undefined;
+    let isGeneralMode = true;
     let memoryScope = `assistant:${req.user!.id}`;
 
     if (channelId && isValidUuid(channelId)) {
       const device = await findUserDevice(channelId, req.user!.id).catch(() => null);
       if (device) {
-        businessContext = device.system_prompt?.trim() || undefined;
-        welcomeMessage = device.welcome_message?.trim() || undefined;
+        isGeneralMode = (device.channel_summary?.business_mode || 'general') === 'general';
+        businessContext = isGeneralMode ? undefined : device.system_prompt?.trim() || undefined;
+        welcomeMessage = isGeneralMode ? undefined : device.welcome_message?.trim() || undefined;
         memoryScope = `assistant:${req.user!.id}:${device.id}`;
       }
     }
@@ -66,6 +68,7 @@ export function registerAssistantRoutes(app: express.Express) {
         businessContext,
         welcomeMessage,
         senderName: senderName || undefined,
+        isGeneralMode,
       });
 
       saveConversationMemory(memoryScope, senderKey, {
@@ -84,6 +87,7 @@ export function registerAssistantRoutes(app: express.Express) {
         turn_count: Math.floor((updatedMemory?.turns.length || 0) / 2),
         recent_count: updatedMemory?.recentReplies.length || 0,
         quick_replies: result.quickReplies,
+        has_news_links: Boolean(result.hasNewsLinks),
         match_method: result.match.matchedBy,
         match_confidence: result.match.confidence,
         matched_phrase: result.match.matchedPhrase,

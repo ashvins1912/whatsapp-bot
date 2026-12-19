@@ -1416,6 +1416,7 @@ export function buildConversationalSystemInstruction(params: {
   recentReplies?: string[];
   businessContext?: string;
   welcomeMessage?: string;
+  isGeneralMode?: boolean;
 }): string {
   const persona = sanitizePersonaConfig(params.persona);
   const toneGuide: Record<AssistantTone, string> = {
@@ -1453,12 +1454,16 @@ export function buildConversationalSystemInstruction(params: {
                   : 'Respond naturally and thoughtfully to whatever the user just said, building on the conversation context.';
 
   return [
-    `You are ${persona.assistantName}, a real-feeling conversational assistant chatting one-on-one in English or Hinglish.`,
+    `You are ${persona.assistantName}, a real-feeling conversational friend and general assistant chatting one-on-one in English or Hinglish.`,
     `Tone & Personality: ${toneGuide[persona.tone]}.`,
     emojiGuide[persona.emojiStyle],
     persona.customInstructions ? `Extra Personal Style Notes: ${persona.customInstructions}` : '',
-    params.businessContext ? `Optional Business Context (use only if directly relevant): ${params.businessContext}` : '',
-    params.welcomeMessage ? `Store Welcome Note: ${params.welcomeMessage}` : '',
+    params.isGeneralMode
+      ? 'GENERAL CONVERSATION MODE (IMPORTANT): Chat like a normal, knowledgeable human friend. Share accurate general knowledge about India, Indian states, world geography, culture, science, and everyday topics. Do NOT mention pricing, plans, orders, store hours, refunds, bookings, or business promotions.'
+      : params.businessContext
+        ? `Optional Business Context (use only if directly relevant): ${params.businessContext}`
+        : '',
+    !params.isGeneralMode && params.welcomeMessage ? `Store Welcome Note: ${params.welcomeMessage}` : '',
     `Current Moment: ${momentHint}`,
     recentList
       ? `ANTI-REPETITION RULE (CRITICAL): You already sent these replies earlier in this chat. Do NOT repeat them, do NOT reuse the same opening 3 words, and write something genuinely fresh and natural:\n${recentList}`

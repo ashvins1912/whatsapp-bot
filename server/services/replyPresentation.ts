@@ -147,6 +147,26 @@ export function stripLinksFromMessageText(text: string): string {
     .trim();
 }
 
+/**
+ * Strips arbitrary URLs (checkout/payment/wa.me links) while keeping verified
+ * https://news.google.com/ article links clickable for Google News replies.
+ */
+export function preserveGoogleNewsLinks(text: string): string {
+  const saved: string[] = [];
+  const tokenized = text.replace(/https:\/\/news\.google\.com\/[^\s<>"\x27)]+/gi, (match) => {
+    const clean = match.replace(/[.,;:!?]+$/, '');
+    const trailing = match.slice(clean.length);
+    const token = `__GNEWS_LINK_${saved.length}__`;
+    saved.push(clean);
+    return `${token}${trailing}`;
+  });
+  let stripped = stripLinksFromMessageText(tokenized);
+  saved.forEach((url, idx) => {
+    stripped = stripped.replace(`__GNEWS_LINK_${idx}__`, url);
+  });
+  return stripped.trim();
+}
+
 // Backwards-compatible export alias used by existing imports; strips URLs instead of emitting raw links.
 export function whatsappPlainLinks(text: string) {
   return stripLinksFromMessageText(text);
@@ -162,8 +182,11 @@ export function presentWhatsAppReply(params: {
   businessPhone?: string;
   choices?: boolean;
   activeTrigger?: string;
+  allowNewsLinks?: boolean;
 }) {
-  const cleanText = stripLinksFromMessageText(params.text);
+  const cleanText = params.allowNewsLinks
+    ? preserveGoogleNewsLinks(params.text)
+    : stripLinksFromMessageText(params.text);
   if (!params.enabled) {
     return { body: cleanText, buttons: [] as QuickReplyButton[] };
   }

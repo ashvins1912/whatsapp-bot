@@ -43,13 +43,35 @@ interface ConversationalAssistantViewProps {
 const QUICK_PROMPTS = [
   { label: 'Hi', text: 'Hi' },
   { label: 'Happy birthday!', text: 'Happy birthday!' },
-  { label: 'Hapy bday bhai', text: 'Hapy bday bhai' },
+  { label: 'India states?', text: 'How many states in India?' },
+  { label: 'Rajasthan capital?', text: 'Rajasthan ki capital kya hai?' },
+  { label: 'Latest India news', text: 'Latest India news' },
+  { label: 'Capital of Japan?', text: 'Capital of Japan?' },
   { label: 'Namaste, kaise ho?', text: 'Namaste, kaise ho?' },
-  { label: 'Thnx yaar!', text: 'Thnx yaar!' },
-  { label: 'Sb thik h?', text: 'Sb thik h?' },
-  { label: 'Congratz!', text: 'Congratz bro!' },
   { label: 'Bye tc!', text: 'Bye tc!' },
 ];
+
+function renderMessageWithNewsLinks(text: string, isUser: boolean) {
+  if (isUser) return text;
+  const parts = text.split(/(https:\/\/news\.google\.com\/[^\s<>"')]+)/gi);
+  if (parts.length === 1) return text;
+  return parts.map((part, idx) => {
+    if (/^https:\/\/news\.google\.com\//i.test(part)) {
+      return (
+        <a
+          key={idx}
+          href={part}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-emerald-700 underline underline-offset-2 hover:text-emerald-800 break-all"
+        >
+          Read on Google News
+        </a>
+      );
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
 
 const MOMENT_LABELS: Record<ConversationalMoment, string> = {
   greeting: 'Greeting',
@@ -414,7 +436,9 @@ export function ConversationalAssistantView({
                         : 'bg-white text-slate-900 border border-slate-200 rounded-bl-md'
                     }`}
                   >
-                    <p className="whitespace-pre-wrap break-words">{msg.text}</p>
+                    <p className="whitespace-pre-wrap break-words">
+                      {renderMessageWithNewsLinks(msg.text, isUser)}
+                    </p>
                     <div
                       className={`mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] ${
                         isUser ? 'text-emerald-100 justify-end' : 'text-slate-400'

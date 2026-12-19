@@ -408,6 +408,7 @@ export async function processInbound(payload:InboundJobPayload) {
                 reply_text: optReply.reply_text,
                 interactive_options: optReply.interactive_options,
                 suppress_buttons: optReply.suppress_buttons,
+                allow_news_links: optReply.allow_news_links,
                 payment_qr_url: optReply.payment_qr_url,
               };
             }
@@ -663,6 +664,7 @@ export async function processInbound(payload:InboundJobPayload) {
                 options:'interactive_options' in result?result.interactive_options:undefined,scope,
                 enabled:interactiveEnabled && !('suppress_buttons' in result && result.suppress_buttons),
                 choices:!('suppress_buttons' in result && result.suppress_buttons),
+                allowNewsLinks:'allow_news_links' in result && result.allow_news_links === true,
                 native:true,businessPhone,
                 activeTrigger:activeTriggerForButtons}),...imageAddon}
             : {body:stripLinksFromMessageText(result.reply_text),buttons:[],...imageAddon};
