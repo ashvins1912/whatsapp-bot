@@ -795,12 +795,33 @@ export const api = {
       turn_count: number;
       recent_count: number;
       quick_replies: ConversationalQuickReply[];
+      has_news_links?: boolean;
       match_method: ConversationalMatchMethod;
       match_confidence: number;
       matched_phrase: string | null;
+      emotion?: import('./conversationMemory').UserEmotion;
+      topic?: import('./conversationMemory').ConversationTopic;
+      user_memory?: import('./conversationMemory').UserKnowledgeProfile | null;
+      shared_knowledge?: import('./conversationMemory').SharedKnowledgeSnapshot;
     }>('/api/assistant/chat', {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  },
+
+  async getAssistantMemory() {
+    return request<{
+      user_memory: import('./conversationMemory').UserKnowledgeProfile | null;
+      shared_knowledge: import('./conversationMemory').SharedKnowledgeSnapshot;
+    }>('/api/assistant/memory');
+  },
+
+  async clearAssistantMemory() {
+    return request<{
+      cleared: boolean;
+      shared_knowledge: import('./conversationMemory').SharedKnowledgeSnapshot;
+    }>('/api/assistant/memory', {
+      method: 'DELETE',
     });
   },
 

@@ -10,6 +10,7 @@ import {
   getConversationalQuickReplyCatalog,
   matchConversationalIntent,
 } from '../../src/lib/conversationalAssistant';
+import { getOttQuickReplyCatalog } from '../../src/lib/ottRecommendations';
 
 export type QuickReplyButton = {
   name: 'quick_reply';
@@ -116,6 +117,12 @@ function getAllowedQuickOptionPayloads(): Array<{ label: string; payload: string
     all.push({ label: opt.label, payload: opt.payload });
   }
   for (const qr of getConversationalQuickReplyCatalog()) {
+    const key = qr.text.normalize('NFKC').trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    all.push({ label: qr.label, payload: qr.text });
+  }
+  for (const qr of getOttQuickReplyCatalog()) {
     const key = qr.text.normalize('NFKC').trim().toLowerCase();
     if (!key || seen.has(key)) continue;
     seen.add(key);

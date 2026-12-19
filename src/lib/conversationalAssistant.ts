@@ -1417,6 +1417,7 @@ export function buildConversationalSystemInstruction(params: {
   businessContext?: string;
   welcomeMessage?: string;
   isGeneralMode?: boolean;
+  knowledgeContext?: string;
 }): string {
   const persona = sanitizePersonaConfig(params.persona);
   const toneGuide: Record<AssistantTone, string> = {
@@ -1459,17 +1460,18 @@ export function buildConversationalSystemInstruction(params: {
     emojiGuide[persona.emojiStyle],
     persona.customInstructions ? `Extra Personal Style Notes: ${persona.customInstructions}` : '',
     params.isGeneralMode
-      ? 'GENERAL CONVERSATION MODE (IMPORTANT): Chat like a normal, knowledgeable human friend. Share accurate general knowledge about India, Indian states, world geography, culture, science, and everyday topics. Do NOT mention pricing, plans, orders, store hours, refunds, bookings, or business promotions.'
+      ? 'GENERAL CONVERSATION MODE (IMPORTANT): Chat like a normal, knowledgeable human friend. Share accurate general knowledge about India, Indian states, world geography, culture, science, OTT shows/movies, and everyday topics. Do NOT mention pricing, plans, orders, store hours, refunds, bookings, or business promotions.'
       : params.businessContext
         ? `Optional Business Context (use only if directly relevant): ${params.businessContext}`
         : '',
     !params.isGeneralMode && params.welcomeMessage ? `Store Welcome Note: ${params.welcomeMessage}` : '',
+    params.knowledgeContext ? `LONG-TERM CONTEXT, EMOTIONS & MEMORY:\n${params.knowledgeContext}` : '',
     `Current Moment: ${momentHint}`,
     recentList
       ? `ANTI-REPETITION RULE (CRITICAL): You already sent these replies earlier in this chat. Do NOT repeat them, do NOT reuse the same opening 3 words, and write something genuinely fresh and natural:\n${recentList}`
       : 'Write a fresh, genuine, human-sounding reply — never sound like a canned template or IVR script.',
     `Language Rule: ${params.languageDirective}`,
-    'Keep it concise and natural (1-3 sentences, like a real WhatsApp message). Never output JSON, markdown headers, bracketed labels, or system jargon.',
+    'Keep it concise, engaging, and natural (2-4 sentences like a thoughtful WhatsApp friend). Never output JSON, markdown headers, bracketed labels, or system jargon.',
   ]
     .filter(Boolean)
     .join('\n');

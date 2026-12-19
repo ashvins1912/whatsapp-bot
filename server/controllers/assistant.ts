@@ -12,6 +12,13 @@ import {
   getConversationMemory,
   saveConversationMemory,
 } from '../services/replies';
+import {
+  clearUserKnowledgeProfile,
+  getSharedKnowledgeSnapshot,
+  getUserKnowledgeProfile,
+  recordConversationLearning,
+} from '../services/assistantKnowledgeStore';
+import { extractConversationKnowledge } from '../../src/lib/conversationMemory';
 
 function sanitizeSessionId(raw: unknown): string {
   const s = String(raw || 'default')
@@ -36,6 +43,7 @@ export function registerAssistantRoutes(app: express.Express) {
     let welcomeMessage: string | undefined;
     let isGeneralMode = true;
     let memoryScope = `assistant:${req.user!.id}`;
+    const knowledgeUserKey = `user:${req.user!.id}`;
 
     if (channelId && isValidUuid(channelId)) {
       const device = await findUserDevice(channelId, req.user!.id).catch(() => null);
@@ -52,6 +60,9 @@ export function registerAssistantRoutes(app: express.Express) {
     const matchInfo = matchConversationalIntent(message);
     const moment = matchInfo.moment || 'open_chat';
     const language = matchInfo.language;
+    const extracted = extractConversationKnowledge(message);
+    const userProfile = getUserKnowledgeProfile(knowledgeUserKey);
+    const sharedKnowledge = getSharedKnowledgeSnapshot();
 
     try {
       const senderName =
@@ -67,16 +78,38 @@ export function registerAssistantRoutes(app: express.Express) {
         moment,
         businessContext,
         welcomeMessage,
-        senderName: senderName || undefined,
+        senderName: senderName || userProfile?.preferredName || undefined,
         isGeneralMode,
+        activeTopic: prior?.activeTopic,
+        recentEmotions: prior?.recentEmotions,
+        recommendedTitles: prior?.recommendedTitles,
+        rollingSummary: prior?.rollingSummary,
+        userProfile,
+        sharedKnowledge,
       });
+
+      const resolvedTopic = result.topic || prior?.activeTopic || 'chat';
+      const resolvedEmotion = result.emotion || extracted.emotion;
 
       saveConversationMemory(memoryScope, senderKey, {
         userTurn: message,
         assistantTurn: result.reply,
+        activeTopic: resolvedTopic,
+        emotion: resolvedEmotion,
+        recommendedTitles: result.recommendedTitles,
+      });
+
+      const learned = recordConversationLearning({
+        userKey: knowledgeUserKey,
+        extracted,
+        topic: resolvedTopic,
+        emotion: resolvedEmotion,
+        recommendedTitles: result.recommendedTitles,
+        contributeToShared: true,
       });
 
       const updatedMemory = getConversationMemory(memoryScope, senderKey);
+      const updatedShared = getSharedKnowledgeSnapshot();
 
       return res.json({
         reply: result.reply,
@@ -91,11 +124,32 @@ export function registerAssistantRoutes(app: express.Express) {
         match_method: result.match.matchedBy,
         match_confidence: result.match.confidence,
         matched_phrase: result.match.matchedPhrase,
+        emotion: resolvedEmotion,
+        topic: resolvedTopic,
+        user_memory: learned.profile,
+        shared_knowledge: updatedShared,
       });
     } catch (err) {
       console.error('Assistant chat error:', err);
       return res.status(500).json({ error: 'Assistant could not reply right now. Please try again.' });
     }
+  });
+
+  app.get('/api/assistant/memory', authMiddleware, async (req: AuthedRequest, res) => {
+    const knowledgeUserKey = `user:${req.user!.id}`;
+    return res.json({
+      user_memory: getUserKnowledgeProfile(knowledgeUserKey),
+      shared_knowledge: getSharedKnowledgeSnapshot(),
+    });
+  });
+
+  app.delete('/api/assistant/memory', authMiddleware, async (req: AuthedRequest, res) => {
+    const knowledgeUserKey = `user:${req.user!.id}`;
+    const cleared = clearUserKnowledgeProfile(knowledgeUserKey);
+    return res.json({
+      cleared,
+      shared_knowledge: getSharedKnowledgeSnapshot(),
+    });
   });
 
   app.post('/api/assistant/reset', authMiddleware, async (req: AuthedRequest, res) => {

@@ -125,12 +125,26 @@ export async function fetchGoogleNews(params: {
   }
 }
 
+export async function fetchLatestOttNews(params: {
+  query: string;
+  maxItems?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<GoogleNewsItem[]> {
+  return fetchGoogleNews({
+    query: params.query || 'latest OTT release India web series',
+    scope: 'topic',
+    maxItems: params.maxItems ?? 2,
+    fetchImpl: params.fetchImpl,
+  });
+}
+
 export function formatGoogleNewsReply(
   items: GoogleNewsItem[],
   opts: {
     query: string;
     scope: 'india' | 'world' | 'topic';
     language: 'en' | 'hi-Latn' | 'hi' | 'es';
+    closingQuestion?: string;
   }
 ): string {
   const isHi = opts.language === 'hi-Latn' || opts.language === 'hi';
@@ -143,9 +157,10 @@ export function formatGoogleNewsReply(
 
   if (items.length === 0) {
     const searchUrl = buildGoogleNewsSearchPageUrl(opts.query, opts.scope);
-    return isHi
+    const body = isHi
       ? `Abhi live headlines fetch nahi ho paayi, par aap ${topicLabel} ki latest khabrein yahan seedha dekh sakte ho:\n${searchUrl}`
       : `I couldn't pull the live headlines just this second, but you can read the latest ${topicLabel} stories right here:\n${searchUrl}`;
+    return opts.closingQuestion ? `${body}\n\n${opts.closingQuestion}` : body;
   }
 
   const intro = isHi
@@ -156,5 +171,8 @@ export function formatGoogleNewsReply(
     (item, idx) => `${idx + 1}. ${item.title} (${item.source})\n${item.link}`
   );
 
-  return [intro, ...lines].join('\n\n');
+  const sections = [intro, ...lines];
+  if (opts.closingQuestion) sections.push(opts.closingQuestion);
+
+  return sections.join('\n\n');
 }

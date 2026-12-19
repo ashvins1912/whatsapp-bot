@@ -8,7 +8,15 @@ import {
   Bot,
   ChevronDown,
   ChevronUp,
+  Brain,
+  Trash2,
 } from 'lucide-react';
+import type {
+  ConversationTopic,
+  SharedKnowledgeSnapshot,
+  UserEmotion,
+  UserKnowledgeProfile,
+} from '../lib/conversationMemory';
 import { ApiError, api, type WhatsAppDevice } from '../lib/api';
 import {
   ASSISTANT_EMOJI_OPTIONS,
@@ -32,6 +40,8 @@ interface ChatMessage {
   matchMethod?: ConversationalMatchMethod;
   matchConfidence?: number;
   quickReplies?: ConversationalQuickReply[];
+  emotion?: UserEmotion;
+  topic?: ConversationTopic;
   timestamp: string;
 }
 
@@ -41,14 +51,14 @@ interface ConversationalAssistantViewProps {
 }
 
 const QUICK_PROMPTS = [
-  { label: 'Hi', text: 'Hi' },
-  { label: 'Happy birthday!', text: 'Happy birthday!' },
-  { label: 'India states?', text: 'How many states in India?' },
-  { label: 'Rajasthan capital?', text: 'Rajasthan ki capital kya hai?' },
+  { label: 'Latest OTT picks', text: 'Recommend latest OTT web series' },
+  { label: 'Bored, suggest a show', text: "I'm bored, suggest something good to watch" },
+  { label: 'Hindi comedy OTT', text: 'Best Hindi comedy show on OTT' },
   { label: 'Latest India news', text: 'Latest India news' },
+  { label: 'Rajasthan capital?', text: 'Rajasthan ki capital kya hai?' },
+  { label: 'India states?', text: 'How many states in India?' },
   { label: 'Capital of Japan?', text: 'Capital of Japan?' },
-  { label: 'Namaste, kaise ho?', text: 'Namaste, kaise ho?' },
-  { label: 'Bye tc!', text: 'Bye tc!' },
+  { label: 'Happy birthday!', text: 'Happy birthday!' },
 ];
 
 function renderMessageWithNewsLinks(text: string, isUser: boolean) {
@@ -101,6 +111,29 @@ const MATCH_LABELS: Record<ConversationalMatchMethod, string> = {
   fallback: 'Conversational',
 };
 
+const TOPIC_LABELS: Record<ConversationTopic, string> = {
+  ott: 'OTT picks',
+  news: 'Google News',
+  gk: 'General knowledge',
+  social: 'Chat',
+  chat: 'Chat',
+};
+
+const EMOTION_LABELS: Record<UserEmotion, string> = {
+  happy: 'Happy',
+  excited: 'Excited',
+  stressed: 'Stressed',
+  sad: 'Low mood',
+  bored: 'Bored',
+  tired: 'Tired',
+  curious: 'Curious',
+  romantic: 'Romantic',
+  nostalgic: 'Nostalgic',
+  grateful: 'Grateful',
+  frustrated: 'Frustrated',
+  neutral: 'Neutral',
+};
+
 function formatTime(date = new Date()): string {
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
@@ -132,12 +165,16 @@ export function ConversationalAssistantView({
   });
   const [selectedChannelId, setSelectedChannelId] = useState<string>('');
   const [showSettings, setShowSettings] = useState(false);
+  const [showMemory, setShowMemory] = useState(false);
+  const [userMemory, setUserMemory] = useState<UserKnowledgeProfile | null>(null);
+  const [sharedKnowledge, setSharedKnowledge] = useState<SharedKnowledgeSnapshot | null>(null);
+  const [clearingMemory, setClearingMemory] = useState(false);
   const [sessionId, setSessionId] = useState<string>(() => makeSessionId());
   const [messages, setMessages] = useState<ChatMessage[]>(() => [
     {
       id: 'welcome-0',
       role: 'assistant',
-      text: `Hi there! I'm ${DEFAULT_ASSISTANT_PERSONA.assistantName}. Send me a "Hi", "Happy birthday!", or anything else — try sending the same message twice to see a fresh, natural reply each time.`,
+      text: `Hi there! I'm ${DEFAULT_ASSISTANT_PERSONA.assistantName}. Ask me for latest OTT recommendations matched to your mood, India & world knowledge, or Google News — and the more we chat, the better I understand what you enjoy.`,
       moment: 'greeting',
       timestamp: formatTime(),
     },
@@ -155,6 +192,21 @@ export function ConversationalAssistantView({
       // Ignore storage quota errors
     }
   }, [persona, userId]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getAssistantMemory()
+      .then((res) => {
+        if (!active) return;
+        setUserMemory(res.user_memory);
+        setSharedKnowledge(res.shared_knowledge);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [userId]);
 
   useEffect(() => {
     const el = messagesContainerRef.current;
@@ -202,9 +254,13 @@ export function ConversationalAssistantView({
           matchMethod: res.match_method,
           matchConfidence: res.match_confidence,
           quickReplies: res.quick_replies,
+          emotion: res.emotion,
+          topic: res.topic,
           timestamp: formatTime(),
         },
       ]);
+      if (res.user_memory !== undefined) setUserMemory(res.user_memory);
+      if (res.shared_knowledge) setSharedKnowledge(res.shared_knowledge);
     } catch (err) {
       setError(
         err instanceof ApiError
@@ -244,6 +300,20 @@ export function ConversationalAssistantView({
       .catch(() => {});
   }
 
+  async function handleClearMemory() {
+    if (clearingMemory) return;
+    setClearingMemory(true);
+    try {
+      const res = await api.clearAssistantMemory();
+      setUserMemory(null);
+      setSharedKnowledge(res.shared_knowledge);
+    } catch {
+      // Leave current UI intact on transient failure
+    } finally {
+      setClearingMemory(false);
+    }
+  }
+
   const lastUserMessage = [...messages].reverse().find((m) => m.role === 'user')?.text || '';
 
   return (
@@ -272,12 +342,32 @@ export function ConversationalAssistantView({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setShowSettings((prev) => !prev)}
+              onClick={() => {
+                setShowMemory((prev) => !prev);
+                setShowSettings(false);
+              }}
+              aria-expanded={showMemory}
+              aria-label="Memory and insights"
+              className={`min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border px-2.5 sm:px-3 text-xs font-semibold cursor-pointer ${
+                showMemory
+                  ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Brain className="h-4 w-4" aria-hidden="true" />
+              <span className="hidden sm:inline">Memory</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowSettings((prev) => !prev);
+                setShowMemory(false);
+              }}
               aria-expanded={showSettings}
-              className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 sm:px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
               <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
               <span className="hidden sm:inline">Personality</span>
@@ -299,6 +389,97 @@ export function ConversationalAssistantView({
             </button>
           </div>
         </div>
+
+        {showMemory && (
+          <div
+            data-testid="assistant-memory-panel"
+            className="px-4 pb-4 pt-3 sm:px-6 sm:pb-5 border-t border-slate-200 bg-slate-50/70 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-900">
+                  Learned Memory &amp; Community Trends
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Personal tastes stay private to you. Anonymized favorites help improve future recommendations for everyone.
+                </p>
+              </div>
+              {userMemory && (
+                <button
+                  type="button"
+                  disabled={clearingMemory}
+                  onClick={() => void handleClearMemory()}
+                  className="min-h-[36px] shrink-0 inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Clear my memory
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
+                <div className="text-[11px] font-semibold text-slate-800">Your Learned Profile</div>
+                {userMemory ? (
+                  <div className="space-y-1.5 text-xs text-slate-600">
+                    {userMemory.preferredName && (
+                      <p>Name: <span className="font-medium text-slate-900">{userMemory.preferredName}</span></p>
+                    )}
+                    {userMemory.favoriteGenres.length > 0 && (
+                      <p>Genres: <span className="font-medium text-slate-900">{userMemory.favoriteGenres.join(', ')}</span></p>
+                    )}
+                    {userMemory.favoritePlatforms.length > 0 && (
+                      <p>Platforms: <span className="font-medium text-slate-900">{userMemory.favoritePlatforms.join(', ')}</span></p>
+                    )}
+                    {userMemory.favoriteLanguages.length > 0 && (
+                      <p>Languages: <span className="font-medium text-slate-900">{userMemory.favoriteLanguages.join(', ')}</span></p>
+                    )}
+                    {userMemory.likedShows.length > 0 && (
+                      <p>Loved shows: <span className="font-medium text-slate-900">{userMemory.likedShows.slice(0, 6).join(', ')}</span></p>
+                    )}
+                    {userMemory.interests.length > 0 && (
+                      <p>Interests: <span className="font-medium text-slate-900">{userMemory.interests.slice(0, 5).join(', ')}</span></p>
+                    )}
+                    {userMemory.recentEmotions.length > 0 && (
+                      <p>Recent moods: <span className="font-medium text-slate-900">{[...new Set(userMemory.recentEmotions.slice(-4))].map((e) => EMOTION_LABELS[e]).join(', ')}</span></p>
+                    )}
+                    {!userMemory.preferredName &&
+                      userMemory.favoriteGenres.length === 0 &&
+                      userMemory.favoritePlatforms.length === 0 &&
+                      userMemory.likedShows.length === 0 &&
+                      userMemory.interests.length === 0 && (
+                        <p className="text-slate-400">Chat about shows, moods, or topics and I’ll start remembering what you like.</p>
+                      )}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-400">No personal preferences saved yet — tell me what you enjoy watching or reading!</p>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
+                <div className="text-[11px] font-semibold text-slate-800">Shared Community Knowledge</div>
+                {sharedKnowledge && (sharedKnowledge.popularShows.length > 0 || sharedKnowledge.topTopics.length > 0 || sharedKnowledge.communityTips.length > 0) ? (
+                  <div className="space-y-1.5 text-xs text-slate-600">
+                    {sharedKnowledge.popularShows.length > 0 && (
+                      <p>Popular shows: <span className="font-medium text-slate-900">{sharedKnowledge.popularShows.slice(0, 5).map((s) => s.title).join(', ')}</span></p>
+                    )}
+                    {sharedKnowledge.topGenres.length > 0 && (
+                      <p>Trending genres: <span className="font-medium text-slate-900">{sharedKnowledge.topGenres.slice(0, 4).map((g) => g.name).join(', ')}</span></p>
+                    )}
+                    {sharedKnowledge.topTopics.length > 0 && (
+                      <p>Hot topics: <span className="font-medium text-slate-900">{sharedKnowledge.topTopics.slice(0, 4).map((t) => t.name).join(', ')}</span></p>
+                    )}
+                    {sharedKnowledge.communityTips.length > 0 && (
+                      <p>Shared tip: <span className="font-medium text-slate-900">{sharedKnowledge.communityTips[0].text}</span></p>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-400">As people chat, popular shows, genres, and safe tips will appear here to help future conversations.</p>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {showSettings && (
           <div className="px-4 pb-4 pt-3 sm:px-6 sm:pb-5 border-t border-slate-200 bg-slate-50/70 space-y-4">
@@ -444,15 +625,22 @@ export function ConversationalAssistantView({
                         isUser ? 'text-emerald-100 justify-end' : 'text-slate-400'
                       }`}
                     >
-                      {!isUser && msg.moment && (
+                      {!isUser && (msg.topic && msg.topic !== 'chat' && msg.topic !== 'social' ? (
+                        <span className="font-medium text-emerald-700">
+                          {TOPIC_LABELS[msg.topic]}
+                        </span>
+                      ) : msg.moment ? (
                         <span className="font-medium text-emerald-700">
                           {MOMENT_LABELS[msg.moment]}
                         </span>
+                      ) : null)}
+                      {!isUser && msg.emotion && msg.emotion !== 'neutral' && (
+                        <span className="text-slate-500">Mood: {EMOTION_LABELS[msg.emotion]}</span>
                       )}
                       {!isUser && msg.language && (
                         <span className="text-slate-500">{LANG_LABELS[msg.language]}</span>
                       )}
-                      {!isUser && msg.matchMethod && msg.matchMethod !== 'fallback' && (
+                      {!isUser && msg.matchMethod && msg.matchMethod !== 'fallback' && !msg.topic?.match(/ott|news|gk/) && (
                         <span className="text-slate-400">{MATCH_LABELS[msg.matchMethod]}</span>
                       )}
                       <span className="tabular-nums">{msg.timestamp}</span>

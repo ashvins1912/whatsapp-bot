@@ -23,8 +23,31 @@ import {
 } from '../../src/lib/generalKnowledge';
 import {
   fetchGoogleNews,
+  fetchLatestOttNews,
   formatGoogleNewsReply,
 } from './googleNews';
+import {
+  buildInteractiveClosingQuestion,
+  buildKnowledgePromptContext,
+  buildRollingSummary,
+  detectUserEmotion,
+  extractConversationKnowledge,
+  type ConversationTopic,
+  type SharedKnowledgeSnapshot,
+  type UserEmotion,
+  type UserKnowledgeProfile,
+} from '../../src/lib/conversationMemory';
+import {
+  buildOttFollowUpChips,
+  detectOttIntent,
+  formatOttReply,
+  recommendOttTitles,
+} from '../../src/lib/ottRecommendations';
+import {
+  getSharedKnowledgeSnapshot,
+  getUserKnowledgeProfile,
+  recordConversationLearning,
+} from './assistantKnowledgeStore';
 import {
   DEFAULT_ASSISTANT_PERSONA,
   buildConversationalQuickReplies,
@@ -63,12 +86,16 @@ export interface ConversationMemoryEntry {
   lastOrderId: string | null;
   turns: ConversationTurn[];
   recentReplies: string[];
+  activeTopic: ConversationTopic | null;
+  recentEmotions: UserEmotion[];
+  recommendedTitles: string[];
+  rollingSummary: string;
   updatedAt: number;
 }
 
-export const CONVERSATION_MEMORY_TTL_MS = 30 * 60 * 1000;
-const MAX_STORED_TURNS = 12;
-const MAX_RECENT_REPLIES = 8;
+export const CONVERSATION_MEMORY_TTL_MS = 60 * 60 * 1000;
+const MAX_STORED_TURNS = 24;
+const MAX_RECENT_REPLIES = 12;
 export const conversationMemoryCache = new Map<string, ConversationMemoryEntry>();
 
 export function getConversationMemory(deviceSlug: string, senderKey: string): ConversationMemoryEntry | null {
@@ -94,6 +121,9 @@ export function saveConversationMemory(
     lastOrderId?: string | null;
     userTurn?: string;
     assistantTurn?: string;
+    activeTopic?: ConversationTopic | null;
+    emotion?: UserEmotion;
+    recommendedTitles?: string[];
   }
 ): void {
   const key = `${deviceSlug}:${senderKey}`;
@@ -114,11 +144,26 @@ export function saveConversationMemory(
   if (patch.assistantTurn?.trim()) {
     recentReplies.push(patch.assistantTurn.trim().slice(0, 400));
   }
+  const recentEmotions: UserEmotion[] = existing?.recentEmotions ? [...existing.recentEmotions] : [];
+  if (patch.emotion && patch.emotion !== 'neutral') {
+    recentEmotions.push(patch.emotion);
+  }
+  const recommendedTitles: string[] = existing?.recommendedTitles ? [...existing.recommendedTitles] : [];
+  for (const title of patch.recommendedTitles || []) {
+    if (title && !recommendedTitles.some((t) => t.toLowerCase() === title.toLowerCase())) {
+      recommendedTitles.push(title);
+    }
+  }
+  const rollingSummary = buildRollingSummary(existing?.rollingSummary || '', turns);
   conversationMemoryCache.set(key, {
     lastIntent: patch.lastIntent !== undefined ? patch.lastIntent : existing?.lastIntent ?? null,
     lastOrderId: patch.lastOrderId !== undefined ? patch.lastOrderId : existing?.lastOrderId ?? null,
     turns: turns.slice(-MAX_STORED_TURNS),
     recentReplies: recentReplies.slice(-MAX_RECENT_REPLIES),
+    activeTopic: patch.activeTopic !== undefined ? patch.activeTopic : existing?.activeTopic ?? null,
+    recentEmotions: recentEmotions.slice(-10),
+    recommendedTitles: recommendedTitles.slice(-18),
+    rollingSummary,
     updatedAt: now,
   });
 }
@@ -127,7 +172,7 @@ function buildMultiTurnInput(
   turns: ConversationTurn[] | undefined,
   currentText: string
 ): string | Array<{ type: 'user_input' | 'model_output'; content: Array<{ type: 'text'; text: string }> }> {
-  const history = (turns || []).slice(-10);
+  const history = (turns || []).slice(-16);
   if (history.length === 0) return currentText;
   return [
     ...history.map((turn) => ({
@@ -152,6 +197,12 @@ export async function generateConversationalAssistantReply(params: {
   welcomeMessage?: string;
   senderName?: string;
   isGeneralMode?: boolean;
+  activeTopic?: ConversationTopic | null;
+  recentEmotions?: UserEmotion[];
+  recommendedTitles?: string[];
+  rollingSummary?: string;
+  userProfile?: UserKnowledgeProfile | null;
+  sharedKnowledge?: SharedKnowledgeSnapshot | null;
 }): Promise<{
   reply: string;
   moment: ConversationalMoment;
@@ -160,24 +211,28 @@ export async function generateConversationalAssistantReply(params: {
   match: ConversationalMatchResult;
   quickReplies: ConversationalQuickReply[];
   hasNewsLinks?: boolean;
+  topic?: ConversationTopic;
+  emotion?: UserEmotion;
+  recommendedTitles?: string[];
 }> {
   const persona = sanitizePersonaConfig(params.persona);
   const detectedMatch = matchConversationalIntent(params.incomingText);
+  const emotion = detectUserEmotion(params.incomingText);
   const moment = params.moment || detectedMatch.moment || 'open_chat';
   const recentReplies = params.recentReplies || [];
   const effectiveLang =
     detectedMatch.language === 'hi' || detectedMatch.language === 'hi-Latn' || detectedMatch.language === 'es'
       ? detectedMatch.language
       : params.targetLanguage || 'en';
+  const typedLang: 'en' | 'hi-Latn' | 'hi' | 'es' =
+    effectiveLang === 'hi' || effectiveLang === 'hi-Latn' || effectiveLang === 'es'
+      ? effectiveLang
+      : 'en';
   const langDirective = LANGUAGE_DIRECTIVES[effectiveLang] || LANGUAGE_DIRECTIVES.en;
 
-  // 1. Live Google News search with verified clickable links
+  // 1. Live Google News search with verified clickable links + interactive follow-up
   const newsIntent = detectNewsIntent(params.incomingText);
   if (newsIntent.isNews) {
-    const newsLang: 'en' | 'hi-Latn' | 'hi' | 'es' =
-      effectiveLang === 'hi' || effectiveLang === 'hi-Latn' || effectiveLang === 'es'
-        ? effectiveLang
-        : 'en';
     const items = await fetchGoogleNews({
       query: newsIntent.query,
       scope: newsIntent.scope,
@@ -186,31 +241,92 @@ export async function generateConversationalAssistantReply(params: {
     const newsReply = formatGoogleNewsReply(items, {
       query: newsIntent.query,
       scope: newsIntent.scope,
-      language: newsLang,
+      language: typedLang,
+      closingQuestion: buildInteractiveClosingQuestion({
+        topic: 'news',
+        emotion,
+        language: typedLang,
+      }),
     });
     return {
       reply: newsReply,
       moment: 'open_chat',
       usedGemini: false,
-      language: newsLang,
+      language: typedLang,
       match: {
         moment: 'open_chat',
         confidence: 0.95,
         matchedBy: 'regex',
         matchedPhrase: newsIntent.query || 'news',
-        language: newsLang,
+        language: typedLang,
         hinglishScore: detectedMatch.hinglishScore,
       },
       quickReplies: [],
       hasNewsLinks: true,
+      topic: 'news',
+      emotion,
     };
   }
 
-  // 2. Instant accurate general knowledge (India, 28 states + 8 UTs, international)
+  // 2. OTT recommendations (curated + emotion-aware + user/community memory + live Google News releases)
+  const ottIntent = detectOttIntent(params.incomingText, params.activeTopic);
+  if (ottIntent.isOtt) {
+    const [liveHeadlines] = await Promise.all([
+      fetchLatestOttNews({
+        query: ottIntent.query,
+        maxItems: 2,
+      }),
+    ]);
+    const picks = recommendOttTitles({
+      intent: ottIntent,
+      excludeTitles: params.recommendedTitles,
+      profile: params.userProfile,
+      shared: params.sharedKnowledge,
+      limit: 3,
+    });
+    const reply = formatOttReply({
+      picks,
+      liveHeadlines,
+      intent: ottIntent,
+      language: typedLang,
+      profile: params.userProfile,
+      shared: params.sharedKnowledge,
+    });
+    const ottChips = buildOttFollowUpChips({
+      intent: ottIntent,
+      language: typedLang,
+    });
+    return {
+      reply,
+      moment: 'open_chat',
+      usedGemini: false,
+      language: typedLang,
+      match: {
+        moment: 'open_chat',
+        confidence: 0.94,
+        matchedBy: 'regex',
+        matchedPhrase: [ottIntent.language, ottIntent.genre, ottIntent.platform].filter(Boolean).join(' ') || 'OTT picks',
+        language: typedLang,
+        hinglishScore: detectedMatch.hinglishScore,
+      },
+      quickReplies: ottChips,
+      hasNewsLinks: liveHeadlines.length > 0,
+      topic: 'ott',
+      emotion: ottIntent.mood,
+      recommendedTitles: picks.map((p) => p.title),
+    };
+  }
+
+  // 3. Instant accurate general knowledge (India, 28 states + 8 UTs, international) + engaging follow-up
   const gkHit = matchGeneralKnowledge(params.incomingText, effectiveLang);
   if (gkHit) {
+    const closing = buildInteractiveClosingQuestion({
+      topic: 'gk',
+      emotion,
+      language: gkHit.language,
+    });
     return {
-      reply: gkHit.reply,
+      reply: closing ? `${gkHit.reply}\n\n${closing}` : gkHit.reply,
       moment: 'open_chat',
       usedGemini: false,
       language: gkHit.language,
@@ -224,16 +340,19 @@ export async function generateConversationalAssistantReply(params: {
       },
       quickReplies: [],
       hasNewsLinks: false,
+      topic: 'gk',
+      emotion,
     };
   }
 
+  const resolvedSenderName = params.senderName || params.userProfile?.preferredName || undefined;
   const fallbackResult = buildHumanConversationalReply({
     text: params.incomingText,
     moment,
     language: effectiveLang,
     persona,
     recentReplies,
-    senderName: params.senderName,
+    senderName: resolvedSenderName,
   });
 
   const quickReplies = buildConversationalQuickReplies({
@@ -249,6 +368,16 @@ export async function generateConversationalAssistantReply(params: {
         httpOptions: { headers: { 'User-Agent': 'aistudio-build' }, timeout: 6000 },
       });
 
+      const knowledgeContext = buildKnowledgePromptContext({
+        profile: params.userProfile,
+        shared: params.sharedKnowledge,
+        currentEmotion: emotion,
+        recentEmotions: params.recentEmotions,
+        activeTopic: params.activeTopic,
+        rollingSummary: params.rollingSummary,
+        recommendedTitles: params.recommendedTitles,
+      });
+
       const systemInstruction = buildConversationalSystemInstruction({
         persona,
         languageDirective: langDirective,
@@ -257,6 +386,7 @@ export async function generateConversationalAssistantReply(params: {
         businessContext: params.isGeneralMode ? undefined : params.businessContext,
         welcomeMessage: params.isGeneralMode ? undefined : params.welcomeMessage,
         isGeneralMode: params.isGeneralMode,
+        knowledgeContext,
       });
 
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
@@ -283,6 +413,8 @@ export async function generateConversationalAssistantReply(params: {
           language: fallbackResult.language,
           match: fallbackResult.match,
           quickReplies,
+          topic: isSocialMoment(moment) ? 'social' : params.activeTopic || 'chat',
+          emotion,
         };
       }
       if (candidate && isReplyTooSimilar(candidate, recentReplies)) {
@@ -293,6 +425,8 @@ export async function generateConversationalAssistantReply(params: {
           language: fallbackResult.language,
           match: fallbackResult.match,
           quickReplies,
+          topic: isSocialMoment(moment) ? 'social' : params.activeTopic || 'chat',
+          emotion,
         };
       }
     } catch (err) {
@@ -307,6 +441,8 @@ export async function generateConversationalAssistantReply(params: {
     language: fallbackResult.language,
     match: fallbackResult.match,
     quickReplies,
+    topic: isSocialMoment(fallbackResult.moment) ? 'social' : params.activeTopic || 'chat',
+    emotion,
   };
 }
 
@@ -855,14 +991,25 @@ export async function executeChannelReply(params: {
   const conversationalMatch = matchConversationalIntent(params.messageText);
   const conversationalMoment = conversationalMatch.moment;
   const newsIntent = detectNewsIntent(params.messageText);
-  const gkMatch = !newsIntent.isNews
+  const ottIntent = !newsIntent.isNews
+    ? detectOttIntent(params.messageText, priorContext?.activeTopic)
+    : { isOtt: false, platform: null, genre: null, language: null, mood: 'neutral' as UserEmotion, wantsLatest: false, wantsMore: false, query: '' };
+  const gkMatch = !newsIntent.isNews && !ottIntent.isOtt
     ? matchGeneralKnowledge(params.messageText, affectBase.targetLanguage)
     : null;
+  const knowledgeUserKey = `wa:${params.gowaDeviceId}:${params.senderPhone}`;
+  const userProfile = getUserKnowledgeProfile(knowledgeUserKey);
+  const sharedKnowledge = getSharedKnowledgeSnapshot();
+  const extractedKnowledge = extractConversationKnowledge(params.messageText);
+  let nextTopic: ConversationTopic | undefined;
+  let nextRecommendedTitles: string[] | undefined;
+
   const shouldUseConversationalForSocial =
     assistantEnabled &&
-    (isSocialMoment(conversationalMoment) || newsIntent.isNews || Boolean(gkMatch)) &&
+    (isSocialMoment(conversationalMoment) || newsIntent.isNews || ottIntent.isOtt || Boolean(gkMatch)) &&
     (!matched ||
       newsIntent.isNews ||
+      ottIntent.isOtt ||
       Boolean(gkMatch) ||
       isConversationalOverrideForRule(matched, params.messageText, conversationalMoment));
   const priorTurns = priorContext?.turns || [];
@@ -882,13 +1029,23 @@ export async function executeChannelReply(params: {
       businessContext: isGeneralMode ? undefined : authResult.system_prompt || undefined,
       welcomeMessage: isGeneralMode ? undefined : authResult.welcome_message || undefined,
       isGeneralMode,
+      activeTopic: priorContext?.activeTopic,
+      recentEmotions: priorContext?.recentEmotions,
+      recommendedTitles: priorContext?.recommendedTitles,
+      rollingSummary: priorContext?.rollingSummary,
+      userProfile,
+      sharedKnowledge,
     });
     replyText = conversational.reply;
     allowNewsLinks = Boolean(conversational.hasNewsLinks);
+    nextTopic = conversational.topic;
+    nextRecommendedTitles = conversational.recommendedTitles;
     const showQuickOptions =
-      !allowNewsLinks &&
-      !gkMatch &&
-      shouldShowConversationalQuickReplies(conversational.moment);
+      conversational.topic === 'ott'
+        ? conversational.quickReplies.length > 0
+        : !allowNewsLinks &&
+          !gkMatch &&
+          shouldShowConversationalQuickReplies(conversational.moment);
     suppressButtons = !showQuickOptions;
     interactiveOptions =
       interactiveEnabled && showQuickOptions
@@ -1028,7 +1185,20 @@ export async function executeChannelReply(params: {
       lastOrderId: mergedEntities.orderId,
       userTurn: params.messageText,
       assistantTurn: finalText,
+      activeTopic: nextTopic,
+      emotion: extractedKnowledge.emotion,
+      recommendedTitles: nextRecommendedTitles,
     });
+    if (isGeneralMode || nextTopic === 'ott' || nextTopic === 'news' || nextTopic === 'gk') {
+      recordConversationLearning({
+        userKey: knowledgeUserKey,
+        extracted: extractedKnowledge,
+        topic: nextTopic || priorContext?.activeTopic || 'chat',
+        emotion: extractedKnowledge.emotion,
+        recommendedTitles: nextRecommendedTitles,
+        contributeToShared: true,
+      });
+    }
   }
 
   return {
