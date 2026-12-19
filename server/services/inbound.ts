@@ -50,6 +50,7 @@ import {
   isConversationalOverrideForRule,
   isSocialMoment,
   matchConversationalIntent,
+  shouldShowConversationalQuickReplies,
 } from '../../src/lib/conversationalAssistant';
 import { isValidAssistantTone } from '../../src/lib/channelMeta';
 import { recognizeVoice, voiceGrammar } from '../voiceReply.mjs';
@@ -358,16 +359,20 @@ export async function processInbound(payload:InboundJobPayload) {
                 userTurn: selected.trigger,
                 assistantTurn: conversational.reply,
               });
+              const showQuickOptions = shouldShowConversationalQuickReplies(conversational.moment);
               return {
                 allowed: true,
                 reason: 'CONVERSATIONAL_QUICK_REPLY',
                 deduplicated: !!auth.deduplicated,
                 reply_text: conversational.reply,
-                interactive_options: conversational.quickReplies.map((qr) => ({
-                  id: qr.id,
-                  label: qr.label,
-                  payload: qr.text,
-                })),
+                interactive_options: showQuickOptions
+                  ? conversational.quickReplies.map((qr) => ({
+                      id: qr.id,
+                      label: qr.label,
+                      payload: qr.text,
+                    }))
+                  : [],
+                suppress_buttons: !showQuickOptions,
               };
             }
             return {allowed:auth.allowed,reason:auth.reason||'BLOCKED',deduplicated:!!auth.deduplicated,reply_text:auth.matched_rule?.reply||''};
@@ -402,6 +407,7 @@ export async function processInbound(payload:InboundJobPayload) {
                 deduplicated: !!optReply.deduplicated,
                 reply_text: optReply.reply_text,
                 interactive_options: optReply.interactive_options,
+                suppress_buttons: optReply.suppress_buttons,
                 payment_qr_url: optReply.payment_qr_url,
               };
             }
@@ -655,7 +661,9 @@ export async function processInbound(payload:InboundJobPayload) {
           : !voice && digit===undefined
             ? {...presentWhatsAppReply({text:result.reply_text,rules:channel.device.keyword_rules,
                 options:'interactive_options' in result?result.interactive_options:undefined,scope,
-                enabled:interactiveEnabled,native:true,businessPhone,
+                enabled:interactiveEnabled && !('suppress_buttons' in result && result.suppress_buttons),
+                choices:!('suppress_buttons' in result && result.suppress_buttons),
+                native:true,businessPhone,
                 activeTrigger:activeTriggerForButtons}),...imageAddon}
             : {body:stripLinksFromMessageText(result.reply_text),buttons:[],...imageAddon};
       await prepareInboundSend(device,id,presentation.body);

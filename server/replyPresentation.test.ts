@@ -217,3 +217,21 @@ test('presentWhatsAppReply fills remaining slots up to 3 using generated convers
     'How are you doing?'
   );
 });
+
+test('suppressed heartfelt replies send clean text with zero buttons even when keyword rules exist', () => {
+  const wishReply =
+    'Thank you so much ji! Aisi acchi wishes sun kar sach mein bahut khushi hui. Aap bhi hamesha khush raho! 🎂';
+  const presented = presentWhatsAppReply({
+    text: wishReply,
+    rules,
+    options: [],
+    scope,
+    enabled: false,
+    choices: false,
+    native: true,
+  });
+
+  assert.equal(presented.body, wishReply);
+  assert.equal(presented.buttons.length, 0);
+  assert.doesNotMatch(presented.body, /Reply with a keyword/i);
+});

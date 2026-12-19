@@ -28,6 +28,7 @@ import {
   isSocialMoment,
   matchConversationalIntent,
   sanitizePersonaConfig,
+  shouldShowConversationalQuickReplies,
   type AssistantPersonaConfig,
   type ConversationalMatchResult,
   type ConversationalQuickReply,
@@ -523,6 +524,7 @@ export async function executeChannelReply(params: {
       reply_text: string;
       affective_analysis: AffectiveAnalysis;
       interactive_options: InteractiveReplyOption[];
+      suppress_buttons?: boolean;
       payment_qr_url?: string | null;
       remaining_quota: number;
       messages_used_this_cycle: number;
@@ -643,6 +645,7 @@ export async function executeChannelReply(params: {
     entities: mergedEntities,
   };
   let interactiveOptions: InteractiveReplyOption[] = [];
+  let suppressButtons = false;
   let paymentQrUrl: string | null = null;
 
   const msgIdentifiers = extractMessageIdentifiers(params.messageText);
@@ -803,13 +806,16 @@ export async function executeChannelReply(params: {
       welcomeMessage: authResult.welcome_message || undefined,
     });
     replyText = conversational.reply;
-    interactiveOptions = interactiveEnabled
-      ? conversational.quickReplies.map((qr) => ({
-          id: qr.id,
-          label: qr.label,
-          payload: qr.text,
-        }))
-      : [];
+    const showQuickOptions = shouldShowConversationalQuickReplies(conversational.moment);
+    suppressButtons = !showQuickOptions;
+    interactiveOptions =
+      interactiveEnabled && showQuickOptions
+        ? conversational.quickReplies.map((qr) => ({
+            id: qr.id,
+            label: qr.label,
+            payload: qr.text,
+          }))
+        : [];
     routeUsed = 'ai_agent';
     finalAnalysis = {
       ...finalAnalysis,
@@ -897,13 +903,16 @@ export async function executeChannelReply(params: {
         businessContext: authResult.system_prompt || undefined,
       });
       replyText = conversational.reply || defaultWhatsAppReply(affectBase.targetLanguage);
-      interactiveOptions = interactiveEnabled
-        ? conversational.quickReplies.map((qr) => ({
-            id: qr.id,
-            label: qr.label,
-            payload: qr.text,
-          }))
-        : [];
+      const showQuickOptions = shouldShowConversationalQuickReplies(conversational.moment);
+      suppressButtons = !showQuickOptions;
+      interactiveOptions =
+        interactiveEnabled && showQuickOptions
+          ? conversational.quickReplies.map((qr) => ({
+              id: qr.id,
+              label: qr.label,
+              payload: qr.text,
+            }))
+          : [];
     } else {
       replyText = defaultWhatsAppReply(affectBase.targetLanguage);
       interactiveOptions = interactiveEnabled
@@ -937,6 +946,7 @@ export async function executeChannelReply(params: {
     reply_text: finalText,
     affective_analysis: finalAnalysis,
     interactive_options: interactiveOptions,
+    suppress_buttons: suppressButtons,
     payment_qr_url: paymentQrUrl,
     remaining_quota: authResult.remaining_quota ?? 0,
     messages_used_this_cycle: authResult.messages_used_this_cycle ?? 0,

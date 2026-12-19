@@ -1236,15 +1236,31 @@ export function buildHumanConversationalReply(params: {
 }
 
 /**
+ * Returns true only when follow-up quick-reply buttons make sense for the
+ * conversation (e.g. greetings, intro, or open-ended prompts). Heartfelt
+ * wishes, thanks, compliments, wellbeing checks, and farewells should stay
+ * clean, warm, human text with no buttons cluttering the reply.
+ */
+export function shouldShowConversationalQuickReplies(
+  moment: ConversationalMoment | null | undefined
+): boolean {
+  return moment === 'greeting' || moment === 'identity' || moment === 'open_chat';
+}
+
+/**
  * Generates up to 3 natural, context-aware quick-reply buttons tailored to the
  * detected moment and language (English or Hinglish), avoiding repeating the
- * message the user just tapped/sent.
+ * message the user just tapped/sent. Returns an empty list for heartfelt,
+ * closing, or casual moments where buttons feel intrusive.
  */
 export function buildConversationalQuickReplies(params: {
   moment: ConversationalMoment;
   language: 'en' | 'hi-Latn' | 'hi' | 'es';
   lastUserText?: string;
 }): ConversationalQuickReply[] {
+  if (!shouldShowConversationalQuickReplies(params.moment)) {
+    return [];
+  }
   const lastCanon = canonicalizeConversationalText(params.lastUserText || '');
 
   const hinglishMap: Record<ConversationalMoment, ConversationalQuickReply[]> = {

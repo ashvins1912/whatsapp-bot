@@ -160,14 +160,41 @@ test('buildHumanConversationalReply supports Hinglish non-repeating birthday wis
   }
 });
 
-test('buildConversationalQuickReplies returns language-matched chips and skips just-sent text', () => {
+test('buildConversationalQuickReplies omits buttons on heartfelt/closing moments and keeps them for greetings', () => {
+  for (const quietMoment of [
+    'birthday_wish',
+    'celebration_wish',
+    'gratitude',
+    'farewell',
+    'compliment',
+    'wellbeing',
+  ] as const) {
+    assert.deepEqual(
+      buildConversationalQuickReplies({
+        moment: quietMoment,
+        language: 'hi-Latn',
+        lastUserText: 'Happy birthday bhai!',
+      }),
+      [],
+      `Expected no quick replies for ${quietMoment}`
+    );
+    assert.deepEqual(
+      buildConversationalQuickReplies({
+        moment: quietMoment,
+        language: 'en',
+        lastUserText: 'Thank you so much!',
+      }),
+      [],
+      `Expected no quick replies for English ${quietMoment}`
+    );
+  }
+
   const hiChips = buildConversationalQuickReplies({
-    moment: 'birthday_wish',
+    moment: 'greeting',
     language: 'hi-Latn',
-    lastUserText: 'Happy birthday bhai!',
+    lastUserText: 'Namaste!',
   });
   assert.equal(hiChips.length, 3);
-  assert.ok(hiChips.some((c) => /kaise|badhai|sweet|bye/i.test(c.label)));
 
   const enChips = buildConversationalQuickReplies({
     moment: 'greeting',
