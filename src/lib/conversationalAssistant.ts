@@ -1237,14 +1237,15 @@ export function buildHumanConversationalReply(params: {
 
 /**
  * Returns true only when follow-up quick-reply buttons make sense for the
- * conversation (e.g. greetings, intro, or open-ended prompts). Heartfelt
- * wishes, thanks, compliments, wellbeing checks, and farewells should stay
- * clean, warm, human text with no buttons cluttering the reply.
+ * conversation (greetings and introductions). Heartfelt wishes, thanks,
+ * compliments, wellbeing checks, farewells, and open-ended general chats
+ * should stay clean, warm, human text with no unrelated buttons cluttering
+ * the reply.
  */
 export function shouldShowConversationalQuickReplies(
   moment: ConversationalMoment | null | undefined
 ): boolean {
-  return moment === 'greeting' || moment === 'identity' || moment === 'open_chat';
+  return moment === 'greeting' || moment === 'identity';
 }
 
 /**

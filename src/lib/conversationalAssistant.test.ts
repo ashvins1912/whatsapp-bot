@@ -168,6 +168,7 @@ test('buildConversationalQuickReplies omits buttons on heartfelt/closing moments
     'farewell',
     'compliment',
     'wellbeing',
+    'open_chat',
   ] as const) {
     assert.deepEqual(
       buildConversationalQuickReplies({
